@@ -1,0 +1,142 @@
+#!/bin/sh
+# m4-max: does the desktop come up on this Mac? Run by m4max-report in a loop
+# handoff (no login, no greeter involved), bounded (about 70 s at most), and always
+# leaves nothing running. Prints one JSON object (nixos.json "desktop").
+#
+#  1. a connected KMS output (/sys/class/drm/card*-*/status) and its card; none
+#     (e.g. under the HV, simplefb only) -> {"tried":false};
+#  2. eglinfo -B -p gbm: what Mesa gives a compositor on that card (gravity, no GPU
+#     driver: GBM falls back to kms_swrast = llvmpipe, Mesa gbm_dri.c; aurora: kmsro
+#     on the asahi render node, "Apple M4 Max (G16C B1)");
+#  3. niri as the desktop user in a transient unit (systemd-run), libseat's noop
+#     backend (devices opened with the user's video/input groups), its own
+#     XDG_RUNTIME_DIR, the session's NIRI_ALLOW_SOFTWARE_EGL (M4MAX_NIRI_ALLOW_SOFTWARE_EGL,
+#     from graphics.nix; 1 when unset); up to 30 s for its IPC socket; then `niri msg -j outputs`,
+#     and a frame test: toggle-overview twice while counting the DCP mailbox
+#     interrupts (402e08000, as target/stages/dcp) and the plane framebuffer ids
+#     in debugfs dri state;
+#  4. if niri did not come up: again with GBM_ALWAYS_SOFTWARE=1, then cage with
+#     WLR_RENDERER=pixman (no EGL at all) to tell "KMS works, EGL does not";
+#  5. libinput list-devices: device count and capability counts only (no events);
+#  6. stop everything, remove the runtime dir.
+set -u
+user=${M4MAX_DESKTOP_USER:?}
+work=${M4MAX_DESKTOP_WORK:-/run/m4max/desktop-probe}
+dbg=${M4MAX_DEBUGFS:-/sys/kernel/debug}
+sysdrm=${M4MAX_SYSDRM:-/sys/class/drm}
+irqs=${M4MAX_INTERRUPTS:-/proc/interrupts}
+unit=m4max-desktop-probe
+q() { printf '"%s"' "$(printf '%s' "$1" | tr -d '[:cntrl:]' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+num() { case "$1" in ''|*[!0-9]*) echo 0;; *) echo "$1";; esac; }
+mbox_irqs() { grep -E '402e08000' "$irqs" 2>/dev/null |
+    awk '{ s = 0; for (i = 2; i <= NF; i++) { if ($i ~ /^[0-9]+$/) s += $i; else break } t += s } END { print t + 0 }'; }
+plane_fbs() { cat "$dbg"/dri/*/state 2>/dev/null | sed -n 's/^[[:space:]]*fb=\([0-9]*\)$/\1/p' | tr '\n' ' '; }
+
+# 1. A connected output.
+conn= card=
+for s in "$sysdrm"/card*-*/status; do
+    test "$(cat "$s" 2>/dev/null)" = connected || continue
+    conn=$(basename "$(dirname "$s")"); card=/dev/dri/${conn%%-*}; break
+done
+if test -z "$conn"; then
+    printf '{"tried":false,"reason":"no connected KMS output"}\n'; exit 0
+fi
+driver=$(basename "$(readlink -f "$sysdrm/${conn%%-*}/device/driver")" 2>/dev/null)
+modes=$(head -n 3 "$sysdrm/$conn/modes" 2>/dev/null | tr '\n' ' ')
+rm -rf "$work"; mkdir -p "$work"
+uid=$(id -u "$user") gid=$(id -g "$user")
+home=$(getent passwd "$user" | cut -d: -f6)
+
+# 2. What Mesa gives on that card.
+timeout 20 eglinfo -B -p gbm > "$work/eglinfo.txt" 2>&1
+egl_renderer=$(sed -n 's/^OpenGL ES profile renderer: //p' "$work/eglinfo.txt" | head -n 1)
+egl_version=$(sed -n 's/^OpenGL ES profile version: //p' "$work/eglinfo.txt" | head -n 1)
+test -n "$egl_renderer" || egl_renderer=$(grep -m 1 -iE 'error|fail' "$work/eglinfo.txt")
+
+# 3./4. A compositor, as the user, without a login.
+start() { # start <name> <extra env...> -- <command...>
+    s_name=$1; shift
+    s_env=
+    while test "$1" != --; do s_env="$s_env --setenv=$1"; shift; done; shift
+    xdg=$work/xdg-$s_name; mkdir -p "$xdg"; chown "$uid:$gid" "$xdg"; chmod 700 "$xdg"
+    : > "$work/$s_name.log"; chmod 666 "$work/$s_name.log"
+    # shellcheck disable=SC2086
+    systemd-run --quiet --unit="$unit-$s_name" --uid="$uid" --gid="$gid" \
+        -p SupplementaryGroups="video input render" -p StandardOutput="file:$work/$s_name.log" \
+        -p StandardError="file:$work/$s_name.log" -p RuntimeMaxSec=90 \
+        --setenv=HOME="$home" --setenv=USER="$user" --setenv=XDG_RUNTIME_DIR="$xdg" \
+        --setenv=LIBSEAT_BACKEND=noop --setenv=RUST_LOG=niri=debug,smithay=info \
+        --setenv=NIRI_ALLOW_SOFTWARE_EGL="${M4MAX_NIRI_ALLOW_SOFTWARE_EGL:-1}" $s_env "$@"
+}
+stop() { systemctl stop "$unit-$1" 2>/dev/null; systemctl reset-failed "$unit-$1" 2>/dev/null; :; }
+alive() { test "$(systemctl is-active "$unit-$1" 2>/dev/null)" = active; }
+wait_socket() { # wait_socket <name> <seconds>: prints the niri IPC socket
+    w=0
+    while test $w -lt "$2"; do
+        for sk in "$work/xdg-$1"/niri.*.sock; do test -S "$sk" && { echo "$sk"; return 0; }; done
+        alive "$1" || return 1
+        sleep 1; w=$((w + 1))
+    done
+    return 1
+}
+
+used= sock= niri_alive=false outputs='[]' irq_delta=0 fbs0= fbs1= flips=false attempts=
+for try in niri niri-swgbm; do
+    case $try in
+        niri) start niri -- niri;;
+        niri-swgbm) start niri-swgbm GBM_ALWAYS_SOFTWARE=1 -- niri;;
+    esac
+    attempts="$attempts$(q "$try"),"
+    if sock=$(wait_socket "$try" 30); then used=$try; break; fi
+    stop "$try"
+done
+if test -n "$used"; then
+    alive "$used" && niri_alive=true
+    outputs=$(NIRI_SOCKET=$sock timeout 10 niri msg -j outputs 2>/dev/null | tr -d '\n')
+    case "$outputs" in '{'*|'['*) ;; *) outputs='null';; esac
+    fbs0=$(plane_fbs); irq0=$(mbox_irqs)
+    NIRI_SOCKET=$sock timeout 5 niri msg action toggle-overview > /dev/null 2>&1; sleep 2
+    NIRI_SOCKET=$sock timeout 5 niri msg action toggle-overview > /dev/null 2>&1; sleep 2
+    fbs1=$(plane_fbs); irq1=$(mbox_irqs)
+    irq_delta=$((irq1 - irq0))
+    test "$fbs0" != "$fbs1" -o "$irq_delta" -gt 0 && flips=true
+    alive "$used" || niri_alive=false
+    stop "$used"
+fi
+log=$work/${used:-niri}.log
+render_node=$(sed -n 's/.*using as the render node: //p' "$log" | head -n 1)
+# niri can run without a renderer ("software EGL renderers are skipped", "no allocator
+# available"): then nothing is drawn. Rendering is up when it initialized one.
+renderer_ok=false
+grep -qE 'got render node|initializing the primary renderer' "$log" && ! grep -q 'no allocator available' "$log" && renderer_ok=true
+software_egl=false; grep -q 'using a software EGL renderer' "$log" && software_egl=true
+niri_error=$(grep -m 3 -iE 'error|panic|failed' "$log" | tr '\n' ';')
+cage=null
+if test -z "$used"; then
+    start cage WLR_RENDERER=pixman WLR_BACKENDS=drm,libinput -- cage -s -- sleep 20
+    sleep 8
+    c_alive=false; alive cage && c_alive=true
+    stop cage
+    cage="{\"alive_after_8s\":$c_alive,\"errors\":$(q "$(grep -m 3 -iE 'error|fail' "$work/cage.log" | tr '\n' ';')")}"
+fi
+
+# 5. Input devices (counts and capabilities only).
+libinput list-devices > "$work/libinput.txt" 2>/dev/null
+in_devices=$(grep -c '^Device:' "$work/libinput.txt")
+in_kbd=$(grep -c '^Capabilities:.*keyboard' "$work/libinput.txt")
+in_ptr=$(grep -c '^Capabilities:.*pointer' "$work/libinput.txt")
+in_gesture=$(grep -c '^Capabilities:.*gesture' "$work/libinput.txt")
+in_names=$(sed -n 's/^Device:[[:space:]]*//p' "$work/libinput.txt" | head -n 12 | while IFS= read -r n; do printf '%s,' "$(q "$n")"; done)
+
+cat <<JSON
+{"tried":true,"connector":$(q "$conn"),"card":$(q "$card"),"driver":$(q "$driver"),"modes":$(q "$modes"),
+ "egl_gbm_renderer":$(q "$egl_renderer"),"egl_gbm_version":$(q "$egl_version"),
+ "attempts":[${attempts%,}],"compositor":$(q "${used:-none}"),"niri_alive":$niri_alive,
+ "render_node":$(q "$render_node"),"renderer_ok":$renderer_ok,"software_egl":$software_egl,"niri_errors":$(q "$niri_error"),"outputs":${outputs:-null},
+ "frames":{"presented":$flips,"dcp_mbox_irq_delta":$(num "$irq_delta"),"plane_fbs_before":$(q "$fbs0"),"plane_fbs_after":$(q "$fbs1")},
+ "cage_pixman":$cage,
+ "input":{"devices":$(num "$in_devices"),"keyboards":$(num "$in_kbd"),"pointers":$(num "$in_ptr"),"gesture":$(num "$in_gesture"),"names":[${in_names%,}]}}
+JSON
+# 6. Nothing left behind.
+for n in niri niri-swgbm cage; do stop "$n"; done
+rm -rf "$work"/xdg-*

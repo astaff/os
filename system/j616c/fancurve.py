@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""M4 Max SMC thermal fan-curve daemon for the A3 daily driver.
+
+Silent (0 rpm, SMC automatic mode FxMd=3 / Ftst=0) below 55 C; enters manual
+mode after >= 3 consecutive samples >= 60 C (or immediately >= 78 C), ramps
+linearly from FxMn (1350 rpm) at 60 C to FxMx (5777 rpm) at 95 C in >= 200 rpm
+steps, holds quiet FxMn during brief dips, and hands control back to SMC after
+90 s continuously below 55 C or immediately on SIGTERM/SIGINT/exit.
+Standard library only; state written to tmpfs (/run/m4max-fancurve/state.json).
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+CURVE_ON_C = 60.0
+CURVE_URGENT_C = 78.0
+CURVE_OFF_C = 55.0
+CURVE_MAX_C = 95.0
+CURVE_STEP = 200
+CURVE_ENTER_SAMPLES = 3
+CURVE_COOLDOWN_S = 90.0
+ATTR_WAIT = 90.0
+
+
+def uptime(path='/proc/uptime'):
+    try:
+        return float(Path(path).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.' + path.name + '.tmp')
+    tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + '\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def hottest_sensor(hwmon_root='/sys/class/hwmon'):
+    best = None
+    for name in sorted(Path(hwmon_root).glob('hwmon*/name')):
+        try:
+            if name.read_text().strip() != 'macsmc_hwmon':
+                continue
+        except OSError:
+            continue
+        for label in name.parent.glob('temp*_label'):
+            try:
+                text = label.read_text().strip()
+                if not text.startswith(('CPU ', 'GPU ')):
+                    continue
+                val = int(label.with_name(label.name.replace('_label', '_input')).read_text()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            best = val if best is None else max(best, val)
+    return best
+
+
+def curve_target(temp, fan_min, fan_max, manual):
+    if temp is None:
+        return fan_max
+    if temp < (CURVE_OFF_C if manual else CURVE_ON_C):
+        return 0
+    frac = min(1.0, max(0.0, (temp - CURVE_ON_C) / (CURVE_MAX_C - CURVE_ON_C)))
+    return max(fan_min, min(fan_max, int(round((fan_min + (fan_max - fan_min) * frac) / 50.0) * 50)))
+
+
+def desired_targets(temp, mono_now, minima, maxima, current, ctx):
+    any_manual = any(v > 0 for v in current.values())
+    if not any_manual:
+        ctx['cool_since'] = None
+        if temp is None or temp >= CURVE_URGENT_C:
+            ctx['hot_streak'] = CURVE_ENTER_SAMPLES
+        elif temp >= CURVE_ON_C:
+            ctx['hot_streak'] = ctx.get('hot_streak', 0) + 1
+        else:
+            ctx['hot_streak'] = 0
+        if ctx['hot_streak'] < CURVE_ENTER_SAMPLES:
+            return {label: 0 for label in minima}
+        return {label: curve_target(temp, minima[label], maxima[label], False) for label in minima}
+
+    ctx['hot_streak'] = CURVE_ENTER_SAMPLES
+    if temp is not None and temp < CURVE_OFF_C:
+        if ctx.get('cool_since') is None:
+            ctx['cool_since'] = mono_now
+        if mono_now - ctx['cool_since'] >= CURVE_COOLDOWN_S:
+            ctx['cool_since'] = None
+            ctx['hot_streak'] = 0
+            return {label: 0 for label in minima}
+        return {label: minima[label] for label in minima}
+
+    ctx['cool_since'] = None
+    return {label: curve_target(temp, minima[label], maxima[label], True) for label in minima}
+
+
+def find_fans(hwmon_root='/sys/class/hwmon'):
+    fans = {}
+    for name in sorted(Path(hwmon_root).glob('hwmon*/name')):
+        try:
+            if name.read_text().strip() != 'macsmc_hwmon':
+                continue
+        except OSError:
+            continue
+        for target in sorted(name.parent.glob('fan*_target')):
+            n = target.name[3:-len('_target')]
+            label = name.parent / ('fan%s_label' % n)
+            try:
+                text = label.read_text().strip() if label.exists() else 'fan' + n
+                if target.stat().st_mode & 0o200:
+                    fans[text] = {'dir': str(name.parent), 'n': n}
+            except OSError:
+                continue
+    return fans
+
+
+def read_attr(fan, attr):
+    try:
+        return int((Path(fan['dir']) / ('fan%s_%s' % (fan['n'], attr))).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_target(fan, value):
+    try:
+        (Path(fan['dir']) / ('fan%s_target' % fan['n'])).write_text('%d\n' % value)
+        return 'ok'
+    except OSError as error:
+        return 'error %s' % error.errno
+
+
+def handback_all(hwmon_root='/sys/class/hwmon'):
+    fans = find_fans(hwmon_root)
+    results = {}
+    for label, fan in fans.items():
+        cur = read_attr(fan, 'target')
+        if cur is None or cur > 0:
+            results[label] = write_target(fan, 0)
+        else:
+            results[label] = 'already_auto'
+    return results
+
+
+def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime'):
+    stop = False
+
+    def handle_stop(*_):
+        nonlocal stop
+        stop = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, handle_stop)
+
+    state = {'mode': 'curve', 'phase': 'starting', 'ok': None, 'curve_writes': []}
+    fans = {}
+    deadline = time.monotonic() + ATTR_WAIT
+    while not fans and time.monotonic() < deadline and not stop:
+        fans = find_fans(hwmon_root)
+        if not fans:
+            time.sleep(1.0)
+    if not fans:
+        state.update(ok=False, phase='no_writable_fans', uptime=round(uptime(uptime_file), 1))
+        atomic_json(state_path, state)
+        return 1
+
+    minima = {label: read_attr(f, 'min') for label, f in fans.items()}
+    maxima = {label: read_attr(f, 'max') for label, f in fans.items()}
+    if any(not minima[k] or not maxima[k] or minima[k] <= 0 or maxima[k] < minima[k] for k in fans):
+        state.update(ok=False, phase='invalid_fan_range', minima=minima, maxima=maxima,
+                     uptime=round(uptime(uptime_file), 1))
+        atomic_json(state_path, state)
+        return 1
+
+    current = {label: 0 for label in fans}
+    for label, fan in fans.items():
+        if (read_attr(fan, 'target') or 0) > 0:
+            write_target(fan, 0)
+
+    state.update(
+        ok=True,
+        phase='active',
+        fans={label: {'min': minima[label], 'max': maxima[label]} for label in fans},
+    )
+
+    ctx = {'hot_streak': 0, 'cool_since': None}
+    try:
+        while not stop:
+            temp = hottest_sensor(hwmon_root)
+            now = round(uptime(uptime_file), 1)
+            mono_now = time.monotonic()
+            wants = desired_targets(temp, mono_now, minima, maxima, current, ctx)
+            for label, fan in fans.items():
+                manual = current[label] > 0
+                want = wants[label]
+                if want == 0 and manual:
+                    res = write_target(fan, 0)
+                    current[label] = 0
+                    state['curve_writes'].append([now, label, 0, res])
+                elif want > 0 and (
+                    not manual
+                    or abs(want - current[label]) >= CURVE_STEP
+                    or (want == minima[label] and current[label] != minima[label] and temp is not None and temp < CURVE_OFF_C)
+                    or (want == maxima[label] and current[label] != maxima[label])
+                ):
+                    res = write_target(fan, want)
+                    if res == 'ok':
+                        current[label] = want
+                    state['curve_writes'].append([now, label, want, res])
+                del state['curve_writes'][:-120]
+            speeds = {label: read_attr(f, 'input') for label, f in fans.items()}
+            any_manual = any(v > 0 for v in current.values())
+            state.update(
+                uptime=now,
+                hot_c=round(temp, 2) if temp is not None else None,
+                targets=dict(current),
+                speeds=speeds,
+                manual=any_manual,
+            )
+            atomic_json(state_path, state)
+            time.sleep(1.0 if (any_manual or (temp is not None and temp >= CURVE_OFF_C)) else 2.0)
+    finally:
+        handback = {}
+        for label, fan in fans.items():
+            if current.get(label, 0) > 0 or (read_attr(fan, 'target') or 0) > 0:
+                handback[label] = write_target(fan, 0)
+                current[label] = 0
+        state.update(
+            phase='stopped',
+            manual=False,
+            targets=dict(current),
+            handback_writes=handback,
+            uptime=round(uptime(uptime_file), 1),
+        )
+        atomic_json(state_path, state)
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == '--handback':
+        hwmon = argv[2] if len(argv) >= 3 else '/sys/class/hwmon'
+        handback_all(hwmon)
+        return 0
+    state_path = argv[1] if len(argv) >= 2 else '/run/m4max-fancurve/state.json'
+    hwmon = argv[2] if len(argv) >= 3 else '/sys/class/hwmon'
+    return serve(state_path, hwmon_root=hwmon)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

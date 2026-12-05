@@ -1,0 +1,1 @@
+{"mhc": "mil-hwx-compiler 927013f program-0.hwx (59b7cd8d) run on this Mac's ANE via aned (cache entry provisioned and removed 2026-10-31), outputs/mhc-hwx/macos", "apple": "Apple zin_ane_compiler 9.509.0 model.hwx (b4ca6551) on this Mac's ANE, outputs/apple-hwx/proc1", "macos_ane_eval_median_ms": {"mhc": 0.0996, "apple": 0.0707}}

@@ -1,0 +1,22 @@
+{
+  "recipe": "build/recipes/linux-kboot-aurora-nixos-media.json",
+  "base": "49d5220916b80ce2ffe6efba762df3c661de30a3",
+  "version": "7.3.0",
+  "srcHash": "sha256-FIvBxZ1W8bfjhHx+tDNIz9W3++fKii2zhM/2/Wc9+kY=",
+  "patches": [
+    "0001-drm-apple-t6041-26b131-dcp-uuid.patch"
+  ],
+  "configs": [
+    "recipe-asahi.config",
+    "recipe-loop.config",
+    "recipe-aurora-j616c.config",
+    "recipe-aurora-j616c-aop-audio.config",
+    "recipe-nixos.config"
+  ],
+  "strict": "recipe-nixos.config",
+  "owner": "aurora-silicon",
+  "repo": "linux",
+  "dts": null,
+  "dtbName": "apple/t6041-j616c-aurora.dtb",
+  "rust": true
+}

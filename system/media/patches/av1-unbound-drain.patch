@@ -1,0 +1,93 @@
+--- a/src/context.c
++++ b/src/context.c
+@@ -1352,10 +1352,24 @@
+ 	 * surfaces may still be downloaded after this context goes away. Keep
+ 	 * failures on the surface instead of turning an aborted decode into a
+ 	 * successful read of stale pixels. */
+-	if (ctx->streaming && !ctx->failed) {
+-		for (unsigned int i = 0; i < ctx->nb_captures; i++) {
+-			surface = ctx->captures[i].surface;
+-			if (surface && surface != abandoned) {
++	if (!ctx->failed) {
++		/* AV1 can hold a complete target before binding CAPTURE or
++		 * starting the stream. Flush all attached complete targets.
++		 * CreateSurfaces is not covered by api_mutex: protect handle
++		 * iteration, but release the table lock before codec I/O. */
++		unsigned int pending_iter = 0;
++		for (;;) {
++			bool owned;
++			pthread_mutex_lock(&drv->mutex);
++			surface = v4l2r_handles_next(&drv->surfaces,
++						     &pending_iter, NULL);
++			owned = surface && surface->ctx == ctx && surface != abandoned;
++			pthread_mutex_unlock(&drv->mutex);
++			if (!surface)
++				break;
++			/* api_mutex prevents a selected, attached surface from
++			 * being detached or destroyed while this I/O runs. */
++			if (owned) {
+ 				VAStatus status = v4l2r_flush_surface(surface);
+ 				if (status != VA_STATUS_SUCCESS)
+ 					surface->decode_status = status;
+--- a/tests/api-lifecycle.c
++++ b/tests/api-lifecycle.c
+@@ -17,11 +17,20 @@
+ static struct VADriverVTable table;
+ static unsigned int renders, submissions;
+ static unsigned int flushes;
++static struct v4l2r_surface *deferred;
++static bool deferred_failure;
+ 
+ static VAStatus flush(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
+ {
+-    (void)ctx; (void)surface;
++    (void)ctx;
+     flushes++;
++    if (surface == deferred) {
++        deferred = NULL;
++        if (deferred_failure)
++            return VA_STATUS_ERROR_INVALID_BUFFER;
++        memset(surface->backing->map[0], 0x5a, surface->backing->plane_size[0]);
++        surface->status = VASurfaceReady;
++    }
+     return VA_STATUS_SUCCESS;
+ }
+ 
+@@ -305,6 +314,27 @@
+         assert(table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_ERROR_SURFACE_BUSY);
+         assert(v4l2r_DestroyImage(&va, two.image_id) == VA_STATUS_SUCCESS);
+         assert(table.vaDestroySurfaces(&va, list, 2) == VA_STATUS_SUCCESS);
++    } else if (!strcmp(test, "context-deferred-unbound") ||
++               !strcmp(test, "context-deferred-unbound-failure")) {
++        backing(sid);
++        picture(a, sid, bid);
++        struct v4l2r_context *ctx = V4L2R_CONTEXT(drv, a);
++        struct v4l2r_surface *target = V4L2R_SURFACE(drv, sid);
++        /* A complete AV1 picture can wait for the next reference map
++         * before binding CAPTURE or starting the first stream. */
++        assert(!ctx->streaming && !ctx->nb_captures);
++        target->ctx = ctx;
++        target->capture_index = -1;
++        target->status = VASurfaceRendering;
++        deferred = target;
++        deferred_failure = strstr(test, "failure") != NULL;
++        flushes = 0;
++        assert(table.vaDestroyContext(&va, a) == VA_STATUS_SUCCESS);
++        assert(flushes == 1 && !deferred && !target->ctx);
++        assert(table.vaSyncSurface(&va, sid) ==
++            (deferred_failure ? VA_STATUS_ERROR_INVALID_BUFFER : VA_STATUS_SUCCESS));
++        assert(((unsigned char *)target->backing->map[0])[0] ==
++            (deferred_failure ? 0x42 : 0x5a));
+     } else if (!strcmp(test, "context-abort-reuse")) {
+         backing(sid);
+         assert(table.vaBeginPicture(&va, a, sid) == VA_STATUS_SUCCESS);
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -151,6 +151,7 @@
+                 'buffer-owner', 'buffer-recycled-context', 'image-buffer-lifetime',
+                 'image-derived-null', 'image-query-null', 'context-abort-reuse',
+                 'context-isolation', 'surface-active-access', 'image-surface-lifetime',
++                'context-deferred-unbound', 'context-deferred-unbound-failure',
+                 'vpp-source-lifetime']
+   test('api-' + case, api_lifecycle, args: [case], timeout: 10)
+ endforeach

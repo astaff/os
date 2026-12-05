@@ -1,0 +1,185 @@
+--- a/src/codec_av1.c
++++ b/src/codec_av1.c
+@@ -45,6 +45,11 @@
+ 	unsigned int nb_va_slices;
+ 	unsigned int alloc_va_slices;
+ 	unsigned int slices_consumed;
++	/* Chrome sends tile DATA before its slice parameters. Keep that
++	 * data span until parameters arrive, without copying it twice. */
++	bool tile_data_pending;
++	uint32_t tile_data_base;
++	size_t tile_data_size;
+ 
+ 	/*
+ 	 * One-frame submission deferral. refresh_frame_flags (which DPB slots
+@@ -621,6 +626,7 @@
+ 	codec->num_tiles = 0;
+ 	codec->nb_va_slices = 0;
+ 	codec->slices_consumed = 0;
++	codec->tile_data_pending = false;
+ 
+ 	return VA_STATUS_SUCCESS;
+ }
+@@ -647,15 +653,12 @@
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
+-static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
+-				  struct v4l2r_buffer *buf)
+-{
+-	struct av1_context *codec = ctx->codec_priv;
+-	uint32_t base = ctx->pic.output ? ctx->pic.output->bytesused : 0;
++static VAStatus av1_store_tiles(struct av1_context *codec, uint32_t base,
++			       size_t data_size)
++{
+ 	unsigned int pending = codec->nb_va_slices - codec->slices_consumed;
+-	VAStatus status;
+-
+-	if (codec->num_tiles + pending > V4L2_AV1_MAX_TILE_COUNT)
++
++	if (!pending || codec->num_tiles + pending > V4L2_AV1_MAX_TILE_COUNT)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+ 	if (v4l2r_array_reserve((void **)&codec->tiles, &codec->alloc_tiles,
+@@ -667,25 +670,52 @@
+ 		const VASliceParameterBufferAV1 *va_slice =
+ 			&codec->va_slices[codec->slices_consumed];
+ 
+-		codec->tiles[codec->num_tiles] =
++		if (va_slice->slice_data_offset > data_size ||
++		    va_slice->slice_data_size > data_size - va_slice->slice_data_offset ||
++		    va_slice->slice_data_offset > UINT32_MAX - base)
++			return VA_STATUS_ERROR_INVALID_BUFFER;
++
++		codec->tiles[codec->num_tiles++] =
+ 			(struct v4l2_ctrl_av1_tile_group_entry) {
+ 			.tile_offset = base + va_slice->slice_data_offset,
+ 			.tile_size = va_slice->slice_data_size,
+ 			.tile_row = va_slice->tile_row,
+ 			.tile_col = va_slice->tile_column,
+ 		};
+-
+-		codec->num_tiles++;
+ 		codec->slices_consumed++;
+ 	}
+-
+-	status = v4l2r_append_output(ctx, buf->data,
+-				     (size_t)buf->element_size *
+-				     buf->nb_elements);
+-	if (status != VA_STATUS_SUCCESS)
+-		return status;
+-
+ 	return VA_STATUS_SUCCESS;
++}
++
++static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
++				  struct v4l2r_buffer *buf)
++{
++	struct av1_context *codec = ctx->codec_priv;
++	uint32_t base = ctx->pic.output ? ctx->pic.output->bytesused : 0;
++	size_t data_size = v4l2r_buffer_bytes(buf);
++	VAStatus status;
++
++	/* Complete a preceding DATA-before-PARAMETERS pair before starting
++	 * another data span. Ambiguous unmatched spans are rejected. */
++	if (codec->tile_data_pending) {
++		status = av1_store_tiles(codec, codec->tile_data_base,
++					codec->tile_data_size);
++		if (status != VA_STATUS_SUCCESS)
++			return status;
++		codec->tile_data_pending = false;
++	}
++
++	if (codec->nb_va_slices > codec->slices_consumed) {
++		status = av1_store_tiles(codec, base, data_size);
++		if (status != VA_STATUS_SUCCESS)
++			return status;
++	} else {
++		codec->tile_data_pending = true;
++		codec->tile_data_base = base;
++		codec->tile_data_size = data_size;
++	}
++
++	return v4l2r_append_output(ctx, buf->data, data_size);
+ }
+ 
+ /*
+@@ -902,6 +932,13 @@
+ {
+ 	struct av1_context *codec = ctx->codec_priv;
+ 
++	if (codec->tile_data_pending) {
++		VAStatus status = av1_store_tiles(codec, codec->tile_data_base,
++						 codec->tile_data_size);
++		if (status != VA_STATUS_SUCCESS)
++			return status;
++		codec->tile_data_pending = false;
++	}
+ 	if (!codec->have_pic || !codec->num_tiles)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+--- a/tests/av1-reftrace.c
++++ b/tests/av1-reftrace.c
+@@ -204,6 +204,7 @@
+ static VADecPictureParameterBufferAV1 pic;
+ static VASliceParameterBufferAV1 slice;
+ static unsigned char tiles[16];
++static bool data_first;
+ 
+ static void picture(unsigned int target, unsigned int type, unsigned int hint)
+ {
+@@ -236,16 +237,14 @@
+     buf = (struct v4l2r_buffer) { .type = VAPictureParameterBufferType,
+         .data = &pic, .nb_elements = 1, .element_size = sizeof(pic) };
+     status = av1_render_buffer(ctx, &buf);
+-    if (status == VA_STATUS_SUCCESS) {
+-        buf = (struct v4l2r_buffer) { .type = VASliceParameterBufferType,
+-            .data = &slice, .nb_elements = 1, .element_size = sizeof(slice) };
+-        status = av1_render_buffer(ctx, &buf);
+-    }
+-    if (status == VA_STATUS_SUCCESS) {
+-        buf = (struct v4l2r_buffer) { .type = VASliceDataBufferType,
+-            .data = tiles, .nb_elements = 1, .element_size = sizeof(tiles) };
+-        status = av1_render_buffer(ctx, &buf);
+-    }
++    struct v4l2r_buffer params = { .type = VASliceParameterBufferType,
++        .data = &slice, .nb_elements = 1, .element_size = sizeof(slice) };
++    struct v4l2r_buffer data = { .type = VASliceDataBufferType,
++        .data = tiles, .nb_elements = 1, .element_size = sizeof(tiles) };
++    if (status == VA_STATUS_SUCCESS)
++        status = av1_render_buffer(ctx, data_first ? &data : &params);
++    if (status == VA_STATUS_SUCCESS)
++        status = av1_render_buffer(ctx, data_first ? &params : &data);
+     if (status == VA_STATUS_SUCCESS)
+         status = av1_end_picture(ctx);
+     ctx->in_picture = false;
+@@ -398,6 +397,18 @@
+         assert(!unsetenv("LIBVA_V4L2_TRACE"));
+     assert(dup2(fileno(sink), STDERR_FILENO) == STDERR_FILENO);
+     setup();
++    data_first = !strncmp(argv[1], "data-first", 10);
++    if (!strcmp(argv[1], "data-first-bounds")) {
++        picture(0, 0, 0);
++        slice.slice_data_offset = sizeof(tiles);
++        assert(assemble() == VA_STATUS_ERROR_INVALID_BUFFER);
++        assert(!requests_queued && !log_count);
++        teardown();
++        log_reset();
++        fclose(sink);
++        printf("PASS DATA-before-PARAMETERS rejects out-of-span tile\n");
++        return 0;
++    }
+     if (!strncmp(argv[1], "required-", 9) || !strcmp(argv[1], "primary-bounds") ||
+         !strcmp(argv[1], "slot-bounds") || !strcmp(argv[1], "valid-primary") ||
+         !strcmp(argv[1], "key-default") || !strcmp(argv[1], "intra-default") ||
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -388,7 +388,7 @@
+     test('av1-reftrace-' + gate, av1_reftrace,
+          args: [gate, 'off', meson.current_build_dir() / ('av1-' + gate)], timeout: 15)
+   endforeach
+-  foreach case : ['basic', 'default', 'default-missing', 'default-foreign', 'failure',
++  foreach case : ['basic', 'data-first', 'data-first-bounds', 'default', 'default-missing', 'default-foreign', 'failure',
+                   'required-missing', 'required-foreign', 'required-failed', 'required-detached',
+                   'primary-bounds', 'slot-bounds', 'valid-primary', 'key-default',
+                   'intra-default', 'resilient-default', 'none-default']

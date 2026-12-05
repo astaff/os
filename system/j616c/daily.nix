@@ -1,0 +1,77 @@
+# J616c daily hardware integration: SMC thermal fan curve, Apple ISP 60 Hz setup,
+# DMA-heap/CEC udev rules, and manual ANE diagnostics.
+{ lib, pkgs, ... }:
+let
+  diagnostics = pkgs.runCommand "j616c-ane-diagnostics" { } ''
+    install -Dm755 ${./daily-tools/ane-job} $out/bin/ane-job
+    mkdir -p $out/share/j616c-ane/conv3x3
+    cp ${./daily-tools/conv3x3}/* $out/share/j616c-ane/conv3x3/
+  '';
+in
+{
+  # Boot command line + runtime vendor firmware path (/var/lib/os/firmware) +
+  # 85% AGX GPU memory ceiling (~52.9 GiB on 64 GiB M4 Max for 128K Q8_0 + GUI headroom).
+  boot.kernelParams = lib.mkForce ((lib.importJSON ./kernel-bootargs.json) ++ [
+    "firmware_class.path=/var/lib/os/firmware"
+    "aurora.mem_limit_pct=85"
+    "aurora.client_mem_limit_pct=85"
+  ]);
+
+  # H16 ANE remains a manual diagnostic interface (load explicitly when needed).
+  boot.blacklistedKernelModules = [ "ane" "ane_t6021" ];
+
+  environment.systemPackages = [ diagnostics ];
+
+  services.udev.extraRules = ''
+    SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"
+    SUBSYSTEM=="cec", GROUP="video", MODE="0660"
+    SUBSYSTEM=="video4linux", ATTR{name}=="Apple ISP*", RUN+="${pkgs.python3}/bin/python3 -I -B /etc/m4max/isp-60hz.py %N"
+  '';
+
+  environment.etc."m4max/isp-60hz.py" = {
+    source = ./isp-60hz.py;
+    mode = "0755";
+  };
+  environment.etc."m4max/fancurve.py" = {
+    source = ./fancurve.py;
+    mode = "0755";
+  };
+
+  systemd.services.m4max-gpu-tuning = {
+    description = "M4 Max AGX3 GPU memory limit (85%), High Power profile, and P-core IRQ affinity";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-udevd.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "m4max-gpu-tuning" ''
+        set -euo pipefail
+        if [ -w /sys/devices/platform/28a600000.gpu/gpu_mem_limit_pct ]; then
+          echo 85 > /sys/devices/platform/28a600000.gpu/gpu_mem_limit_pct
+        fi
+        if [ -w /sys/class/platform-profile/platform-profile-0/profile ]; then
+          echo performance > /sys/class/platform-profile/platform-profile-0/profile
+        fi
+        gpu_irq="$(${pkgs.gawk}/bin/awk '/28a600000\.mailbox-recv/{sub(/:/, "", $1); print $1; exit}' /proc/interrupts || true)"
+        if [ -n "$gpu_irq" ] && [ -w "/proc/irq/$gpu_irq/smp_affinity_list" ]; then
+          echo 0,5-9 > "/proc/irq/$gpu_irq/smp_affinity_list"
+        fi
+      '';
+    };
+  };
+
+  systemd.services.m4max-fancurve = {
+    description = "M4 Max SMC thermal fan curve (silent <55 C, smooth 1350..5777 rpm 60..95 C)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-udevd.service" ];
+    serviceConfig = {
+      Type = "simple";
+      RuntimeDirectory = "m4max-fancurve";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -B /etc/m4max/fancurve.py /run/m4max-fancurve/state.json";
+      ExecStopPost = "-${pkgs.python3}/bin/python3 -I -B /etc/m4max/fancurve.py --handback";
+      Restart = "on-failure";
+      RestartSec = "5s";
+      TimeoutStopSec = "15s";
+    };
+  };
+}

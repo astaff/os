@@ -1,0 +1,41 @@
+# Mirrored from the Host's /etc/nixos/quick-settings.nix (2026-10-18). Changes are
+# marked "m4-max:".
+#
+# DankMaterialShell: niri-native bar and GNOME-style quick settings (Wi-Fi,
+# Bluetooth, volume and brightness sliders, power profiles, night light, dark
+# mode, battery, power menu), system tray and notifications. It drives iwd +
+# systemd-networkd directly; NetworkManager is not needed.
+#
+# It replaces waybar (bar and tray) and mako (DMS owns the notification
+# service). swayidle/swaylock stay: they keep the declarative lock and
+# screen-off timeouts. impala, bluetui and wiremix remain installed.
+#
+# m4-max: DMS comes from the flake's nixpkgs (7a0f122: dms-shell 1.6.2, quickshell
+# 0.3.1); the Host's nixpkgs (55bfb4d) has 1.6.3 / 0.3.2, the same module.
+{ lib, host, ... }:
+{
+  # dms.service, started by niri-session through graphical-session.target.
+  programs.dms-shell.enable = true;
+
+  # m4-max: the module turns on hardware.i2c (i2c-dev + group i2c) for DDC/CI
+  # brightness of external monitors. The Mac's I2C buses carry the USB-PD
+  # controllers the loop keeps away from (tps6598x is refused, j616c/default.nix),
+  # and the panel's brightness is DCP's, not DDC.
+  hardware.i2c.enable = lib.mkForce false;
+
+  # m4-max: DMS's power menu offers suspend; there is none on this Mac (DESIGN.md
+  # §9): s2idle would stop feeding the watchdog and WD1 would reset the Mac.
+  systemd.sleep.settings.Sleep = {
+    AllowSuspend = "no";
+    AllowHibernation = "no";
+    AllowHybridSleep = "no";
+    AllowSuspendThenHibernate = "no";
+  };
+
+  home-manager.users = lib.optionalAttrs ((host.user or "") != "" && (host.user or "") != "user") {
+    ${host.user} = {
+      programs.waybar.enable = lib.mkForce false;
+      services.mako.enable = lib.mkForce false;
+    };
+  };
+}

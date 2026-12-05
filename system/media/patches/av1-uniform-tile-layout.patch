@@ -1,0 +1,199 @@
+--- a/src/codec_av1.c
++++ b/src/codec_av1.c
+@@ -167,7 +167,48 @@
+ 	return (diff & (m - 1)) - (diff & m);
+ }
+ 
+-static void av1_fill_frame(struct v4l2r_context *ctx)
++/* VA-API omits explicit dimensions for uniform tiles and may omit the
++ * final dimension for nonuniform tiles. Derive the actual superblock layout
++ * (AV1 5.9.15), including clipped edge tiles, before emitting V4L2 controls. */
++static bool av1_fill_tile_axis(uint32_t pixels, unsigned int sb_shift,
++			       unsigned int count, const uint16_t dimensions[63],
++			       bool uniform, uint32_t *starts, uint32_t *sizes)
++{
++	uint32_t mi_extent = 2 * ((pixels + 7) >> 3);
++	uint32_t sb_mi = 1u << sb_shift;
++	uint32_t sb_extent = (mi_extent + sb_mi - 1) >> sb_shift;
++	uint32_t position = 0, uniform_size = 0;
++
++	if (!count || count > sb_extent)
++		return false;
++	if (uniform) {
++		unsigned int slots = 1;
++		while (slots < count)
++			slots <<= 1;
++		uniform_size = (sb_extent + slots - 1) / slots;
++	}
++	for (unsigned int i = 0; i < count; i++) {
++		uint32_t remaining = sb_extent - position;
++		uint32_t size;
++		if (uniform)
++			size = uniform_size < remaining ? uniform_size : remaining;
++		else if (i + 1 == count)
++			size = remaining;
++		else
++			size = (uint32_t)dimensions[i] + 1;
++		if (!size || size > remaining)
++			return false;
++		starts[i] = position << sb_shift;
++		sizes[i] = size - 1;
++		position += size;
++	}
++	if (position != sb_extent)
++		return false;
++	starts[count] = mi_extent;
++	return true;
++}
++
++static VAStatus av1_fill_frame(struct v4l2r_context *ctx)
+ {
+ 	struct av1_context *codec = ctx->codec_priv;
+ 	const VADecPictureParameterBufferAV1 *pic = &codec->va_pic;
+@@ -178,7 +219,6 @@
+ 	/* Superblock size in units of 4x4 mode info blocks (log2). */
+ 	unsigned int sb_shift =
+ 		pic->seq_info_fields.fields.use_128x128_superblock ? 5 : 4;
+-	uint32_t mi_start;
+ 	/* tile_cols/tile_rows are client-supplied uint8_t; clamp to the control
+ 	 * array bounds so the loops and terminator stores below cannot run off
+ 	 * the end of tile_info on a malformed frame. */
+@@ -297,32 +337,16 @@
+ 	if (pic->pic_info_fields.bits.uniform_tile_spacing_flag)
+ 		frame->tile_info.flags |= V4L2_AV1_TILE_INFO_FLAG_UNIFORM_TILE_SPACING;
+ 
+-	/* VA carries at most 63 explicit tile dimensions (width/height_in_sbs
+-	 * arrays); the final tile size is derived from the mi_*_starts
+-	 * terminator, so bound the reads to the VA array size. */
+-	mi_start = 0;
+-	for (unsigned int i = 0; i < tile_cols; i++) {
+-		frame->tile_info.mi_col_starts[i] = mi_start;
+-		if (i < 63) {
+-			frame->tile_info.width_in_sbs_minus_1[i] =
+-				pic->width_in_sbs_minus_1[i];
+-			mi_start += (pic->width_in_sbs_minus_1[i] + 1) << sb_shift;
+-		}
+-	}
+-	frame->tile_info.mi_col_starts[tile_cols] =
+-		2 * ((frame_width + 7) >> 3);
+-
+-	mi_start = 0;
+-	for (unsigned int i = 0; i < tile_rows; i++) {
+-		frame->tile_info.mi_row_starts[i] = mi_start;
+-		if (i < 63) {
+-			frame->tile_info.height_in_sbs_minus_1[i] =
+-				pic->height_in_sbs_minus_1[i];
+-			mi_start += (pic->height_in_sbs_minus_1[i] + 1) << sb_shift;
+-		}
+-	}
+-	frame->tile_info.mi_row_starts[tile_rows] =
+-		2 * ((frame_height + 7) >> 3);
++	bool uniform = pic->pic_info_fields.bits.uniform_tile_spacing_flag;
++	if (!av1_fill_tile_axis(frame_width, sb_shift, tile_cols,
++				pic->width_in_sbs_minus_1, uniform,
++				frame->tile_info.mi_col_starts,
++				frame->tile_info.width_in_sbs_minus_1) ||
++	    !av1_fill_tile_axis(frame_height, sb_shift, tile_rows,
++				pic->height_in_sbs_minus_1, uniform,
++				frame->tile_info.mi_row_starts,
++				frame->tile_info.height_in_sbs_minus_1))
++		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
+ 	if (pic->qmatrix_fields.bits.using_qmatrix)
+ 		frame->quantization.flags |= V4L2_AV1_QUANTIZATION_FLAG_USING_QMATRIX;
+@@ -512,6 +536,8 @@
+ 			}
+ 		}
+ 	}
++	return VA_STATUS_SUCCESS;
++
+ }
+ 
+ static void av1_fill_film_grain(struct av1_context *codec)
+@@ -910,8 +936,10 @@
+ 				return status;
+ 		}
+ 		av1_fill_sequence(codec);
+-		av1_fill_frame(ctx);
+-		VAStatus status = av1_validate_primary(ctx);
++		VAStatus status = av1_fill_frame(ctx);
++		if (status != VA_STATUS_SUCCESS)
++			return status;
++		status = av1_validate_primary(ctx);
+ 		if (status != VA_STATUS_SUCCESS)
+ 			return status;
+ 		if (codec->has_film_grain)
+--- a/tests/av1-reftrace.c
++++ b/tests/av1-reftrace.c
+@@ -397,6 +397,60 @@
+         assert(!unsetenv("LIBVA_V4L2_TRACE"));
+     assert(dup2(fileno(sink), STDERR_FILENO) == STDERR_FILENO);
+     setup();
++    if (!strncmp(argv[1], "uniform-", 8) || !strcmp(argv[1], "nonuniform-tail")) {
++        picture(0, 0, 0);
++        pic.frame_width_minus1 = 639;
++        pic.frame_height_minus1 = 383;
++        pic.pic_info_fields.bits.uniform_tile_spacing_flag = 1;
++        /* Chrome is entitled to leave these arrays zero; poison them
++         * instead to prove the uniform path ignores client values. */
++        memset(pic.width_in_sbs_minus_1, 0xa5, sizeof(pic.width_in_sbs_minus_1));
++        memset(pic.height_in_sbs_minus_1, 0xa5, sizeof(pic.height_in_sbs_minus_1));
++        if (!strcmp(argv[1], "uniform-edge")) {
++            pic.tile_cols = 4; pic.tile_rows = 2;
++        } else if (!strcmp(argv[1], "uniform-128")) {
++            pic.seq_info_fields.fields.use_128x128_superblock = 1;
++            pic.tile_cols = 3; pic.tile_rows = 2;
++        } else if (!strcmp(argv[1], "nonuniform-tail")) {
++            pic.pic_info_fields.bits.uniform_tile_spacing_flag = 0;
++            pic.tile_cols = 3;
++            pic.width_in_sbs_minus_1[0] = 2;
++            pic.width_in_sbs_minus_1[1] = 1;
++        } else if (!strcmp(argv[1], "uniform-impossible")) {
++            pic.tile_cols = 3; /* Ten SBs cannot form three uniform tiles. */
++        }
++        struct v4l2r_buffer params = { .type = VAPictureParameterBufferType,
++            .data = &pic, .nb_elements = 1, .element_size = sizeof(pic) };
++        VAStatus result = av1_render_buffer(ctx, &params);
++        if (!strcmp(argv[1], "uniform-impossible")) {
++            assert(result == VA_STATUS_ERROR_INVALID_BUFFER);
++        } else {
++            assert(result == VA_STATUS_SUCCESS);
++            const struct v4l2_av1_tile_info *t = &codec.frame.tile_info;
++            assert(t->mi_col_starts[pic.tile_cols] == 160);
++            assert(t->mi_row_starts[pic.tile_rows] == 96);
++            if (!strcmp(argv[1], "uniform-edge")) {
++                assert(t->width_in_sbs_minus_1[0] == 2 && t->width_in_sbs_minus_1[3] == 0);
++                assert(t->height_in_sbs_minus_1[0] == 2 && t->height_in_sbs_minus_1[1] == 2);
++                assert(t->mi_col_starts[3] == 144 && t->mi_row_starts[1] == 48);
++            } else if (!strcmp(argv[1], "uniform-128")) {
++                assert(t->width_in_sbs_minus_1[0] == 1 && t->width_in_sbs_minus_1[2] == 0);
++                assert(t->height_in_sbs_minus_1[0] == 1 && t->height_in_sbs_minus_1[1] == 0);
++                assert(t->mi_col_starts[2] == 128 && t->mi_row_starts[1] == 64);
++            } else if (!strcmp(argv[1], "nonuniform-tail")) {
++                assert(t->width_in_sbs_minus_1[0] == 2 && t->width_in_sbs_minus_1[1] == 1);
++                assert(t->width_in_sbs_minus_1[2] == 4 && t->height_in_sbs_minus_1[0] == 5);
++                assert(t->mi_col_starts[2] == 80);
++            } else {
++                assert(t->width_in_sbs_minus_1[0] == 9);
++                assert(t->height_in_sbs_minus_1[0] == 5);
++            }
++        }
++        assert(!requests_queued && !log_count);
++        teardown(); log_reset(); fclose(sink);
++        printf("PASS %s VA-to-V4L2 tile geometry\n", argv[1]);
++        return 0;
++    }
+     data_first = !strncmp(argv[1], "data-first", 10);
+     if (!strcmp(argv[1], "data-first-bounds")) {
+         picture(0, 0, 0);
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -389,7 +389,7 @@
+     test('av1-reftrace-' + gate, av1_reftrace,
+          args: [gate, 'off', meson.current_build_dir() / ('av1-' + gate)], timeout: 15)
+   endforeach
+-  foreach case : ['basic', 'data-first', 'data-first-bounds', 'default', 'default-missing', 'default-foreign', 'failure',
++  foreach case : ['basic', 'uniform-layout', 'uniform-edge', 'uniform-128', 'uniform-impossible', 'nonuniform-tail', 'data-first', 'data-first-bounds', 'default', 'default-missing', 'default-foreign', 'failure',
+                   'required-missing', 'required-foreign', 'required-failed', 'required-detached',
+                   'primary-bounds', 'slot-bounds', 'valid-primary', 'key-default',
+                   'intra-default', 'resilient-default', 'none-default']

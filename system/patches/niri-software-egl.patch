@@ -1,0 +1,34 @@
+diff -ru a/resources/niri-session b/resources/niri-session
+--- a/resources/niri-session	2026-10-02 09:26:20.348853391 -0400
++++ b/resources/niri-session	2026-10-02 09:26:20.366198896 -0400
+@@ -33,7 +33,8 @@
+     systemctl --user reset-failed
+ 
+     # Import the login manager environment.
+-    systemctl --user import-environment
++    # m4-max: name the variables (import-environment without a list is deprecated)
++    systemctl --user import-environment $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+ 
+     # DBus activation environment is independent from systemd. While most of
+     # dbus-activated services are already using `SystemdService` directive, some
+diff -ru a/src/backend/tty.rs b/src/backend/tty.rs
+--- a/src/backend/tty.rs	2026-10-02 09:26:20.347026899 -0400
++++ b/src/backend/tty.rs	2026-10-02 09:26:20.366019284 -0400
+@@ -784,8 +784,16 @@
+             // Software EGL devices (e.g., llvmpipe/softpipe) are rejected for now. They have some
+             // problems (segfault on importing dmabufs from other renderers) and need to be
+             // excluded from some places like DRM leasing.
++            // m4-max (J616c): a display-only KMS device (apple-drm/DCP) is the only device and
++            // llvmpipe through Mesa's kms_swrast its only renderer, so there are no other
++            // renderers to import from. NIRI_ALLOW_SOFTWARE_EGL=1 accepts it.
++            let allow_software =
++                std::env::var_os("NIRI_ALLOW_SOFTWARE_EGL").is_some_and(|v| v == "1");
++            if egl_device.is_software() && allow_software {
++                warn!("using a software EGL renderer (NIRI_ALLOW_SOFTWARE_EGL=1)");
++            }
+             ensure!(
+-                !egl_device.is_software(),
++                !egl_device.is_software() || allow_software,
+                 "software EGL renderers are skipped"
+             );
+ 

@@ -1,0 +1,613 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Harvested macOS installer metadata written to `/var/lib/os/install-meta.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallMeta {
+    #[serde(default, alias = "timeZone")]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default, alias = "keymap")]
+    pub keyboard: Option<String>,
+    #[serde(default)]
+    pub machine_model: Option<String>,
+    #[serde(default)]
+    pub macos_version: Option<String>,
+}
+
+impl InstallMeta {
+    pub fn load_or_default(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn effective_timezone(&self) -> String {
+        self.timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UTC")
+            .to_string()
+    }
+
+    pub fn effective_locale(&self) -> String {
+        self.locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en_US.UTF-8")
+            .to_string()
+    }
+
+    pub fn effective_language(&self) -> String {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.effective_locale())
+    }
+
+    pub fn effective_keyboard(&self) -> String {
+        self.keyboard
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us")
+            .to_string()
+    }
+}
+
+/// Validate RFC-1123 single-label hostname (lowercase ASCII alphanumerics and '-', 1..=63 chars).
+pub fn validate_hostname(input: &str) -> Result<String, String> {
+    let h = input.trim();
+    if h.is_empty() {
+        return Err("Machine name cannot be empty.".into());
+    }
+    if h.len() > 63 {
+        return Err("Machine name must be 63 characters or fewer.".into());
+    }
+    if h.starts_with('-') || h.ends_with('-') {
+        return Err("Machine name cannot start or end with '-'.".into());
+    }
+    if !h
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("Use lowercase letters (a-z), digits (0-9), and '-' only.".into());
+    }
+    Ok(h.to_string())
+}
+
+const RESERVED_USERS: &[&str] = &[
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "nobody",
+    "nogroup",
+    "greeter",
+    "systemd-network",
+    "systemd-resolve",
+    "messagebus",
+];
+
+/// Validate POSIX username (`^[a-z_][a-z0-9_-]{0,31}$`, excluding reserved system accounts).
+pub fn validate_username(input: &str) -> Result<String, String> {
+    let u = input.trim();
+    if u.is_empty() {
+        return Err("Username cannot be empty.".into());
+    }
+    if u.len() > 32 {
+        return Err("Username must be 32 characters or fewer.".into());
+    }
+    let bytes = u.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'_') {
+        return Err("Username must start with a lowercase letter (a-z) or '_'.".into());
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err("Username may only contain a-z, 0-9, '_', and '-'.".into());
+    }
+    if RESERVED_USERS.contains(&u) || u.starts_with("nixbld") {
+        return Err(format!("Username '{u}' is reserved by the system."));
+    }
+    Ok(u.to_string())
+}
+
+/// Validate non-empty password and matching confirmation.
+pub fn validate_password(password: &str, confirm: &str) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("Password cannot be empty.".into());
+    }
+    if password != confirm {
+        return Err("Passwords do not match.".into());
+    }
+    Ok(())
+}
+
+/// Merge OOBE values and harvested macOS settings into an existing `host.json` object
+/// without dropping any pre-existing hardware/flake keys (`graphics`, `kernelBuild`, `audioAop`, etc.).
+pub fn merge_host_json(
+    existing_raw: Option<&str>,
+    hostname: &str,
+    username: &str,
+    meta: &InstallMeta,
+) -> Result<String, String> {
+    let mut obj: Map<String, Value> = match existing_raw {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Value>(raw)
+            .map_err(|e| format!("Invalid existing host.json: {e}"))?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "Existing host.json must be a JSON object".to_string())?,
+        _ => Map::new(),
+    };
+
+    obj.insert("hostname".into(), Value::String(hostname.to_string()));
+    obj.insert("user".into(), Value::String(username.to_string()));
+
+    if let Some(tz) = meta.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("timeZone".into(), Value::String(tz.to_string()));
+    } else if !obj.contains_key("timeZone") {
+        obj.insert("timeZone".into(), Value::String("UTC".into()));
+    }
+    if let Some(loc) = meta.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("locale".into(), Value::String(loc.to_string()));
+    } else if !obj.contains_key("locale") {
+        obj.insert("locale".into(), Value::String("en_US.UTF-8".into()));
+    }
+    if let Some(lang) = meta
+        .language
+        .as_deref()
+        .or(meta.locale.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("language".into(), Value::String(lang.to_string()));
+    } else if !obj.contains_key("language") {
+        obj.insert("language".into(), Value::String("en_US.UTF-8".into()));
+    }
+    if let Some(kb) = meta.keyboard.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("keyboard".into(), Value::String(kb.to_string()));
+    } else if !obj.contains_key("keyboard") {
+        obj.insert("keyboard".into(), Value::String("us".into()));
+    }
+
+    let mut out = serde_json::to_string_pretty(&Value::Object(obj))
+        .map_err(|e| format!("Failed to serialize host.json: {e}"))?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Recursively copy `src` into `dst`, dereferencing symlinks into real writable files
+/// (`0644`, or `0755` when the source has an executable bit) so apps like `pi`, DMS,
+/// niri, and Ghostty can edit configs freely without hitting read-only `/nix/store` links.
+fn copy_tree_dereferencing(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+    }
+    let entries = fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry in {}: {e}", src.display()))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        // Follow symlinks so Nix store entries in `/etc/os` materialize as real files.
+        let meta = fs::metadata(&src_path)
+            .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+        if meta.is_dir() {
+            copy_tree_dereferencing(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            if dst_path.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&dst_path);
+            }
+            fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("copy {} -> {}: {e}", src_path.display(), dst_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if meta.permissions().mode() & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod {}: {e}", dst_path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Seed `/home/<username>` from `/etc/os` as real writable files (`.pi/agent/`,
+/// DankMaterialShell config/plugins/state, `niri/config.kdl`, Ghostty config/theme,
+/// and `AGENTS.md`).
+pub fn seed_user_home_from_os_template(
+    template_dir: &Path,
+    target_home: &Path,
+) -> Result<(), String> {
+    if !template_dir.is_dir() || template_dir == target_home {
+        return Ok(());
+    }
+    copy_tree_dereferencing(template_dir, target_home)
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyConfig<'a> {
+    pub host_json_path: &'a Path,
+    pub password_hash_path: &'a Path,
+    pub done_marker_path: &'a Path,
+    pub flake_dir: &'a Path,
+    pub dry_run: bool,
+}
+
+/// Apply OOBE configuration atomically (or simulate cleanly under `dry_run`).
+pub fn apply_oobe(
+    cfg: &ApplyConfig<'_>,
+    hostname: &str,
+    username: &str,
+    password: &str,
+    meta: &InstallMeta,
+) -> Result<String, String> {
+    let hostname = validate_hostname(hostname)?;
+    let username = validate_username(username)?;
+    validate_password(password, password)?;
+
+    let existing = fs::read_to_string(cfg.host_json_path).ok();
+    let merged = merge_host_json(existing.as_deref(), &hostname, &username, meta)?;
+
+    if cfg.dry_run {
+        return Ok(format!(
+            "[dry-run] validated hostname={hostname} user={username}\n\
+             [dry-run] would write {} ({} bytes)\n\
+             [dry-run] would write SHA-512 password hash to {}\n\
+             [dry-run] would set hostname={hostname}\n\
+             [dry-run] would seed /home/{username} from /etc/os (real writable files)\n\
+             [dry-run] would run: chpasswd for {username}\n\
+             [dry-run] would touch {}",
+            cfg.host_json_path.display(),
+            merged.len(),
+            cfg.password_hash_path.display(),
+            cfg.done_marker_path.display(),
+        ));
+    }
+
+    // 1. Atomic write of /etc/nixos/host.json (used by `sudo nixos-rebuild switch --flake ~/os/system#j616c` once online)
+    if let Some(parent) = cfg.host_json_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let tmp = cfg.host_json_path.with_extension("json.tmp");
+    fs::write(&tmp, &merged).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, cfg.host_json_path)
+        .map_err(|e| format!("rename -> {}: {e}", cfg.host_json_path.display()))?;
+
+    // 2. Write SHA-512 password hash for NixOS hashedPasswordFile (/var/lib/m4max/secrets/user-password.hash)
+    if let Some(parent) = cfg.password_hash_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut pw_proc = Command::new("openssl")
+        .args(["passwd", "-6", "-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn openssl passwd: {e}"))?;
+    if let Some(mut stdin) = pw_proc.stdin.take() {
+        stdin
+            .write_all(format!("{password}\n").as_bytes())
+            .map_err(|e| format!("write openssl stdin: {e}"))?;
+    }
+    let pw_out = pw_proc
+        .wait_with_output()
+        .map_err(|e| format!("wait openssl: {e}"))?;
+    if !pw_out.status.success() {
+        return Err(format!(
+            "openssl passwd failed: {}",
+            String::from_utf8_lossy(&pw_out.stderr)
+        ));
+    }
+    fs::write(cfg.password_hash_path, &pw_out.stdout)
+        .map_err(|e| format!("write {}: {e}", cfg.password_hash_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(cfg.password_hash_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", cfg.password_hash_path.display()))?;
+    }
+
+    // 3. Apply persistent hostname (falling back to --transient if /etc/hostname is read-only),
+    //    ensure user exists, seed writable user defaults from /etc/os, and set password via
+    //    chpasswd immediately (instant, zero offline nixos-rebuild stall).
+    let hn_ok = Command::new("hostnamectl")
+        .args(["set-hostname", &hostname])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !hn_ok {
+        let _ = Command::new("hostnamectl")
+            .args(["--transient", "set-hostname", &hostname])
+            .status();
+    }
+
+    let user_exists = Command::new("id")
+        .args(["-u", &username])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !user_exists {
+        let add_status = Command::new("useradd")
+            .args([
+                "-m",
+                "-G",
+                "wheel,video,audio,render,input,uinput",
+                "-s",
+                "/run/current-system/sw/bin/zsh",
+                &username,
+            ])
+            .status()
+            .map_err(|e| format!("spawn useradd: {e}"))?;
+        if !add_status.success() {
+            return Err(format!("useradd {username} failed (exit {add_status})"));
+        }
+    }
+
+    let user_home = std::path::PathBuf::from(format!("/home/{username}"));
+    let _ = seed_user_home_from_os_template(Path::new("/etc/os"), &user_home);
+
+    let mut chp = Command::new("chpasswd")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn chpasswd: {e}"))?;
+    if let Some(mut stdin) = chp.stdin.take() {
+        stdin
+            .write_all(format!("{username}:{password}\n").as_bytes())
+            .map_err(|e| format!("write chpasswd stdin: {e}"))?;
+    }
+    let chp_out = chp
+        .wait_with_output()
+        .map_err(|e| format!("wait chpasswd: {e}"))?;
+    if !chp_out.status.success() {
+        return Err(format!(
+            "chpasswd failed: {}",
+            String::from_utf8_lossy(&chp_out.stderr)
+        ));
+    }
+
+    // 3b. Move staged /var/lib/os/workspace + /etc/nixos into /home/<username>/os
+    //     (zero duplication) and symlink /etc/nixos -> /home/<username>/os/system so the
+    //     user owns their full writable NixOS flake + upstream git clones (linux/mesa/aura/llama.cpp).
+    let user_os = user_home.join("os");
+    let staged_ws = Path::new("/var/lib/os/workspace");
+    if user_home.is_dir() && !user_os.exists() {
+        if staged_ws.is_dir() {
+            let _ = fs::rename(staged_ws, &user_os);
+        } else {
+            let _ = fs::create_dir_all(&user_os);
+        }
+        let user_system = user_os.join("system");
+        let etc_nixos = Path::new("/etc/nixos");
+        if !user_system.exists()
+            && etc_nixos.is_dir()
+            && fs::symlink_metadata(etc_nixos)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            if fs::rename(etc_nixos, &user_system).is_ok() {
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(&user_system, etc_nixos);
+                }
+            }
+        }
+    }
+
+    if user_home.is_dir() {
+        let _ = Command::new("chown")
+            .args([
+                "-R",
+                &format!("{username}:users"),
+                &user_home.to_string_lossy(),
+            ])
+            .status();
+    }
+
+    // 4. Mark OOBE complete now that host.json, home dotfiles, password hash, and /etc/shadow are durable
+    if let Some(parent) = cfg.done_marker_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(cfg.done_marker_path, "done\n")
+        .map_err(|e| format!("write {}: {e}", cfg.done_marker_path.display()))?;
+
+    Ok(format!("Configured {hostname} for user {username}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn hostname_validation_rfc1123() {
+        assert_eq!(validate_hostname("m4-max").unwrap(), "m4-max");
+        assert_eq!(validate_hostname("j616c").unwrap(), "j616c");
+        assert_eq!(validate_hostname("a").unwrap(), "a");
+        assert!(validate_hostname("").is_err());
+        assert!(validate_hostname("-bad").is_err());
+        assert!(validate_hostname("bad-").is_err());
+        assert!(validate_hostname("BadCase").is_err());
+        assert!(validate_hostname("bad_under").is_err());
+        assert!(validate_hostname(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn username_validation_posix() {
+        assert_eq!(validate_username("alice").unwrap(), "alice");
+        assert_eq!(validate_username("dev_01-x").unwrap(), "dev_01-x");
+        assert!(validate_username("").is_err());
+        assert!(validate_username("root").is_err());
+        assert!(validate_username("greeter").is_err());
+        assert!(validate_username("nobody").is_err());
+        assert!(validate_username("nixbld1").is_err());
+        assert!(validate_username("1bad").is_err());
+        assert!(validate_username("Bad").is_err());
+        assert!(validate_username(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn password_validation_checks_non_empty_and_match() {
+        assert!(validate_password("secret123", "secret123").is_ok());
+        assert!(validate_password("", "").is_err());
+        assert!(validate_password("secret123", "secret124").is_err());
+    }
+
+    #[test]
+    fn merge_host_json_preserves_existing_hardware_keys() {
+        let existing = r#"{
+  "user": "user",
+  "hostname": "os",
+  "locale": "en_US.UTF-8",
+  "language": "en_US.UTF-8",
+  "keyboard": "us",
+  "timeZone": "UTC",
+  "scale": 2.0,
+  "kernelBuild": "native",
+  "graphics": "aurora",
+  "audioAop": true,
+  "audioAopAutoProtect": true,
+  "waydroid": false
+}"#;
+        let meta = InstallMeta {
+            timezone: Some("America/New_York".into()),
+            locale: Some("en_US.UTF-8".into()),
+            language: Some("en_US.UTF-8".into()),
+            keyboard: Some("us".into()),
+            machine_model: Some("Mac16,5".into()),
+            macos_version: Some("27.2.1".into()),
+        };
+        let merged = merge_host_json(Some(existing), "my-m4", "alice", &meta).unwrap();
+        let v: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["hostname"], "my-m4");
+        assert_eq!(v["user"], "alice");
+        assert_eq!(v["timeZone"], "America/New_York");
+        assert_eq!(v["locale"], "en_US.UTF-8");
+        assert_eq!(v["keyboard"], "us");
+        // All existing hardware keys preserved
+        assert_eq!(v["graphics"], "aurora");
+        assert_eq!(v["kernelBuild"], "native");
+        assert_eq!(v["audioAop"], true);
+        assert_eq!(v["audioAopAutoProtect"], true);
+        assert_eq!(v["scale"], 2.0);
+        assert_eq!(v["waydroid"], false);
+    }
+
+    #[test]
+    fn install_meta_parses_aliases() {
+        let raw = r#"{"timeZone":"Europe/Berlin","locale":"de_DE.UTF-8","keymap":"de"}"#;
+        let meta: InstallMeta = serde_json::from_str(raw).unwrap();
+        assert_eq!(meta.effective_timezone(), "Europe/Berlin");
+        assert_eq!(meta.effective_locale(), "de_DE.UTF-8");
+        assert_eq!(meta.effective_language(), "de_DE.UTF-8");
+        assert_eq!(meta.effective_keyboard(), "de");
+    }
+
+    #[test]
+    fn apply_oobe_dry_run_does_not_mutate_disk() {
+        let dir = TempDir::new().unwrap();
+        let host_json = dir.path().join("host.json");
+        fs::write(&host_json, r#"{"graphics":"aurora","kernelBuild":"native"}"#).unwrap();
+        let pw_hash = dir.path().join("user-password.hash");
+        let done = dir.path().join(".oobe-done");
+        let cfg = ApplyConfig {
+            host_json_path: &host_json,
+            password_hash_path: &pw_hash,
+            done_marker_path: &done,
+            flake_dir: dir.path(),
+            dry_run: true,
+        };
+        let meta = InstallMeta {
+            timezone: Some("America/New_York".into()),
+            ..Default::default()
+        };
+        let summary = apply_oobe(&cfg, "j616c", "alice", "hunter2", &meta).unwrap();
+        assert!(summary.contains("[dry-run]"));
+        assert!(!pw_hash.exists());
+        assert!(!done.exists());
+    }
+
+    #[test]
+    fn seed_user_home_from_os_template_materializes_writable_files() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("nix-store");
+        let etc_os = dir.path().join("etc-os");
+        let target = dir.path().join("home-alice");
+
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(etc_os.join(".pi/agent")).unwrap();
+        fs::create_dir_all(etc_os.join(".config/DankMaterialShell")).unwrap();
+        fs::create_dir_all(etc_os.join(".local/state/DankMaterialShell")).unwrap();
+
+        let store_pi = store.join("pi-settings.json");
+        fs::write(&store_pi, r#"{"defaultProvider":"llamacpp","defaultModel":"inkling-2-mini"}"#)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&store_pi, fs::Permissions::from_mode(0o444)).unwrap();
+            std::os::unix::fs::symlink(&store_pi, etc_os.join(".pi/agent/settings.json")).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::copy(&store_pi, etc_os.join(".pi/agent/settings.json")).unwrap();
+
+        fs::write(
+            etc_os.join(".config/DankMaterialShell/settings.json"),
+            r#"{"customThemeFile":"/nix/store/fake-theme/theme.json"}"#,
+        )
+        .unwrap();
+        fs::write(
+            etc_os.join(".local/state/DankMaterialShell/session.json"),
+            r#"{"wallpaperPath":"/nix/store/fake-wallpaper/art002e009288orig.jpg"}"#,
+        )
+        .unwrap();
+
+        seed_user_home_from_os_template(&etc_os, &target).unwrap();
+
+        let pi_dst = target.join(".pi/agent/settings.json");
+        let pi_meta = fs::symlink_metadata(&pi_dst).unwrap();
+        assert!(!pi_meta.file_type().is_symlink());
+        assert!(pi_meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(pi_meta.permissions().mode() & 0o777, 0o644);
+        }
+        // Confirm `pi` can overwrite its own settings freely
+        fs::write(&pi_dst, r#"{"defaultModel":"custom"}"#).unwrap();
+
+        let settings =
+            fs::read_to_string(target.join(".config/DankMaterialShell/settings.json")).unwrap();
+        assert!(settings.contains("/nix/store/fake-theme/theme.json"));
+        assert!(!settings.contains("/home/user/"));
+
+        let session =
+            fs::read_to_string(target.join(".local/state/DankMaterialShell/session.json")).unwrap();
+        assert!(session.contains("/nix/store/fake-wallpaper/art002e009288orig.jpg"));
+        assert!(!session.contains("/home/user/"));
+    }
+}

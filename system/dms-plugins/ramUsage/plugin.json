@@ -1,0 +1,20 @@
+{
+    "id": "ramUsage",
+    "name": "RAM Usage",
+    "description": "Live RAM usage from /proc/meminfo with a detail popout",
+    "version": "1.0.0",
+    "author": "astaff",
+    "type": "widget",
+    "capabilities": [
+        "dankbar-widget"
+    ],
+    "component": "./SysRamWidget.qml",
+    "settings": "./SysRamSettings.qml",
+    "icon": "memory",
+    "permissions": [
+        "process",
+        "settings_read",
+        "settings_write"
+    ],
+    "requires_dms": ">=1.6.0"
+}

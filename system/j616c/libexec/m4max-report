@@ -1,0 +1,165 @@
+#!/bin/sh
+# m4-max loop, NixOS side: report a handoff boot, then reset to macOS. The systemd
+# port of rootfs/overlay/usr/libexec/m4max/m4max-report (Alpine/OpenRC); the
+# evidence contract is the same, under the name nixos.json:
+#
+#  1. wait (<= 60 s) until systemd's boot job queue is empty (is-system-running
+#     --wait: "running" or "degraded"), the OpenRC "nothing starting" equivalent;
+#  2. nixos.json {id, nonce, manifest_sha256, boot_id, uptime, os, os_release,
+#     os_version, system, runlevel (default target), system_state,
+#     services_started[], failed_services[], kernel, root_mount, rw,
+#     rootfs_sha256, watchdog, esp, hold_seconds, mode} and nixos-kernel.log
+#     (dmesg), nixos-journal.log (this boot, tail 8 MB) into
+#     /var/lib/asahi-loop/<id>/ and, with the ESP mounted by PARTUUID,
+#     /esp/asahi-loop/runs/<id>/ (tmp name, rename, sync);
+#  3. handoff.env moves into the run's ext4 directory;
+#  4. "LOOP: finish: ..." and the optional hold (HOLD_SECONDS);
+#  5. product mode: umount the ESP, flush the NVMe, `systemctl reboot` (systemd's
+#     RuntimeWatchdog/RebootWatchdog keep WD1 fed through the shutdown; the kernel
+#     restarts through apple_wdt). Loop mode: stop kmsg-beat, umount the ESP,
+#     remount / read-only or fsfreeze it (macctl's debugfs needs a clean ext4),
+#     `loop-wdt --reset`. If that returns, the feeder is stopped and WD1 resets
+#     within 30 s.
+# Runs from m4max-report.service (ExecCondition: a handoff.env of this boot).
+# Every path can be redirected for Host tests, as the Alpine script.
+set -u
+lib=${M4MAX_LIB:?}
+. "$lib/handoff.sh"
+m4max_handoff_load || exit 0
+
+kmsg=${M4MAX_KMSG:-/dev/kmsg}
+esp=${M4MAX_ESP:-/run/m4max/esp}
+store=${M4MAX_STORE:-/var/lib/asahi-loop}
+proc=${M4MAX_PROC:-/proc}
+sysblock=${M4MAX_SYSBLOCK:-/sys/class/block}
+run=${M4MAX_RUN:-/run}
+wdt=${M4MAX_WDT:?}
+log() { printf '<6>LOOP: %s\n' "$*" >> "$kmsg" 2>/dev/null || :; }
+str() { printf '"%s"' "$(printf '%s' "$1" | tr -d '[:cntrl:]' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+jlist() { # jlist: stdin lines as a JSON array of strings
+    j_out=
+    while IFS= read -r j_l; do test -n "$j_l" && j_out="$j_out$(str "$j_l"),"; done
+    printf '[%s]' "${j_out%,}"
+}
+
+id=$HO_RUN_ID
+log "nixos: reporting run $id"
+state=$(timeout 60 systemctl is-system-running --wait 2>/dev/null)
+test -n "$state" || state=$(systemctl is-system-running 2>/dev/null)
+# The default target by its real name (default.target is an alias), and (bounded,
+# 30 s) until it is active: the report can come before the greeter is up.
+default_target=$(systemctl show -p Id --value default.target 2>/dev/null)
+i=0
+while test "$(systemctl is-active "$default_target" 2>/dev/null)" != active && test $i -lt 30; do
+    sleep 1; i=$((i + 1))
+done
+target_active=$(systemctl is-active "$default_target" 2>/dev/null)
+state=$(systemctl is-system-running 2>/dev/null)
+
+ext4_dir=$store/$id
+mkdir -p "$ext4_dir"
+espdev=
+for part in "$sysblock"/*; do
+    test -f "$part/uevent" || continue
+    grep -qix "PARTUUID=$HO_ESP_PARTUUID" "$part/uevent" && espdev=/dev/${part##*/}
+done
+esp_dir= esp_ok=false
+if test -n "$espdev"; then
+    mkdir -p "$esp"
+    if mount -t vfat -o sync,noatime "$espdev" "$esp" 2>/dev/null || grep -q " $esp vfat " "$proc/mounts"; then
+        test -d "$esp/asahi-loop/runs/$id" && esp_dir=$esp/asahi-loop/runs/$id && esp_ok=true
+    fi
+fi
+test "$esp_ok" = true || log "nixos: ESP run directory not available; ext4 store only"
+
+up=$(cut -d' ' -f1 "$proc/uptime")
+root_mount=$(awk '$2 == "/" { m = $1 " " $3 " " $4 } END { print m }' "$proc/mounts")
+rw=false
+case ",$(echo "$root_mount" | cut -d' ' -f3)," in *,rw,*) rw=true;; esac
+osrel=${M4MAX_OS_RELEASE:-/etc/os-release}
+pretty=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$osrel" 2>/dev/null)
+version=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$osrel" 2>/dev/null)
+work=$run/m4max-report
+mkdir -p "$work"
+publish() { # publish <file>: tmp name, rename, in each store that exists
+    for p_dir in "$ext4_dir" "$esp_dir"; do
+        test -n "$p_dir" && test -d "$p_dir" || continue
+        cp "$1" "$p_dir/.${1##*/}.tmp" && mv "$p_dir/.${1##*/}.tmp" "$p_dir/${1##*/}"
+    done
+    sync
+}
+write_report() { # nixos.json with the current $desktop
+cat > "$work/nixos.json" <<JSON
+{"id":"$id","nonce":"$HO_NONCE","manifest_sha256":"$HO_MANIFEST_SHA","boot_id":"$HO_BOOT_ID","uptime":$up,
+ "os":"nixos","os_release":$(str "$pretty"),"os_version":$(str "$version"),
+ "system":$(str "$(readlink -f /run/current-system)"),
+ "runlevel":$(str "$default_target"),"runlevel_active":$(test "$target_active" = active && echo true || echo false),
+ "targets_active":$(systemctl list-units --type=target --state=active --plain --no-legend 2>/dev/null | awk '{ print $1 }' | jlist),
+ "system_state":$(str "$state"),
+ "services_started":$(systemctl list-units --type=service --state=active --plain --no-legend 2>/dev/null | awk '{ print $1 }' | jlist),
+ "failed_services":$(systemctl list-units --state=failed --plain --no-legend 2>/dev/null | awk '{ print $1 }' | jlist),
+ "kernel":$(str "$(uname -r)"),"root_mount":$(str "$root_mount"),"rw":$rw,
+ "rootfs_sha256":"$HO_ROOTFS_SHA256","watchdog":$(str "$(cat "$run/loop-wdt.ready" 2>/dev/null)"),
+ "esp":$esp_ok,"hold_seconds":$HO_HOLD_SECONDS,"mode":"$HO_MODE",
+ "desktop":$desktop}
+JSON
+}
+# The desktop probe (m4max-desktop-probe: a niri session without login on the DCP
+# output, bounded, stopped again). Skipped without a connected KMS output.
+desktop='{"tried":false,"reason":"probe off (M4MAX_DESKTOP_PROBE)"}'
+# Opt-in (M4MAX_DESKTOP_PROBE=1 on m4max-report.service): stopping the probe's niri
+# powers the panel down, which crashed the DCP firmware on gravity. So the report and
+# the kernel log are published first; a hang in the probe then still leaves evidence.
+if test "${M4MAX_DESKTOP_PROBE:-0}" = 1 && test -x "$lib/m4max-desktop-probe"; then
+    desktop='{"tried":false,"reason":"probe pending (nixos.json is rewritten after it)"}'
+    write_report
+    dmesg > "$work/nixos-kernel.log" 2>/dev/null || :
+    publish "$work/nixos-kernel.log"
+    publish "$work/nixos.json"
+    log "nixos: desktop probe"
+    desktop=$(M4MAX_DESKTOP_WORK=$run/m4max/desktop-probe timeout 150 "$lib/m4max-desktop-probe" 2>"$work/desktop-probe.err")
+    case "$desktop" in "{"*"}") ;; *) desktop="{\"tried\":true,\"error\":$(str "$(tail -n 3 "$work/desktop-probe.err")")}";; esac
+    for f in "$run"/m4max/desktop-probe/*.log "$run"/m4max/desktop-probe/*.txt; do
+        test -f "$f" && { echo "== ${f##*/}"; tail -c 400000 "$f"; }
+    done > "$work/nixos-desktop.log" 2>/dev/null
+fi
+write_report
+dmesg > "$work/nixos-kernel.log" 2>/dev/null || :
+journalctl -b --no-pager -o short-monotonic 2>/dev/null | tail -c 8000000 > "$work/nixos-journal.log" || :
+publish "$work/nixos-kernel.log"
+publish "$work/nixos-journal.log"
+test -s "$work/nixos-desktop.log" && publish "$work/nixos-desktop.log"
+publish "$work/nixos.json"
+cp "$m4max_env" "$ext4_dir/.handoff.env.tmp" && mv "$ext4_dir/.handoff.env.tmp" "$ext4_dir/handoff.env"
+rm -f "$m4max_env"
+sync
+log "finish: run $id nixos report written (state $state, failed: $(systemctl list-units --state=failed --plain --no-legend 2>/dev/null | awk '{ printf "%s ", $1 }')); reset in $HO_HOLD_SECONDS s"
+
+hold=$HO_HOLD_SECONDS
+while test "$hold" -gt 0; do
+    sleep 1; hold=$((hold - 1))
+done
+if test "${HO_MODE:-loop}" = product; then
+    log "nixos: rebooting (product mode: systemd shutdown, apple_wdt restart)"
+    umount "$esp" 2>/dev/null || :
+    sync
+    sync /dev/nvme0n1 2>/dev/null || :
+    test -z "${M4MAX_TEST_EXIT:-}" || { echo "reboot" > "$run/m4max-test-reboot"; exit "$M4MAX_TEST_EXIT"; }
+    ${M4MAX_REBOOT:-systemctl reboot}
+    while :; do sleep 60; done
+fi
+log "nixos: resetting through WD1"
+systemctl kill --signal=KILL m4max-kmsg-beat.service 2>/dev/null || :
+sync
+umount "$esp" 2>/dev/null || :
+rootmnt=${M4MAX_ROOT:-/}
+journalctl --sync 2>/dev/null || :
+if mount -o remount,ro "$rootmnt" 2>/dev/null; then log "nixos: root read-only"
+elif fsfreeze -f "$rootmnt" 2>/dev/null; then log "nixos: root frozen"
+else log "nixos: root neither read-only nor frozen; ext4 journal may need recovery"
+fi
+"$wdt" --reset
+# The reset did not happen: stop feeding, WD1 resets within 30 s.
+systemctl kill --signal=STOP m4max-wdt.service 2>/dev/null || :
+test -z "${M4MAX_TEST_EXIT:-}" || exit "$M4MAX_TEST_EXIT"
+while :; do sleep 60; done

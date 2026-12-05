@@ -1,0 +1,24 @@
+# Local upstream source clones and build outputs
+/src/
+/build/
+result
+result-*
+
+# Per-machine host configuration (template is system/host.example.json)
+/system/host.json
+
+# Prebuilt kernel artifacts produced locally by ./system/build-kernel.sh
+/system/j616c/kernel-prebuilt/
+
+# Local model weights & disk images
+*.gguf
+*.img
+*.img.zst
+*.dmg
+*.tar
+*.tar.zst
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,5 @@
+Anthropic abbreviated mark: https://www.anthropic.com/ (official inline SVG, black/white variants)
+OpenAI Blossom: https://cdn.openai.com/brand/OpenAI-Logos-2025.zip (official SVGs)
+Brand marks belong to their respective owners.
+Antigravity mark: actual agy editor brand icon (antigravity.png, 512x512) from the
+antigravity-hub package (share/icons/hicolor/512x512/apps/antigravity.png). Theme-independent.

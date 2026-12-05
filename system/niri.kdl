@@ -1,0 +1,137 @@
+// niri config. Reference: https://yalter.github.io/niri/
+//
+// Key scheme (see mac-keys.nix for the app-level Cmd/Opt/Ctrl translation):
+//   Cmd (Super)      macOS system shortcuts: Space, Tab, `, Q, Shift+Q, Ctrl+Q
+//   Ctrl             Spaces: Ctrl+←/→ switch, Ctrl+↑ Mission Control (via xremap)
+//   Ctrl+Opt (Alt)   tiling, Rectangle-style. Ctrl+Opt+/ lists every bind.
+
+input {
+    mouse {
+        natural-scroll
+    }
+    keyboard {
+        xkb { layout "us"; }
+        numlock
+    }
+    touchpad {
+        tap
+        natural-scroll
+    }
+}
+
+// List outputs with `niri msg outputs`, then e.g.:
+// output "eDP-1" { scale 1.5; }
+
+layout {
+    gaps 12
+    center-focused-column "never"
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+    default-column-width { proportion 0.5; }
+    focus-ring {
+        width 3
+        active-color "#7fc8ff"
+        inactive-color "#505050"
+    }
+}
+
+prefer-no-csd
+hotkey-overlay { skip-at-startup; }
+screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"
+
+// Cmd+Tab / Cmd+` (and Alt+Tab) are niri's built-in recent-windows switcher.
+
+window-rule {
+    exclude app-id="^tui\\."
+    exclude app-id="^com\\.danklinux\\.dms$"
+    open-maximized true
+}
+
+// Wifi / bluetooth / audio TUIs opened from waybar float like macOS popovers
+window-rule {
+    match app-id="^tui\\."
+    open-floating true
+    default-column-width { fixed 960; }
+    default-window-height { fixed 640; }
+}
+
+binds {
+    // ── macOS system shortcuts ────────────────────────────────────────────
+    Super+Space hotkey-overlay-title="Spotlight: DMS launcher" { spawn "dms" "ipc" "call" "spotlight" "toggle"; }
+    Super+Q repeat=false hotkey-overlay-title="Quit (close window)" { close-window; }
+    Super+Ctrl+Q hotkey-overlay-title="Lock screen" { spawn "swaylock" "-f"; }
+    // m4-max: no "quit" binds: when niri exits the panel is powered down, which
+    // crashes the DCP firmware (black screen until a reboot). Restart instead.
+    Super+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
+    // Cmd+Shift+3/4/5 screenshots, Cmd+Ctrl+F fullscreen and Ctrl+arrows
+    // Spaces/Mission Control are sent by xremap straight to `niri msg`.
+
+    // ── Tiling: Ctrl+Opt ──────────────────────────────────────────────────
+    Ctrl+Alt+Slash { show-hotkey-overlay; }
+    Ctrl+Alt+T hotkey-overlay-title="Terminal: ghostty" { spawn "ghostty"; }
+
+    Ctrl+Alt+Left  { focus-column-left; }
+    Ctrl+Alt+Right { focus-column-right; }
+    Ctrl+Alt+Up    { focus-window-up; }
+    Ctrl+Alt+Down  { focus-window-down; }
+    Ctrl+Alt+H { focus-column-left; }
+    Ctrl+Alt+L { focus-column-right; }
+    Ctrl+Alt+K { focus-window-up; }
+    Ctrl+Alt+J { focus-window-down; }
+
+    Ctrl+Alt+Shift+Left  { move-column-left; }
+    Ctrl+Alt+Shift+Right { move-column-right; }
+    Ctrl+Alt+Shift+Up    { move-window-up; }
+    Ctrl+Alt+Shift+Down  { move-window-down; }
+    Ctrl+Alt+Shift+H { move-column-left; }
+    Ctrl+Alt+Shift+L { move-column-right; }
+    Ctrl+Alt+Shift+K { move-window-up; }
+    Ctrl+Alt+Shift+J { move-window-down; }
+
+    Ctrl+Alt+Return { maximize-column; }
+    Ctrl+Alt+F { fullscreen-window; }
+    Ctrl+Alt+C { center-column; }
+    Ctrl+Alt+R { switch-preset-column-width; }
+    Ctrl+Alt+Minus { set-column-width "-10%"; }
+    Ctrl+Alt+Equal { set-column-width "+10%"; }
+    Ctrl+Alt+V { toggle-window-floating; }
+    Ctrl+Alt+Shift+V { switch-focus-between-floating-and-tiling; }
+    Ctrl+Alt+W { toggle-column-tabbed-display; }
+    Ctrl+Alt+BracketLeft  { consume-or-expel-window-left; }
+    Ctrl+Alt+BracketRight { consume-or-expel-window-right; }
+
+    Ctrl+Alt+U { focus-workspace-down; }
+    Ctrl+Alt+I { focus-workspace-up; }
+    Ctrl+Alt+Shift+U { move-column-to-workspace-down; }
+    Ctrl+Alt+Shift+I { move-column-to-workspace-up; }
+    Ctrl+Alt+1 { focus-workspace 1; }
+    Ctrl+Alt+2 { focus-workspace 2; }
+    Ctrl+Alt+3 { focus-workspace 3; }
+    Ctrl+Alt+4 { focus-workspace 4; }
+    Ctrl+Alt+5 { focus-workspace 5; }
+    Ctrl+Alt+Shift+1 { move-column-to-workspace 1; }
+    Ctrl+Alt+Shift+2 { move-column-to-workspace 2; }
+    Ctrl+Alt+Shift+3 { move-column-to-workspace 3; }
+    Ctrl+Alt+Shift+4 { move-column-to-workspace 4; }
+    Ctrl+Alt+Shift+5 { move-column-to-workspace 5; }
+
+    Ctrl+Alt+Comma  { focus-monitor-previous; }
+    Ctrl+Alt+Period { focus-monitor-next; }
+    Ctrl+Alt+Shift+Comma  { move-column-to-monitor-previous; }
+    Ctrl+Alt+Shift+Period { move-column-to-monitor-next; }
+
+
+    // ── Hardware keys ─────────────────────────────────────────────────────
+    XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05+ -l 1.0"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.05-"; }
+    XF86AudioMute        allow-when-locked=true { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
+    XF86AudioPlay        allow-when-locked=true { spawn "playerctl" "play-pause"; }
+    XF86AudioNext        allow-when-locked=true { spawn "playerctl" "next"; }
+    XF86AudioPrev        allow-when-locked=true { spawn "playerctl" "previous"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "set" "+10%"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "--min-value=5%" "set" "10%-"; }
+    Print { screenshot; }
+}
