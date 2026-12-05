@@ -1,0 +1,637 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Date: Sat, 5 Dec 2026 10:05:00 -0500
+Subject: [PATCH] drm/asahi: g17: reclaim open idle compute pools and avoid LowerVa livelock
+
+On 40-core M4 Max (T6041, 4 clusters), each G17P render USC free-list
+pool occupies ~122 MiB (120 blocks) and each compute pool occupies
+~162 MiB (160 blocks) inside the 3264 MiB WIDE_LOWER shared GPU VA
+window (0x70_0400_0000..0x70_d000_0000). With ~15-20 open desktop and
+compute clients, WIDE_LOWER fills long before the 128-QID namespace
+does, hitting ENOSPC (G17 capacity refusal LowerVa) and livelocking
+compute admission for 30 seconds until EBUSY (lost device):
+
+1. Registry::rebind_compute() returned Rebind::Fresh whenever
+   compute_qid_fits() was true, and bind_reusable() returned
+   Rebind::Rearm for vacant queues, even while freelist::lower_pressure()
+   was set, never reaching same-VM sharing or idle-queue eviction.
+2. Backend::reclaim_capacity() and Backend::reclaim_render_capacity()
+   only called vacate_idle_pools(), which only vacates closed
+   (reusable()) compute queues and never open idle (shareable()) queues,
+   and never ended idle render-pool lingers under LowerVa pressure.
+3. Backend::lower_window_short() compared the largest lower-VA hole
+   against the hardcoded A18 Pro 44-block RENDER_POOL_SPAN (~46 MiB)
+   instead of the actual pool span required on multi-cluster parts
+   (~122 MiB render / ~162 MiB compute on T6041).
+4. Firmware::service_compute_pools() woke shared.channels on
+   compute_readiness() == Readiness::Ready even while lower_pressure()
+   was active and before deferred.finish() had unmapped vacated pools,
+   spinning build_compute() at ~60 Hz until the 30 s admission timeout.
+5. Backend::build_compute() returned ENOSPC immediately from
+   grow_compute() instead of reclaiming lower VA and retrying.
+
+Fix all five paths:
+- Add freelist::{pool_span,compute_span}() and size lower_window_short()
+  against the requested pool span.
+- Under lower_pressure(), make rebind_compute() prefer sharing an idle
+  open same-VM compute queue (zero lower-VA allocation), wait on any
+  in-flight vacancy, or mark an idle populated compute queue for fresh
+  backing instead of blindly trying Rebind::Fresh / Rebind::Rearm.
+- Under lower-VA shortage, expire idle render-pool lingers immediately,
+  poll render-pool releases while lower_pressure() is active, and vacate
+  the oldest shareable() open idle compute queue when no closed compute
+  pool release is pending.
+- Retry ENOSPC from grow_compute() through wait_channels().
+- Suppress compute_qid_fits()-driven channel wakes during lower_pressure()
+  and wake channels/renders after deferred.finish() actually unmaps
+  vacated compute or render backings.
+---
+ drivers/gpu/drm/asahi/g17/freelist.rs              |  18 +-
+ drivers/gpu/drm/asahi/g17/runtime.rs               | 265 +++++++++++++++++++--
+ drivers/gpu/drm/asahi/g17/runtime/events.rs        |   6 +
+ drivers/gpu/drm/asahi/g17/runtime/render.rs        |  17 ++
+ drivers/gpu/drm/asahi/g17/runtime/render/pools.rs  |   9 +-
+ drivers/gpu/drm/asahi/g17/runtime/render/submit.rs |  19 +-
+ 6 files changed, 304 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/g17/freelist.rs b/drivers/gpu/drm/asahi/g17/freelist.rs
+index 017f6d03b..88605970c 100644
+--- a/drivers/gpu/drm/asahi/g17/freelist.rs
++++ b/drivers/gpu/drm/asahi/g17/freelist.rs
+@@ -497,10 +497,24 @@ fn repopulate(&self) -> Result {
+     }
+ }
+ 
++/// What one G17P free-list pool of `blocks` blocks takes of the shared lower
++/// window, with its guard page.
++pub(crate) const fn pool_span(blocks: usize) -> u64 {
++    (TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64
++}
++
++/// What one compute pool of `capacity` takes of the shared lower window, with
++/// its guard page. Only meaningful on G17P; M5 places pools by identity.
++pub(crate) fn compute_span(capacity: ComputeCapacity, default_blocks: usize) -> u64 {
++    match capacity {
++        ComputeCapacity::Blocks(blocks) => pool_span(blocks),
++        ComputeCapacity::M5(_) => pool_span(default_blocks),
++    }
++}
++
+ /// What one render pool of the smallest size takes of the shared lower
+ /// window, with its guard.
+-pub(crate) const RENDER_POOL_SPAN: u64 =
+-    (TABLE_SIZE + RENDER_BLOCKS * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
++pub(crate) const RENDER_POOL_SPAN: u64 = pool_span(RENDER_BLOCKS);
+ 
+ // The A18 Pro's shared pool window holds the smallest render pool for every execution context.
+ const _: () = assert!(
+diff --git a/drivers/gpu/drm/asahi/g17/runtime.rs b/drivers/gpu/drm/asahi/g17/runtime.rs
+index cdfaa672b..3c0b6b13c 100644
+--- a/drivers/gpu/drm/asahi/g17/runtime.rs
++++ b/drivers/gpu/drm/asahi/g17/runtime.rs
+@@ -717,13 +717,40 @@ pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, requ
+                 Rebind::Fresh
+             });
+         }
++        let lower_pressed = super::freelist::lower_pressure();
+         // A binding persists for its logical queue's lifetime while physical
+         // QIDs allow: take a channel of a closed owner, then a fresh QID, and
+         // only then the least recently idle channel of one open owner.
+-        if let Some(rebind) = self.bind_reusable(owner, context, required, admission)? {
+-            return Ok(rebind);
++        // Under shared lower-VA pressure, prefer reusing an idle open channel
++        // of this VM over re-arming a vacant queue or opening a fresh one,
++        // and vacate an idle compute pool instead of looping on ENOSPC.
++        match self.bind_reusable(owner, context, required, admission)? {
++            Some(Rebind::Done) => return Ok(Rebind::Done),
++            Some(Rebind::Rearm(qid)) if !lower_pressed => return Ok(Rebind::Rearm(qid)),
++            Some(Rebind::Rearm(qid)) => {
++                self.release_rearm(qid, owner);
++                if self.share_same_vm_compute(owner, context, required, admission)? {
++                    return Ok(Rebind::Done);
++                }
++                if self
++                    .compute
++                    .iter()
++                    .flatten()
++                    .filter_map(|entry| entry.queue.as_deref())
++                    .any(|queue| queue.vacancy_pending())
++                {
++                    return Err(ENOSPC);
++                }
++                if self.give_back_idle_compute_pool(Some(owner))? {
++                    return Err(ENOSPC);
++                }
++                self.reserve_rearm(qid, owner)?;
++                return Ok(Rebind::Rearm(qid));
++            }
++            Some(rebind) => return Ok(rebind),
++            None => {}
+         }
+-        if self.compute_qid_fits() {
++        if !lower_pressed && self.compute_qid_fits() {
+             return Ok(Rebind::Fresh);
+         }
+         if self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+@@ -773,8 +800,9 @@ pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, requ
+             if !queue.share_idle()? {
+                 return Err(ENOSPC);
+             }
+-            if !queue.pool_serves(vm) {
+-                // Its backing holds another VM's scratch: vacate it, then re-arm fresh.
++            if !queue.pool_serves(vm) || (lower_pressed && !queue.pool_fits(required)) {
++                // Its backing holds another VM's scratch (or is undersized under
++                // lower-VA pressure): vacate it, then re-arm fresh.
+                 queue.require_fresh_backing();
+                 return Err(ENOSPC);
+             }
+@@ -782,6 +810,136 @@ pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, requ
+         Ok(self.bind_reusable(owner, context, required, admission)?.unwrap_or(Rebind::Fresh))
+     }
+ 
++    /// Under shared lower-VA pressure, take an idle open channel that already
++    /// serves `context`'s VM and fits `required`, avoiding a fresh lower-VA
++    /// pool allocation.
++    fn share_same_vm_compute(
++        &mut self,
++        owner: u64,
++        context: &Arc<Context>,
++        required: super::freelist::ComputeCapacity,
++        admission: &Admission<'_>,
++    ) -> Result<bool> {
++        let teardown = &self.teardown;
++        let vm = context.vm();
++        let candidate = self
++            .compute
++            .iter()
++            .flatten()
++            .filter_map(|entry| entry.queue.as_deref())
++            .filter(|queue| {
++                queue.shareable()
++                    && queue.pool_serves(vm)
++                    && queue.pool_fits(required)
++                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
++            })
++            .map(|queue| (queue.last_published(), queue.qid()))
++            .min_by_key(|(key, _)| *key)
++            .map(|(_, qid)| qid);
++        let Some(qid) = candidate else {
++            return Ok(false);
++        };
++        admission.check()?;
++        let mut queue = self.compute_queue_mut(qid).ok_or(EIO)?;
++        if !queue.share_idle()? {
++            return Ok(false);
++        }
++        queue.bind_owner(owner, context.clone())?;
++        Ok(true)
++    }
++
++    /// Marks one idle populated compute queue (preferring an already released
++    /// queue, then the oldest idle open queue) for fresh backing so the next
++    /// vacate pass frees its lower-VA pool.
++    fn give_back_idle_compute_pool(&mut self, exclude_owner: Option<u64>) -> Result<bool> {
++        let teardown = &self.teardown;
++        let released = self
++            .compute
++            .iter()
++            .flatten()
++            .filter_map(|entry| entry.queue.as_deref())
++            .filter(|queue| {
++                queue.reusable()
++                    && !queue.pool_vacant()
++                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
++            })
++            .map(|queue| (queue.released_at(), queue.qid()))
++            .min_by_key(|(key, _)| *key)
++            .map(|(_, qid)| qid);
++        if let Some(qid) = released {
++            self.give_back_foreign(qid)?;
++            return Ok(true);
++        }
++        let shareable = self
++            .compute
++            .iter()
++            .flatten()
++            .filter_map(|entry| entry.queue.as_deref())
++            .filter(|queue| {
++                queue.shareable()
++                    && queue.owner() != exclude_owner
++                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
++            })
++            .map(|queue| (queue.last_published(), queue.qid()))
++            .min_by_key(|(key, _)| *key)
++            .map(|(_, qid)| qid);
++        let Some(qid) = shareable else {
++            return Ok(false);
++        };
++        let mut queue = self.compute_queue_mut(qid).ok_or(EIO)?;
++        if !queue.share_idle()? {
++            return Ok(false);
++        }
++        queue.require_fresh_backing();
++        Ok(true)
++    }
++
++    /// Under shared lower-VA pressure, if no compute pool release is already
++    /// in flight, detach the oldest idle open (`shareable`) compute queue and
++    /// publish its FreeListRelease so its USC backing returns to the lower window.
++    pub(super) fn vacate_shareable_compute_pool(
++        &mut self,
++        init: &super::initdata::InitData,
++        exclude_owner: Option<u64>,
++    ) -> Result<usize> {
++        if self
++            .compute
++            .iter()
++            .flatten()
++            .filter_map(|entry| entry.queue.as_deref())
++            .any(|queue| queue.vacancy_pending())
++        {
++            return Ok(0);
++        }
++        let teardown = &self.teardown;
++        let candidate = self
++            .compute
++            .iter()
++            .flatten()
++            .filter_map(|entry| entry.queue.as_deref())
++            .filter(|queue| {
++                queue.shareable()
++                    && queue.owner() != exclude_owner
++                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
++            })
++            .map(|queue| (queue.last_published(), queue.qid()))
++            .min_by_key(|(key, _)| *key)
++            .map(|(_, qid)| qid);
++        let Some(qid) = candidate else {
++            return Ok(0);
++        };
++        let mut queue = self.compute_queue_mut(qid).ok_or(EIO)?;
++        if !queue.share_idle()? {
++            return Ok(0);
++        }
++        queue.require_fresh_backing();
++        match queue.vacate(init) {
++            Ok(()) => Ok(1),
++            Err(error) if error == EAGAIN => Ok(0),
++            Err(error) => Err(error),
++        }
++    }
++
+     /// Whether a fresh compute QID fits beside current render demand, either
+     /// directly or after cancelling one idle unpublished render spare.
+     fn compute_qid_fits(&self) -> bool {
+@@ -1921,6 +2079,7 @@ fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &
+                 }
+             }
+         }
++        let required_span = super::freelist::compute_span(required, self.shared.compute_blocks);
+         loop {
+             admission.check()?;
+             // Sampled before any capacity check of this attempt.
+@@ -1944,14 +2103,24 @@ fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &
+                     Err(error) if error == ENOSPC => {
+                         drop(state);
+                         drop(lease);
+-                        self.wait_channels(observed, admission, true)?;
++                        self.wait_channels(observed, admission, true, required_span)?;
+                         continue;
+                     }
+                     result => result?,
+                 };
+                 match rebound {
+                     Rebind::Done => return Ok(()),
+-                    Rebind::Grow => { drop(state); drop(lease); return self.grow_compute(required, admission); }
++                    Rebind::Grow => {
++                        drop(state);
++                        drop(lease);
++                        match self.grow_compute(required, admission) {
++                            Err(error) if error == ENOSPC => {
++                                self.wait_channels(observed, admission, true, required_span)?;
++                                continue;
++                            }
++                            result => return result,
++                        }
++                    }
+                     Rebind::Rearm(qid) => (firmware.uat.clone(), firmware.pool.clone(), Err(qid)),
+                     Rebind::Fresh => {
+                         let reservation = match firmware
+@@ -1966,7 +2135,7 @@ fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &
+                                 drop(state);
+                                 drop(reclaimed);
+                                 drop(lease);
+-                                self.wait_channels(observed, admission, false)?;
++                                self.wait_channels(observed, admission, false, required_span)?;
+                                 continue;
+                             }
+                             Err(error) if error == ENOSPC => {
+@@ -2011,7 +2180,7 @@ fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &
+                         Some(false) => continue,
+                         None => {
+                             drop(lease);
+-                            self.wait_channels(observed, admission, true)?;
++                            self.wait_channels(observed, admission, true, required_span)?;
+                             continue;
+                         }
+                     }
+@@ -2084,7 +2253,7 @@ fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &
+             }
+             drop(lease);
+             if result == Err(ENOSPC) {
+-                self.wait_channels(observed, admission, true)?;
++                self.wait_channels(observed, admission, true, required_span)?;
+                 continue;
+             }
+             if result != Err(EAGAIN) { return result; }
+@@ -2370,6 +2539,11 @@ pub(super) fn defer_vacated(&mut self, vacated: super::queue::compute::Vacated)
+             drop(vacated);
+         }
+     }
++    /// Whether this batch holds vacated compute or render pool backings whose
++    /// drop frees shared lower-VA space.
++    pub(super) fn has_lower_backing(&self) -> bool {
++        !self.vacated.is_empty() || !self.render.is_empty()
++    }
+     /// A recovery pass can fail and retire each retained command at most once.
+     /// Reserve before changing queues, plus a full publication for its caller.
+     /// Healthy submissions keep the small publication collector unchanged.
+@@ -4405,7 +4579,7 @@ pub(in crate::g17) fn service_compute_pools(
+         deferred: &mut DeferredBatch,
+         now: u64,
+     ) -> Result<Option<u64>> {
+-        let mut freed = false;
++        let mut freed_channel = false;
+         let mut releasing = false;
+         for mut queue in self
+             .queues
+@@ -4420,23 +4594,26 @@ pub(in crate::g17) fn service_compute_pools(
+             if deferred.vacated_room() {
+                 if let Some(vacated) = queue.take_recycled_ring() {
+                     deferred.defer_vacated(vacated);
+-                    freed = true;
+                 }
+             }
+             if let Some(binding) = queue.detach_exited_owner() {
+                 deferred.defer_binding(binding);
+             }
+-            freed |= busy && queue.channel_free();
++            freed_channel |= busy && queue.channel_free();
+             releasing |= queue.pool_release_pending();
+         }
+-        freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
++        let _ = self.queues.observe_pool_releases(&self.init, deferred)?;
+         let shared = &self.primary.state.shared;
+         // Edge notifications cover the transitions this driver makes; every
+         // event pass also rechecks the level, so capacity that appeared through
+         // another engine (render QIDs, closed logical queues, render-held work
+         // states) still ends a scheduler wait that has no timeout of its own.
+-        if freed
++        // Under lower-VA pressure, a free QID cannot be populated until backing
++        // is actually unmapped (after deferred.finish() drops deferred.vacated or
++        // deferred.render); do not spin-wake waiters on compute_qid_fits() alone.
++        if freed_channel
+             || (shared.channels.has_waiters()
++                && !super::freelist::lower_pressure()
+                 && self.queues.compute_readiness(0, None) == Readiness::Ready)
+         {
+             shared.channels.notify();
+@@ -4512,8 +4689,14 @@ pub(super) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kerne
+ impl Backend {
+     /// Compute admission without a channel: give back what pressure allows, then block until a
+     /// channel is released after `observed` (sampled before the failed check).
+-    fn wait_channels(&self, observed: u64, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
+-        self.reclaim_capacity(admission, reclaim_backing)?;
++    fn wait_channels(
++        &self,
++        observed: u64,
++        admission: &Admission<'_>,
++        reclaim_backing: bool,
++        min_span: u64,
++    ) -> Result {
++        self.reclaim_capacity(admission, reclaim_backing, min_span)?;
+         self.wait_release(&self.shared.channels, observed, admission)
+     }
+ 
+@@ -4543,10 +4726,10 @@ fn wait_release(
+         admission.check()
+     }
+ 
+-    /// The shared lower window refuses free-list backing, or has no room for one
+-    /// more render pool: idle render pools are worth giving back. Never on M5,
++    /// The shared lower window refuses free-list backing, or has no room for a
++    /// pool of `min_span` bytes: idle pools are worth giving back. Never on M5,
+     /// which places and reclaims its pools by identity.
+-    fn lower_window_short(&self) -> bool {
++    fn lower_window_short(&self, min_span: u64) -> bool {
+         if self.context.is_m5() {
+             return false;
+         }
+@@ -4560,18 +4743,24 @@ fn lower_window_short(&self) -> bool {
+                 None => return false,
+             }
+         };
++        let need = min_span.max(super::freelist::RENDER_POOL_SPAN);
+         // Off the device mutex: this takes the address space's lock.
+         uat.kernel_lower_vm()
+             .capacity(uat.kernel_lower_dynamic_range())
+-            .is_ok_and(|(_, largest)| largest < super::freelist::RENDER_POOL_SPAN)
++            .is_ok_and(|(_, largest)| largest < need)
+     }
+ 
+     /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
+     /// under backing pressure, give idle pools back.
+-    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
++    fn reclaim_capacity(
++        &self,
++        admission: &Admission<'_>,
++        reclaim_backing: bool,
++        min_span: u64,
++    ) -> Result {
+         admission.check()?;
+         let mut deferred = DeferredBatch::reclaim()?;
+-        let pools = reclaim_backing && self.lower_window_short();
++        let pools = reclaim_backing && self.lower_window_short(min_span);
+         let result: Result = (|| {
+             // A short reclaim transaction obeys the same session/epoch gate as
+             // publication. Never keep this lease while sleeping for capacity.
+@@ -4590,15 +4779,29 @@ fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) ->
+             // occupancy. Normal idle expiry and the retained-pool cap still run
+             // in the event worker for either kind of admission wait.
+             if pools {
++                firmware.expire_idle_render_lingers_now()?;
+                 firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
+             }
+             if reclaim_backing && !firmware.render_control_backpressured() {
+-                let (published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;
+-                if published != 0 { firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?; }
++                let (mut published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;
++                if pools && published == 0 {
++                    published += firmware
++                        .queues
++                        .vacate_shareable_compute_pool(&firmware.init, Some(self.owner))?;
++                }
++                if published != 0 {
++                    fence(Ordering::SeqCst);
++                    firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?;
++                }
+             }
+             Ok(())
+         })();
++        let freed_lower = deferred.has_lower_backing();
+         deferred.finish();
++        if freed_lower {
++            self.shared.channels.notify();
++            self.shared.renders.notify();
++        }
+         self.shared.queue_events();
+         match result {
+             Err(error) if error == EAGAIN => {}
+@@ -4671,6 +4874,18 @@ fn a_reclaim_has_room_for_the_render_pools_it_gives_back() {
+         assert!(DeferredBatch::reclaim().unwrap().render_backing_room());
+     }
+ 
++    #[test]
++    fn multi_cluster_pool_spans_exceed_a18_floor() {
++        let a18_render = super::super::freelist::RENDER_POOL_SPAN;
++        let t6041_render = super::super::freelist::pool_span(120);
++        let t6041_compute = super::super::freelist::compute_span(
++            super::super::freelist::ComputeCapacity::Blocks(160),
++            160,
++        );
++        assert!(t6041_render > a18_render);
++        assert!(t6041_compute > t6041_render);
++    }
++
+     #[test]
+     fn a_qid_floor_admits_only_the_render_pairs_it_leaves() {
+         use crate::g17::fw::variant::V25G83;
+diff --git a/drivers/gpu/drm/asahi/g17/runtime/events.rs b/drivers/gpu/drm/asahi/g17/runtime/events.rs
+index 179659a54..2aed09098 100644
+--- a/drivers/gpu/drm/asahi/g17/runtime/events.rs
++++ b/drivers/gpu/drm/asahi/g17/runtime/events.rs
+@@ -408,6 +408,7 @@ fn non_compute_runtime_polling(&self, now: u64) -> bool {
+             || self.queues.render.replay_polling()
+             || self.queues.teardown.polling(now)
+             || self.compute_exit_polling(now)
++            || (crate::g17::freelist::lower_pressure() && self.render_pool_release_pending())
+     }
+ 
+     /// A step of the event pass is waiting on the firmware with no event to wake it.
+@@ -566,7 +567,12 @@ pub(in crate::g17) fn run_runtime_events(self: &Arc<Self>) {
+         };
+         crate::g17::trace::event(0);
+         let result = self.runtime_event_turn(&mut deferred);
++        let released_lower = deferred.has_lower_backing();
+         deferred.finish();
++        if released_lower {
++            self.channels.notify();
++            self.renders.notify();
++        }
+         crate::g17::trace::event(2);
+         self.queue_feed();
+         *self.worker_deferred.lock() = Some(deferred);
+diff --git a/drivers/gpu/drm/asahi/g17/runtime/render.rs b/drivers/gpu/drm/asahi/g17/runtime/render.rs
+index ca3c76df4..d50f821b2 100644
+--- a/drivers/gpu/drm/asahi/g17/runtime/render.rs
++++ b/drivers/gpu/drm/asahi/g17/runtime/render.rs
+@@ -1184,6 +1184,23 @@ pub(in crate::g17) fn expire_render_lingers(&mut self, now: u64) -> Result<Optio
+         Ok(next)
+     }
+ 
++    /// Under shared lower-VA pressure, end every idle render pool's linger
++    /// immediately so its FreeListRelease is published without waiting LINGER_NS.
++    pub(in crate::g17) fn expire_idle_render_lingers_now(&mut self) -> Result<bool> {
++        let (ended, _) = self.queues.render.pools.expire_lingers(u64::MAX, |_| false);
++        if ended {
++            match self.release_render_lists() {
++                Err(error) if error == EAGAIN => {}
++                result => result?,
++            }
++        }
++        Ok(ended)
++    }
++
++    pub(in crate::g17) fn render_pool_release_pending(&self) -> bool {
++        self.queues.render.pools.awaits_release()
++    }
++
+     fn release_render_lists(&mut self) -> Result {
+         if self.queues.render.grow.reply.is_some() {
+             return Err(EAGAIN);
+diff --git a/drivers/gpu/drm/asahi/g17/runtime/render/pools.rs b/drivers/gpu/drm/asahi/g17/runtime/render/pools.rs
+index c3a66941c..266aacd7b 100644
+--- a/drivers/gpu/drm/asahi/g17/runtime/render/pools.rs
++++ b/drivers/gpu/drm/asahi/g17/runtime/render/pools.rs
+@@ -232,10 +232,17 @@ pub(super) fn complete_grow(&mut self, event: FreeListCompletion) -> Result {
+         lease.complete_grow(event)
+     }
+ 
++    pub(super) fn awaits_release(&self) -> bool {
++        self.leases[FIRST_RENDER_POOL..]
++            .iter()
++            .flatten()
++            .any(|lease| lease.awaits_release())
++    }
++
+     pub(super) fn observe(&mut self, init: &InitData) -> Result {
+         // Every render publication observes: with no release in flight there is nothing to
+         // witness, and no reason to read the control ring's cursors from shared memory.
+-        if !self.leases[FIRST_RENDER_POOL..].iter().flatten().any(|lease| lease.awaits_release()) {
++        if !self.awaits_release() {
+             return Ok(());
+         }
+         fence(Ordering::Acquire);
+diff --git a/drivers/gpu/drm/asahi/g17/runtime/render/submit.rs b/drivers/gpu/drm/asahi/g17/runtime/render/submit.rs
+index a4f1e442c..543bc3d04 100644
+--- a/drivers/gpu/drm/asahi/g17/runtime/render/submit.rs
++++ b/drivers/gpu/drm/asahi/g17/runtime/render/submit.rs
+@@ -353,8 +353,10 @@ fn wait_render_capacity(
+     /// anything was returned, in which case the caller retries at once.
+     fn reclaim_render_capacity(&self) -> Result<bool> {
+         let mut deferred = DeferredBatch::reclaim()?;
+-        // Idle pools go back only while the shared window is short.
+-        let pools = self.lower_window_short();
++        // Idle pools go back only while the shared window is short for this pool size.
++        let pools = self.lower_window_short(
++            crate::g17::freelist::pool_span(self.context.render_blocks()),
++        );
+         let result: Result<bool> = (|| {
+             let lease = self.shared.preparations.try_enter()?;
+             let mut state = self.shared.state.lock();
+@@ -369,6 +371,7 @@ fn reclaim_render_capacity(&self) -> Result<bool> {
+             }
+             firmware.queues.observe_pool_releases(&firmware.init, &mut deferred)?;
+             if pools {
++                firmware.expire_idle_render_lingers_now()?;
+                 firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
+             }
+             let mut published = 0;
+@@ -379,7 +382,14 @@ fn reclaim_render_capacity(&self) -> Result<bool> {
+                     super::super::now_ns(),
+                     0,
+                 )?;
++                if pools && published == 0 && deferred.render.is_empty() {
++                    published += firmware.queues.vacate_shareable_compute_pool(
++                        &firmware.init,
++                        None,
++                    )?;
++                }
+                 if published != 0 {
++                    core::sync::atomic::fence(Ordering::SeqCst);
+                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
+                 }
+             }
+@@ -388,7 +398,12 @@ fn reclaim_render_capacity(&self) -> Result<bool> {
+                 || !deferred.vacated.is_empty()
+                 || !deferred.bindings.is_empty())
+         })();
++        let freed_lower = deferred.has_lower_backing();
+         deferred.finish();
++        if freed_lower {
++            self.shared.channels.notify();
++            self.shared.renders.notify();
++        }
+         match result {
+             Err(error) if error == EAGAIN => Ok(false),
+             result => result,
