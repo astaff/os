@@ -29,16 +29,8 @@ in
     source = ./dms-themes/tokyoNightStorm;
     recursive = true;
   };
-  xdg.configFile."DankMaterialShell/plugins/llmQuota" = {
-    source = osDefaults.dmsPlugins.llmQuota;
-    recursive = true;
-  };
-  xdg.configFile."DankMaterialShell/plugins/ramUsage" = {
-    source = osDefaults.dmsPlugins.ramUsage;
-    recursive = true;
-  };
-  xdg.configFile."DankMaterialShell/plugins/sysTemp" = {
-    source = osDefaults.dmsPlugins.sysTemp;
+  xdg.configFile."DankMaterialShell/plugins/sysDash" = {
+    source = osDefaults.dmsPlugins.sysDash;
     recursive = true;
   };
 

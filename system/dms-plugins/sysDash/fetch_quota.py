@@ -88,10 +88,16 @@ def window(wid, label, used, window_s, resets_at, primary=True, limit_reached=Fa
     }
 
 
+class MissingCredentials(RuntimeError):
+    """Raised when a provider's local credential file/keyring entry is absent."""
+
+
 ANTHROPIC_CREDS = os.path.join(HOME, ".claude", ".credentials.json")
 
 
 def load_claude_creds():
+    if not os.path.exists(ANTHROPIC_CREDS):
+        raise MissingCredentials("~/.claude/.credentials.json not found")
     try:
         with open(ANTHROPIC_CREDS) as fh:
             data = json.load(fh)
@@ -99,7 +105,7 @@ def load_claude_creds():
         raise RuntimeError("cannot read ~/.claude/.credentials.json: %s" % e)
     creds = data.get("claudeAiOauth")
     if not isinstance(creds, dict) or not creds:
-        raise RuntimeError("no claudeAiOauth login in ~/.claude/.credentials.json")
+        raise MissingCredentials("no claudeAiOauth login in ~/.claude/.credentials.json")
     return creds
 
 
@@ -349,7 +355,7 @@ def read_antigravity_keyring():
             locked_len = struct.unpack_from("<I", rb, 4)[0] if len(rb) >= 8 else 0
             if locked_len > 0:
                 raise RuntimeError("system keyring is locked; unlock keyring to refresh Antigravity")
-            raise RuntimeError("no Antigravity login in system keyring; run agy to sign in")
+            raise MissingCredentials("no Antigravity login in system keyring; run agy to sign in")
         item_path, _ = _dbus_read_str(rb, 4)
         rb = call(item_path, "org.freedesktop.Secret.Item", "GetSecret",
                   "org.freedesktop.secrets", "o", _dbus_pack_str(sess))
@@ -378,7 +384,7 @@ def fetch_antigravity():
     tok_obj = data.get("token") if isinstance(data, dict) else None
     access = tok_obj.get("access_token") if isinstance(tok_obj, dict) else None
     if not access:
-        raise RuntimeError("no Antigravity access token in keyring; run agy to sign in")
+        raise MissingCredentials("no Antigravity access token in keyring; run agy to sign in")
     exp = iso_to_epoch(tok_obj.get("expiry"))
     if exp and exp < now():
         raise RuntimeError("Antigravity token expired; run agy once to refresh")
@@ -478,11 +484,14 @@ def fetch_antigravity():
 
 
 def fetch_codex():
-    auth = json.load(open(os.path.join(HOME, ".codex", "auth.json")))
+    auth_path = os.path.join(HOME, ".codex", "auth.json")
+    if not os.path.exists(auth_path):
+        raise MissingCredentials("~/.codex/auth.json not found")
+    auth = json.load(open(auth_path))
     tokens = auth.get("tokens") or {}
     tok, acct = tokens.get("access_token"), tokens.get("account_id")
     if not tok:
-        raise RuntimeError("no ChatGPT login in ~/.codex/auth.json")
+        raise MissingCredentials("no ChatGPT login in ~/.codex/auth.json")
     exp = jwt_exp(tok)
     if exp and exp < now():
         raise RuntimeError("Codex token expired; any codex turn refreshes it")
@@ -626,19 +635,26 @@ def main():
     out = {"fetched_at": now(), "providers": [], "offline": False}
     specs = [("claude", "Claude", fetch_claude, None), ("codex", "Codex", fetch_codex, codex_from_sessions), ("antigravity", "Antigravity", fetch_antigravity, None)]
     network_failures = 0
+    configured_count = 0
     for pid, name, fetch, fallback in specs:
-        entry = {"id": pid, "name": name, "ok": False, "stale": False, "error": None, "network_error": False,
+        entry = {"id": pid, "name": name, "ok": False, "stale": False, "missing_creds": False,
+                 "error": None, "network_error": False,
                  "fetched_at": None, "plan": None, "windows": [], "notes": [], "limit_reached": False}
         try:
             entry.update(fetch())
             entry.update(ok=True, fetched_at=now())
+            configured_count += 1
             cache[pid] = {k: entry[k] for k in ("plan", "windows", "notes", "limit_reached", "fetched_at")}
+        except MissingCredentials as e:
+            entry["missing_creds"] = True
+            entry["error"] = str(e)
         except Exception as e:  # noqa: BLE001 - every failure must still yield JSON
+            configured_count += 1
             msg, is_net = classify(e)
             entry["error"] = msg
             entry["network_error"] = is_net
             network_failures += 1 if is_net else 0
-        if not entry["ok"]:
+        if not entry["ok"] and not entry["missing_creds"]:
             fb = None
             if fallback:
                 try:
@@ -653,7 +669,7 @@ def main():
                         entry[k] = src[k]
                 entry["stale"] = True
         out["providers"].append(entry)
-    out["offline"] = network_failures == len(specs)
+    out["offline"] = configured_count > 0 and network_failures == configured_count
     save_cache(cache)
     print(json.dumps(out, separators=(",", ":")))
 

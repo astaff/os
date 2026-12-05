@@ -19,7 +19,7 @@ let
     currentThemeName = "custom";
     currentThemeCategory = "registry";
     customThemeFile = "${./dms-themes/tokyoNightStorm}/theme.json";
-    cornerRadius = 12;
+    cornerRadius = 16;
     controlCenterShowMicPercent = true;
     appIdSubstitutions = [ ];
     networkPreference = "wifi";
@@ -41,21 +41,20 @@ let
         position = 0;
         screenPreferences = [ "all" ];
         showOnLastDisplay = true;
-        leftWidgets = [ "launcherButton" "workspaceSwitcher" "focusedWindow" ];
-        centerWidgets = [ "music" "clock" "weather" ];
+        leftWidgets = [ "launcherButton" "workspaceSwitcher" "focusedWindow" "music" ];
+        centerWidgets = [ ];
         rightWidgets = [
-          "llmQuota"
-          "sysTemp"
-          "ramUsage"
-          "notificationButton"
-          "battery"
           "systemTray"
+          "sysDash"
+          "notificationButton"
           "controlCenterButton"
+          "weather"
+          "clock"
         ];
-        spacing = 4;
-        innerPadding = 4;
-        barInsetPadding = -1;
-        barLengthPadding = 0;
+        spacing = 0;
+        innerPadding = -4;
+        barInsetPadding = 14;
+        barLengthPadding = 2;
         bottomGap = 0;
         attachToScreenEdge = false;
         transparency = 1;
@@ -88,7 +87,7 @@ let
         visible = true;
         popupGapsAuto = true;
         popupGapsManual = 4;
-        maximizeDetection = true;
+        maximizeDetection = false;
         useOverlayLayer = false;
         scrollEnabled = true;
         scrollXBehavior = "column";
@@ -107,9 +106,7 @@ let
   });
 
   dmsPluginSettingsJson = pkgs.writeText "dms-plugin-settings.json" (builtins.toJSON {
-    llmQuota = { enabled = true; };
-    sysTemp = { enabled = true; };
-    ramUsage = { enabled = true; };
+    sysDash = { enabled = true; };
   });
 
   dmsSessionJson = pkgs.writeText "dms-session.json" (builtins.toJSON {
@@ -239,9 +236,7 @@ let
   '';
 
   dmsPlugins = {
-    llmQuota = mkDmsPlugin "llmQuota" ./dms-plugins/llmQuota;
-    ramUsage = mkDmsPlugin "ramUsage" ./dms-plugins/ramUsage;
-    sysTemp = mkDmsPlugin "sysTemp" ./dms-plugins/sysTemp;
+    sysDash = mkDmsPlugin "sysDash" ./dms-plugins/sysDash;
   };
 
   osTemplateTree = pkgs.runCommand "os-etc-template" { } ''
@@ -257,9 +252,7 @@ let
 
     cp ${dmsSettingsJson} "$out/.config/DankMaterialShell/settings.json"
     cp ${dmsPluginSettingsJson} "$out/.config/DankMaterialShell/plugin_settings.json"
-    cp -r ${dmsPlugins.llmQuota} "$out/.config/DankMaterialShell/plugins/llmQuota"
-    cp -r ${dmsPlugins.ramUsage} "$out/.config/DankMaterialShell/plugins/ramUsage"
-    cp -r ${dmsPlugins.sysTemp} "$out/.config/DankMaterialShell/plugins/sysTemp"
+    cp -r ${dmsPlugins.sysDash} "$out/.config/DankMaterialShell/plugins/sysDash"
     : > "$out/.config/DankMaterialShell/.firstlaunch"
     : > "$out/.config/DankMaterialShell/.changelog-1.6"
 

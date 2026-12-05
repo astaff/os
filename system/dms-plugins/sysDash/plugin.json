@@ -1,0 +1,21 @@
+{
+    "id": "sysDash",
+    "name": "System Dashboard",
+    "description": "Compact RAM + 3-dot status pill (thermals, battery, LLM quota) with a single-screen bento dashboard popout",
+    "version": "1.0.0",
+    "author": "astaff",
+    "type": "widget",
+    "capabilities": [
+        "dankbar-widget"
+    ],
+    "component": "./SysDashWidget.qml",
+    "settings": "./SysDashSettings.qml",
+    "icon": "memory",
+    "permissions": [
+        "process",
+        "network",
+        "settings_read",
+        "settings_write"
+    ],
+    "requires_dms": ">=1.6.0"
+}
