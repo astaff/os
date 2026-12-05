@@ -16,10 +16,30 @@ let
   };
 in
 {
-  # Always prevent automatic early loading of apple_sep.
-  boot.blacklistedKernelModules = [ "apple_sep" ];
+  # Always prevent automatic early loading of apple_sep when Touch ID is enabled
+  # (j616c-sep.service loads it explicitly with xart_start_sector). When Touch ID
+  # is disabled, load apple_sep in read-only keystore_only=1 mode so t6041-sleep
+  # has the SEP enclave registered for deep sleep without any xART writes.
+  boot.blacklistedKernelModules = lib.optionals enabled [ "apple_sep" ];
+  boot.extraModprobeConfig = lib.mkIf (!enabled) ''
+    options apple_sep keystore_only=1
+  '';
 
   environment.systemPackages = lib.optionals enabled [ sepBio pkgs.keyutils ];
+
+  systemd.services.j616c-sep-sleep = lib.mkIf (!enabled) {
+    description = "Apple SEP: read-only attach for T6041 deep sleep (apple_sep)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "local-fs.target" "systemd-udev-settle.service" ];
+    unitConfig = {
+      ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${pkgs.kmod}/bin/modprobe apple_sep keystore_only=1";
+    };
+  };
 
   systemd.services.j616c-sep = lib.mkIf (enabled && xartSector != null) {
     description = "Apple SEP: trusted keys and Touch ID (apple_sep)";

@@ -5,7 +5,8 @@
   "srcHash": "sha256-FIvBxZ1W8bfjhHx+tDNIz9W3++fKii2zhM/2/Wc9+kY=",
   "patches": [
     "0001-drm-apple-t6041-26b131-dcp-uuid.patch",
-    "0002-drm-asahi-g17-reclaim-lower-va-under-pressure.patch"
+    "0002-drm-asahi-g17-reclaim-lower-va-under-pressure.patch",
+    "0003-drm-asahi-t6041-enable-26b123-sleep-restart.patch"
   ],
   "configs": [
     "recipe-asahi.config",

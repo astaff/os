@@ -14,7 +14,5 @@
   "m4max.daily=1",
   "systemd.unit=graphical.target",
   "systemd.mask=j616c-sep.service",
-  "systemd.mask=m4max-report.service",
-  "module_blacklist=apple_sep",
-  "apple_sep.xart_writes=0"
+  "systemd.mask=m4max-report.service"
 ]

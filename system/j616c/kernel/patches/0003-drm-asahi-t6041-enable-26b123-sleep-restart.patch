@@ -1,0 +1,58 @@
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Subject: [PATCH] drm/asahi: enable GPU sleep restart for 40-core T6041 on 26B123
+
+On 40-core T6041 (M4 Max), the 26B123 (macOS 27.2) firmware entry currently
+points at `BASE`, which leaves `sleep_restart: false` for the older 25F84
+firmware. Because `asahi_g17_commit_stops_firmware()` is false on T6041,
+`Gpu::sleep_prepare()` refuses every deep sleep attempt with `-EBUSY`
+("no firmware restart on this chip, refusing sleep").
+
+Both 40-core T6041 on 25G83 (`CONFIG_25G83`) and 32-core T6041 on 25G83 and
+26B123 (`t6041_25g83::CONFIG`) already enable `sleep_restart: true`. Add
+`CONFIG_26B123` inheriting `BASE` with `sleep_restart: true` and select it
+for the 40-core 26B123 build.
+
+Signed-off-by: Artyom Astafurov <artyom.astafurov@gmail.com>
+---
+ drivers/gpu/drm/asahi/hw/t6041.rs | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/asahi/hw/t6041.rs b/drivers/gpu/drm/asahi/hw/t6041.rs
+index 04d74bed0..1bdd3870c 100644
+--- a/drivers/gpu/drm/asahi/hw/t6041.rs
++++ b/drivers/gpu/drm/asahi/hw/t6041.rs
+@@ -65,7 +65,7 @@
+ };
+ 
+ /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs
+-/// [`BASE`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
++/// [`CONFIG_26B123`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
+ pub(crate) const CONFIG: Config = Config {
+     firmware: fw::variant::Firmware::Identified(&BUILDS),
+     ..BASE
+@@ -84,7 +84,7 @@
+         ..BUILD_25G83_32CORE
+     },
+     fw::variant::Build {
+-        config: Some(&BASE),
++        config: Some(&CONFIG_26B123),
+         ..BUILD_26B123
+     },
+     fw::variant::Build {
+@@ -259,6 +259,14 @@
+     ..BASE
+ };
+ 
++/// The 40-core M4 Max on 26B123: [`BASE`] with GPU sleep restart enabled, matching the 32-core
++/// 26B123 and 40-core 25G83 configurations.
++const CONFIG_26B123: Config = Config {
++    firmware: fw::variant::Firmware::Identified(&[BUILD_26B123]),
++    sleep_restart: true,
++    ..BASE
++};
++
+ pub(crate) const CHIP_ID: u32 = 0x6041;
+ 
+ pub(crate) const REGISTER_WINDOWS: [RegisterWindow; 25] = [
+-- 
+2.47.0

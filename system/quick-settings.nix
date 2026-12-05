@@ -23,13 +23,14 @@
   # and the panel's brightness is DCP's, not DDC.
   hardware.i2c.enable = lib.mkForce false;
 
-  # m4-max: DMS's power menu offers suspend; there is none on this Mac (DESIGN.md
-  # §9): s2idle would stop feeding the watchdog and WD1 would reset the Mac.
+  # m4-max: T6041 deep sleep (s2idle [deep] via t6041-sleep + aura S2R mailbox);
+  # hibernation stays disabled (coprocessor firmware state is not restored from an image).
   systemd.sleep.settings.Sleep = {
-    AllowSuspend = "no";
+    AllowSuspend = "yes";
     AllowHibernation = "no";
     AllowHybridSleep = "no";
     AllowSuspendThenHibernate = "no";
+    MemorySleepMode = "deep";
   };
 
   home-manager.users = lib.optionalAttrs ((host.user or "") != "" && (host.user or "") != "user") {

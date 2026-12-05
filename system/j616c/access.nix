@@ -68,23 +68,20 @@ in
     DriverQuirks.PowerSaveDisable = "brcmfmac";
   };
 
-  # ── The panel is never powered off ───────────────────────────────────────
-  # Powering the DCP panel down (DPMS off, CRTC disable, compositor exit) crashes the
-  # DCP firmware: the panel stays black until a reboot (2026-10-02, niri stopped by a
-  # unit time limit: "apple-dcp: RTKit: co-processor has crashed" right after the
-  # power on -> off sequence). So: no suspend (it powers the display down and is not
-  # supported here anyway), lid and sleep keys ignored, console blanking off; niri's
-  # idle power-off and quit binds are gone (home.nix, niri.kdl).
+  # ── Lid close & deep sleep (T6041 S2R via t6041-sleep + aura S2R mailbox) ──
+  # Suspend to RAM (deep) on lid close (battery and AC) unless docked to an
+  # external display; ignore power-key taps (macsmc-input exposes Touch ID as
+  # KEY_POWER). Hibernation stays disabled (unsupported on Apple Silicon).
   services.logind.settings.Login = {
-    HandleLidSwitch = "ignore";
-    HandleLidSwitchExternalPower = "ignore";
+    HandleLidSwitch = "suspend";
+    HandleLidSwitchExternalPower = "suspend";
     HandleLidSwitchDocked = "ignore";
-    HandleSuspendKey = "ignore";
+    HandleSuspendKey = "suspend";
     HandleHibernateKey = "ignore";
+    HandlePowerKey = "ignore";
+    HoldoffTimeoutSec = "2s";
     IdleAction = "ignore";
   };
-  systemd.targets.sleep.enable = false;
-  systemd.targets.suspend.enable = false;
   systemd.targets.hibernate.enable = false;
   systemd.targets.hybrid-sleep.enable = false;
   systemd.services.m4max-no-blank = {

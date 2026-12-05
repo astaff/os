@@ -85,8 +85,6 @@ def main() -> int:
             "systemd.unit=graphical.target",
             "systemd.mask=j616c-sep.service",
             "systemd.mask=m4max-report.service",
-            "module_blacklist=apple_sep",
-            "apple_sep.xart_writes=0",
         ]
 
     # Ensure root=, init=, and firmware_class.path=/var/lib/os/firmware are present
