@@ -133,5 +133,10 @@ binds {
     XF86AudioPrev        allow-when-locked=true { spawn "playerctl" "previous"; }
     XF86MonBrightnessUp   allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "set" "+10%"; }
     XF86MonBrightnessDown allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "--min-value=5%" "set" "10%-"; }
+    XF86KbdBrightnessUp   allow-when-locked=true { spawn "brightnessctl" "--device=apple::kbd_backlight" "set" "+10%"; }
+    XF86KbdBrightnessDown allow-when-locked=true { spawn "brightnessctl" "--device=apple::kbd_backlight" "set" "10%-"; }
+    // M4 Max hid-apple maps plain F5/F6 to MicMute/DoNotDisturb; drive kbd backlight (Fn+F5/F6 stay F5/F6).
+    XF86DoNotDisturb      allow-when-locked=true { spawn "brightnessctl" "--device=apple::kbd_backlight" "set" "+10%"; }
+    XF86AudioMicMute      allow-when-locked=true { spawn "brightnessctl" "--device=apple::kbd_backlight" "set" "10%-"; }
     Print { screenshot; }
 }

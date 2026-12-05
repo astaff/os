@@ -118,6 +118,17 @@ let
     "C-down" = niri [ "toggle-overview" ];
   };
 
+  # xremap 0.15.14 builds its uinput key bitmask from evdev's named keys, which
+  # omits KEY_DO_NOT_DISTURB (0x24f, emitted by plain F6 on Apple MTP keyboards).
+  xremapPkg = pkgs.xremap.niri.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace src/device.rs \
+        --replace-fail \
+          'let mut relative_axes:' \
+          $'keys.insert(Key::new(0x24f)); // KEY_DO_NOT_DISTURB (Apple MTP F6)\n    let mut relative_axes:'
+    '';
+  });
+
   xremapConfig = (pkgs.formats.yaml { }).generate "xremap.yml" {
     modmap = lib.optional host.swapAltSuper {
       name = "Cmd next to the spacebar";
@@ -151,7 +162,7 @@ in
     partOf = [ "graphical-session.target" ];
     after = [ "graphical-session.target" ];
     serviceConfig = {
-      ExecStart = "${lib.getExe' pkgs.xremap.niri "xremap"} --watch=device ${xremapConfig}";
+      ExecStart = "${lib.getExe' xremapPkg "xremap"} --watch=device ${xremapConfig}";
       Restart = "on-failure";
       RestartSec = 1;
     };

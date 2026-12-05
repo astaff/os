@@ -91,12 +91,33 @@ in
     script = "echo 0 > /sys/module/kernel/parameters/consoleblank || true";
   };
 
-  # ── Panel backlight (DCP: /sys/class/backlight/apple-panel-bl) ─────────────
-  # niri's brightness keys run `brightnessctl --class=backlight` as the user;
-  # brightnessctl's udev rule lets the video group write the backlight, and
-  # the user is in video (configuration.nix).
+  # ── Panel & keyboard backlight (apple-panel-bl, apple::kbd_backlight) ──────
+  # niri's brightness keys run `brightnessctl` as the user; brightnessctl's udev
+  # rules let video write backlight/* and input write leds/* (both groups are
+  # assigned in configuration.nix / mac-keys.nix / oobe).
   services.udev.packages = [ pkgs.brightnessctl ];
   environment.systemPackages = [ pkgs.brightnessctl ];
+
+  # Fresh installs have no saved systemd-backlight state yet and boot with the
+  # keyboard backlight at 0; default to 50% until the user saves a level.
+  systemd.services.m4max-kbd-backlight-default = {
+    description = "m4-max: default keyboard backlight to 50% on first boot";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-backlight@leds:apple::kbd_backlight.service" ];
+    unitConfig = {
+      ConditionPathExists = [
+        "/sys/class/leds/apple::kbd_backlight/brightness"
+        "!/var/lib/systemd/backlight/platform-led-controller:leds:apple::kbd_backlight"
+      ];
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      ${lib.getExe pkgs.brightnessctl} --device=apple::kbd_backlight set 50%
+    '';
+  };
 
   # cfg80211's regulatory database (regulatory.db was missing in mx-nixos-handoff-hv-01).
   hardware.wirelessRegulatoryDatabase = true;
