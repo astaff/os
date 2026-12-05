@@ -156,6 +156,16 @@ in
     ${host.user}.extraGroups = [ "input" "uinput" ];
   };
 
+  # xremap grabs the physical Apple MTP keyboard and re-emits keys via uinput,
+  # which libinput treats as an external keyboard and won't pair with the
+  # internal touchpad for disable-while-typing (DWT). Mark xremap as internal
+  # so DWT triggers on remapped keystrokes.
+  environment.etc."libinput/local-overrides.quirks".text = ''
+    [xremap virtual keyboard]
+    MatchName=xremap
+    AttrKeyboardIntegration=internal
+  '';
+
   systemd.user.services.xremap = {
     description = "xremap: macOS keybindings";
     wantedBy = [ "graphical-session.target" ];
