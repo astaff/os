@@ -67,6 +67,37 @@ in
   systemd.network.wait-online.enable = false; # don't stall boot on wifi
   services.resolved.enable = true; # also gives Tailscale MagicDNS split DNS
 
+  # m4-max: T6041 S2R deep sleep drops the PCIe link, so the BCM4388 comes back
+  # as a brand-new wiphy every cycle (phy0 -> phy1 -> ...). iwd keeps stale
+  # adapter/station D-Bus objects from before the sleep and never re-runs
+  # autoconnect on the fresh chip, and DMS caches the dead adapter reference
+  # (its toggle then fails with "No matching method found" and Wi-Fi shows as
+  # off). Reset both on resume so autoconnect starts clean.
+  environment.etc = lib.mkIf (!isOem) {
+    "systemd/system-sleep/99-iwd-resume" = {
+      mode = "0755";
+      text = # sh
+        ''
+        #!/bin/sh
+        # systemd-sleep hook: $1 = suspend|resume|pre|post, $2 = mem|disk|...
+        [ "$1" = resume ] || exit 0
+        PATH=/run/current-system/sw/bin:/bin:/usr/bin
+
+        # Drop stale wiphy/station objects; iwd re-enumerates the re-probed
+        # chip and re-runs autoconnect against it.
+        systemctl restart iwd
+
+        # DMS binds to the iwd adapter object at login; make it re-enumerate.
+        uid=$(id -u ${host.user} 2>/dev/null) || exit 0
+        [ -d "/run/user/$uid" ] || exit 0
+        runuser -u ${host.user} -- env \
+          XDG_RUNTIME_DIR="/run/user/$uid" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+          systemctl --user restart dms
+        '';
+    };
+  };
+
   environment.systemPackages = with pkgs; [ git curl vim ];
 
   # m4-max: system.stateVersion is set in j616c/default.nix (a new install: 26.11).

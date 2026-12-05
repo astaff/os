@@ -91,6 +91,23 @@ in
     fi
   '';
 
+  # cfg80211 is built-in, so its faux regulatory driver probes at initcall time --
+  # before the kernel mounts the ext4 root -- and the regulatory.db firmware load
+  # always ENOENTs at boot, leaving the regdomain at "00" (world). The db is linked
+  # into /var/lib/os/firmware by the udevd activation script above; reload it once
+  # userspace is up. NL80211_CMD_RELOAD_REGDB re-reads it from firmware_class.path
+  # and re-processes the pending reg hints; brcmfmac then applies the AP's country
+  # IE on association as usual.
+  systemd.services.regdb-reload = {
+    description = "Reload the kernel regulatory database after the rootfs is mounted";
+    wantedBy = [ "sysinit.target" ];
+    before = [ "iwd.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.iw}/bin/iw reg reload";
+    };
+  };
+
   # ── Kernel behaviour the loop relies on (rootfs/overlay/etc/sysctl.d) ──────
   boot.kernel.sysctl = {
     "kernel.panic" = 0; # a panic hangs and WD1 resets the Mac (never PSCI)
@@ -117,7 +134,6 @@ in
     "apple_wdt" "macsmc-reboot" "macsmc_reboot" "rtc-macsmc" "rtc_macsmc" "spi-apple" "spi_apple"
     "spmi-apple-controller" "spmi_apple_controller" "tps6598x" "nvmem-apple-efuses"
     "nvmem_apple_efuses" "nvmem-apple-spmi" "nvmem_apple_spmi" "softdog"
-    "macsmc-input" "macsmc_input"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
 
   # No RTC driver (rtc-macsmc is refused above): systemd starts from its build-time
