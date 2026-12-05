@@ -162,6 +162,7 @@
         os-oobe = nativePkgs.callPackage ./oobe { };
         llama-cpp-agx = nativePkgs.callPackage ./inkling/llama-agx.nix { };
         inkling-models = nativePkgs.callPackage ./models/inkling.nix { };
+        qwen4-models = nativePkgs.callPackage ./models/qwen4.nix { };
         mesa-rust-cache = nativePkgs.callPackage ./mesa-aurora/rust-cache.nix { };
         offline-sources =
           let
