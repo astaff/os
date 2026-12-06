@@ -67,12 +67,12 @@ if [ -n "$AURA_STAGE2" ]; then
   T_BOOTBIN=$(( $(date +%s) - t0 ))
 fi
 
-# 3. NixOS toplevel
+# 3. NixOS toplevel (use path: so gitignored host.json + kernel-prebuilt/ are included)
 t0="$(date +%s)"
 cd "$SCRIPT_DIR"
 nix build --extra-experimental-features "nix-command flakes" \
   -o "$OUT_ROOT/result-toplevel" \
-  .#nixosConfigurations.j616c.config.system.build.toplevel
+  path:.#nixosConfigurations.j616c.config.system.build.toplevel
 T_TOPLEVEL=$(( $(date +%s) - t0 ))
 
 # 4. Lite image

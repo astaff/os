@@ -1,8 +1,19 @@
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Subject: [PATCH] j616c: T6041 dark-wake, brcmfmac/hci_bcm4377 S2R & PM_POST_SUSPEND unwinds
+
+Combined upstream patchset from aurora-silicon/linux#4886 (brcmfmac rapid-
+resuspend fix + dark-wake reprobe/reset-block PM_POST_SUSPEND unwind +
+hci_bcm4377 dark-wake boot deferral) and aurora-silicon/linux#4932 (T6041
+dark-wake policy + macsmc PM_POST_SUSPEND WKTP unwind + j616c SMC wake
+reasons + t604x wake-latched EDAC source 9).
+
+Signed-off-by: Artyom Astafurov <artyom.astafurov@gmail.com>
+---
 diff --git a/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi b/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
-index 7d989559b..83eb17ac4 100644
+index 7d98955..83eb17a 100644
 --- a/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
 +++ b/arch/arm64/boot/dts/apple/t6041-j614c-j616c.dtsi
-@@ -1283,6 +1283,13 @@ &smc {
+@@ -1283,6 +1283,13 @@
  	apple,sleep-wake-type;
  	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
  	apple,sleep-pmvc = <0x101>;
@@ -17,10 +28,10 @@ index 7d989559b..83eb17ac4 100644
  
  	smc_gpio_low: gpio-low {
 diff --git a/arch/arm64/boot/dts/apple/t604x.dtsi b/arch/arm64/boot/dts/apple/t604x.dtsi
-index 4e25d040b..b6ee0ef9f 100644
+index 4e25d04..b6ee0ef 100644
 --- a/arch/arm64/boot/dts/apple/t604x.dtsi
 +++ b/arch/arm64/boot/dts/apple/t604x.dtsi
-@@ -546,6 +546,12 @@ error-handler@24f000000 {
+@@ -546,6 +546,12 @@
  
  	event-log-handler {
  		compatible = "apple,t6041-event-log", "apple,soc-event-log";
@@ -34,7 +45,7 @@ index 4e25d040b..b6ee0ef9f 100644
  		interrupts = <AIC_IRQ 25 IRQ_TYPE_LEVEL_HIGH>,
  			     <AIC_IRQ 26 IRQ_TYPE_LEVEL_HIGH>,
 diff --git a/drivers/bluetooth/hci_bcm4377.c b/drivers/bluetooth/hci_bcm4377.c
-index 202fc49f9..821e2e18a 100644
+index 202fc49..08f8d90 100644
 --- a/drivers/bluetooth/hci_bcm4377.c
 +++ b/drivers/bluetooth/hci_bcm4377.c
 @@ -642,9 +642,10 @@ struct bcm4377_data {
@@ -42,7 +53,7 @@ index 202fc49f9..821e2e18a 100644
  	unsigned long reboot_reported;
  
 -	/* System sleep: firmware quiesced, or kept running to wake us. */
-+	/* System sleep: firmware quiesced, kept running to wake us, or held off across dark wakes. */
++	/* System sleep: quiesced, kept running to wake us, or held across dark wakes. */
  	bool quiesced;
  	bool wake_armed;
 +	bool dark_held;
@@ -60,7 +71,7 @@ index 202fc49f9..821e2e18a 100644
  	ret = apple_radio_sleep_endpoint_prepare(dev, bcm4377_sleep_finish);
  	if (ret)
  		return ret;
-@@ -3502,6 +3507,28 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377)
+@@ -3502,6 +3507,28 @@ out:
  	return ret;
  }
  
@@ -211,7 +222,7 @@ index 202fc49f9..821e2e18a 100644
  	pci_unregister_driver(&bcm4377_pci_driver);
  	destroy_workqueue(bcm4377_reset_wq);
 diff --git a/drivers/gpu/drm/apple/apple_drv.c b/drivers/gpu/drm/apple/apple_drv.c
-index a30a1a863..2266af9c8 100644
+index a30a1a8..2266af9 100644
 --- a/drivers/gpu/drm/apple/apple_drv.c
 +++ b/drivers/gpu/drm/apple/apple_drv.c
 @@ -2958,10 +2958,15 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
@@ -247,10 +258,10 @@ index a30a1a863..2266af9c8 100644
  			dev_err(dev, "T6041 s2idle display resume failed\n");
  		return 0;
 diff --git a/drivers/mfd/macsmc-test.c b/drivers/mfd/macsmc-test.c
-index 7d3e8f468..e0509197e 100644
+index 7d3e8f4..f32011a 100644
 --- a/drivers/mfd/macsmc-test.c
 +++ b/drivers/mfd/macsmc-test.c
-@@ -516,12 +516,51 @@ static void macsmc_wktp_dark_wake_test(struct kunit *test)
+@@ -516,12 +516,102 @@ static void macsmc_wktp_dark_wake_test(struct kunit *test)
  		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
  
  	ctx->smc.has_wktp = true;
@@ -299,22 +310,83 @@ index 7d3e8f468..e0509197e 100644
 +	apple_smc_complete(dev);
 +	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
 +	pm_suspend_clear_flags();
++}
++
++static void macsmc_wktp_dark_wake_post_suspend_test(struct kunit *test)
++{
++	struct macsmc_test_context *ctx = test->priv;
++	struct device *dev = macsmc_test_attach_dev(test, ctx);
++
++	if (!IS_ENABLED(CONFIG_PM_SLEEP))
++		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
++
++	ctx->smc.has_wktp = true;
++	ctx->smc.wake_silent = true;
++	ctx->smc.dark_wakes = 2;
++	ctx->smc.radio_dark_wakes = 1;
++	pm_suspend_clear_flags();
++	pm_set_dark_wake();
++	apple_smc_complete(dev);
++	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
++	KUNIT_EXPECT_TRUE(test, ctx->smc.wake_silent);
++	KUNIT_EXPECT_TRUE(test, ctx->smc.wktp_dark_pending);
++
++	pm_suspend_clear_flags();
++	apple_smc_pm_post_suspend(&ctx->smc);
++	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
++	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WAKE_TYPE_FULL);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.wktp_dark_pending);
++	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
++	KUNIT_EXPECT_EQ(test, ctx->smc.radio_dark_wakes, 0U);
++
++	apple_smc_pm_post_suspend(&ctx->smc);
++	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
++
++	ctx->calls = 0;
++	ctx->smc.has_wktp = false;
++	ctx->smc.wake_silent = true;
++	apple_smc_pm_post_suspend(&ctx->smc);
++	KUNIT_EXPECT_EQ(test, ctx->calls, 1U);
++	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
++	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
++	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
++
++	ctx->calls = 0;
++	ctx->smc.has_wktp = true;
++	ctx->smc.wktp_dark_pending = true;
++	ctx->smc.wake_silent = true;
++	ctx->smc.saved_enabled = true;
++	ctx->smc.saved_recovery = true;
++	apple_smc_pm_post_suspend(&ctx->smc);
++	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
  }
  
  static void macsmc_wktp_quarantined_test(struct kunit *test)
-@@ -564,6 +603,7 @@ static struct kunit_case macsmc_parser_cases[] = {
+@@ -564,6 +654,8 @@ static struct kunit_case macsmc_parser_cases[] = {
  	KUNIT_CASE(macsmc_wktp_probe_test),
  	KUNIT_CASE(macsmc_wktp_full_wake_test),
  	KUNIT_CASE(macsmc_wktp_dark_wake_test),
++	KUNIT_CASE(macsmc_wktp_dark_wake_post_suspend_test),
 +	KUNIT_CASE(macsmc_dark_wake_no_policy_test),
  	KUNIT_CASE(macsmc_wktp_quarantined_test),
  	{}
  };
 diff --git a/drivers/mfd/macsmc.c b/drivers/mfd/macsmc.c
-index 41ed7286f..7adafcdd0 100644
+index 41ed728..a46a127 100644
 --- a/drivers/mfd/macsmc.c
 +++ b/drivers/mfd/macsmc.c
-@@ -764,8 +764,7 @@ static int apple_smc_probe(struct platform_device *pdev)
+@@ -738,6 +738,8 @@ static void apple_smc_sleep_pmvc_report(struct apple_smc *smc)
+ }
+ 
+ static atomic64_t apple_smc_bind_gen;
++static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
++static void apple_smc_unregister_pm_notifier(void *data);
+ 
+ static int apple_smc_probe(struct platform_device *pdev)
+ {
+@@ -764,8 +766,7 @@ static int apple_smc_probe(struct platform_device *pdev)
  	smc->saved_enabled = (apple_t6050_sleep_described() &&
  		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
  		apple_sleep_smc_policy_described();
@@ -324,7 +396,22 @@ index 41ed7286f..7adafcdd0 100644
  	/*
  	 * J813's late notice needs the bounded, IRQ-independent transport too, as does T8103's:
  	 * its SMC hears last, after SEP and the other coprocessors stopped.
-@@ -1234,6 +1233,9 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
+@@ -845,6 +846,14 @@ static int apple_smc_probe(struct platform_device *pdev)
+ 
+ 	apple_smc_probe_wktp(smc);
+ 
++	smc->pm_nb.notifier_call = apple_smc_pm_notify;
++	ret = register_pm_notifier(&smc->pm_nb);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, apple_smc_unregister_pm_notifier, smc);
++	if (ret)
++		return ret;
++
+ 	t6050 = of_device_is_compatible(dev->of_node, "apple,t6050-smc");
+ 	if (t6050)
+ 		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
+@@ -1234,6 +1243,9 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
  	return apple_rtkit_rx_irq(smc->rtk);
  }
  
@@ -334,7 +421,7 @@ index 41ed7286f..7adafcdd0 100644
  /*
   * Tell the sleep driver where the lid is now, for the display. Woken for the lid alone,
   * which the SMC reports for the lid opening and for it closing: also if it's closed now.
-@@ -1262,8 +1264,13 @@ static void apple_smc_lid_wake(struct apple_smc *smc)
+@@ -1262,8 +1274,13 @@ static void apple_smc_lid_wake(struct apple_smc *smc)
  	if (!lid_alone)
  		return;
  	dev_info(smc->dev, "woken for the lid, which is %s\n", lid ? "closed" : "open");
@@ -350,7 +437,7 @@ index 41ed7286f..7adafcdd0 100644
  }
  
  /* Only what a cable pulled and plugged back reports: what the debug link's cut makes. */
-@@ -1305,9 +1312,6 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
+@@ -1305,9 +1322,6 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
   * ones in a row. The alarm the sleep was admitted with stays armed: the sleep controller checks it
   * at every entry, and an entry too close to it is refused, which ends the dark wakes with a full one.
   */
@@ -360,7 +447,7 @@ index 41ed7286f..7adafcdd0 100644
  static void apple_smc_dark_wake(struct apple_smc *smc)
  {
  	int radio = apple_smc_wake_reason_bit(smc, "wifibt");
-@@ -1382,9 +1386,11 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
+@@ -1382,9 +1396,11 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
  		ret = apple_smc_wake_record(smc, &mbsw, false);
  	}
  	/* Zero when nothing the SMC watches woke the AP: the PMU's RTC, for one. */
@@ -375,7 +462,7 @@ index 41ed7286f..7adafcdd0 100644
  	if (smc->sleep_policy) {
  		if (!ret) {
  			apple_smc_sleep_wait(smc->waka_at, smc->sleep_policy->waka_to_pmvc_us);
-@@ -1399,16 +1405,20 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
+@@ -1399,16 +1415,20 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
  	}
  	smc->sleep_warned = false;
  	apple_smc_lid_wake(smc);
@@ -404,18 +491,72 @@ index 41ed7286f..7adafcdd0 100644
  	/* A dark wake sleeps again, and its commit writes the key anyway. */
  	if (!pm_dark_wake())
  		apple_smc_wake_full(smc);
-@@ -2044,7 +2054,8 @@ static void apple_smc_complete(struct device *dev)
- 		apple_smc_write_full_wake(smc);
+@@ -2039,14 +2059,61 @@ static void apple_smc_complete(struct device *dev)
+ 		smc->sleep_warned = false;
  	}
- 	/* A commit the SMC refused, or dark wakes that ended in a refusal. */
--	apple_smc_wake_full(smc);
+ 	smc->sleep_policy = NULL;
+-	if (smc->has_wktp && !pm_dark_wake()) {
++	if (smc->has_wktp) {
++		if (pm_dark_wake()) {
++			smc->wktp_dark_pending = true;
++		} else {
++			smc->wktp_dark_pending = false;
++			smc->wake_silent = false;
++			apple_smc_write_full_wake(smc);
++		}
++	}
++	/* A commit the SMC refused, or dark wakes that ended in a refusal. */
 +	if (!pm_dark_wake())
 +		apple_smc_wake_full(smc);
++}
++
++/*
++ * If dark-wake re-entry aborts in an earlier device's ->prepare(), SMC does
++ * not receive a second ->complete() once the PM core clears dark wake and
++ * fires PM_POST_SUSPEND. Unwind any deferred WKTP restore and dark-wake
++ * counters here.
++ */
++static void apple_smc_pm_post_suspend(struct apple_smc *smc)
++{
++	if (pm_dark_wake())
++		return;
++
++	smc->dark_wakes = 0;
++	smc->radio_dark_wakes = 0;
++
++	if (smc->saved_enabled && (smc->saved_recovery || smc->saved_fault))
++		return;
++
++	if (smc->wktp_dark_pending) {
++		smc->wktp_dark_pending = false;
+ 		smc->wake_silent = false;
+ 		apple_smc_write_full_wake(smc);
+ 	}
+-	/* A commit the SMC refused, or dark wakes that ended in a refusal. */
+ 	apple_smc_wake_full(smc);
  }
  
++static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct apple_smc *smc = container_of(nb, struct apple_smc, pm_nb);
++
++	if (action == PM_POST_SUSPEND)
++		apple_smc_pm_post_suspend(smc);
++	return NOTIFY_DONE;
++}
++
++static void apple_smc_unregister_pm_notifier(void *data)
++{
++	struct apple_smc *smc = data;
++
++	unregister_pm_notifier(&smc->pm_nb);
++}
++
  /*
+  * For at least @min_ms, then until the outbox is quiet for @quiet_ms. The events go to their
+  * handlers as usual, through the RTKit worker.
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
-index 4a0148d6a..b04fec470 100644
+index 4a0148d..b04fec4 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
 @@ -167,6 +167,7 @@ struct brcmf_bus_stats {
@@ -435,7 +576,7 @@ index 4a0148d6a..b04fec470 100644
  	struct mutex bus_reset_lock;
  
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-index a9511dde8..72ebb1207 100644
+index a9511dd..72ebb12 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 @@ -5328,6 +5328,10 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
@@ -461,7 +602,7 @@ index a9511dde8..72ebb1207 100644
  	 * we can do but pray resume goes smoothly.
  	 */
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
-index 04d998744..b631e544f 100644
+index 04d9987..4f13292 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 @@ -3287,6 +3287,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -554,7 +695,7 @@ index 04d998744..b631e544f 100644
  	if (devinfo->wowl_irq && devinfo->wowl_enabled &&
  	    !device_may_wakeup(dev))
  		return -EINVAL;
-@@ -3622,13 +3662,17 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+@@ -3622,13 +3662,18 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
  	ret = apple_radio_sleep_endpoint_prepare(dev, brcmf_pcie_sleep_finish);
  	if (ret)
  		return ret;
@@ -572,6 +713,7 @@ index 04d998744..b631e544f 100644
 +	 */
 +	brcmf_bus_cancel_reset_work(bus);
 +	devinfo->sleep_reset_blocked = true;
++	/* Pairs with smp_store_release() in brcmf_pcie_setup(). */
 +	if (!smp_load_acquire(&devinfo->setup_complete)) {
 +		if (!apple_radio_sleep_owned(dev))
 +			brcmf_pcie_unblock_reset(bus, devinfo);
@@ -579,7 +721,7 @@ index 04d998744..b631e544f 100644
  	}
  
  	/* Stop new packets and drain ndo_start_xmit before taking the bus down.
-@@ -3661,6 +3705,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+@@ -3661,6 +3706,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
  		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
  		brcmf_msgbuf_resume(bus->drvr);
  		brcmf_pcie_fwcon_timer(devinfo, true);
@@ -588,7 +730,7 @@ index 04d998744..b631e544f 100644
  		return -EIO;
  	}
  
-@@ -3676,7 +3722,6 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -3676,7 +3723,6 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
  {
  	struct brcmf_pciedev_info *devinfo;
  	struct brcmf_bus *bus;
@@ -596,7 +738,7 @@ index 04d998744..b631e544f 100644
  	int err;
  
  	err = apple_radio_sleep_endpoint_resume(dev);
-@@ -3685,9 +3730,21 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -3685,9 +3731,21 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
  	brcmf_dbg(PCIE, "Enter\n");
  
  	bus = dev_get_drvdata(dev);
@@ -618,7 +760,7 @@ index 04d998744..b631e544f 100644
  	/*
  	 * In both sleeps the function and its link stayed in D0. Keep the
  	 * handlers off the device while pci_restore_state() rewrites its config
-@@ -3736,16 +3793,12 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -3736,16 +3794,12 @@ cleanup:
  		apple_radio_sleep_endpoint_resumed(dev, -EUCLEAN);
  		return -EUCLEAN;
  	}
@@ -641,7 +783,7 @@ index 04d998744..b631e544f 100644
  }
  
  
-@@ -3788,6 +3841,15 @@ static void brcmf_pcie_pm_complete(struct device *dev)
+@@ -3788,6 +3842,15 @@ static void brcmf_pcie_pm_complete(struct device *dev)
  		return;
  
  	devinfo = bus->bus_priv.pcie->devinfo;
@@ -657,24 +799,32 @@ index 04d998744..b631e544f 100644
  	if (!devinfo->s2idle_l1_suppressed)
  		return;
  
-@@ -3795,6 +3857,40 @@ static void brcmf_pcie_pm_complete(struct device *dev)
+@@ -3795,6 +3858,48 @@ static void brcmf_pcie_pm_complete(struct device *dev)
  	pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);
  }
  
 +/*
-+ * Unwind a dark-held radio if the dark-wake re-entry failed before ->prepare()
-+ * reached this device, so ->complete() did not run either.
++ * Unwind dark-wake state if dark-wake re-entry failed before ->prepare()
++ * reached this device, so ->complete() did not run either. This covers both
++ * a dark-held radio awaiting cold reprobe and a hot-resumed non-owned radio
++ * whose reset-work block stayed held across the dark wake.
 + */
 +static int brcmf_pcie_pm_post_suspend_cb(struct device *dev, void *data)
 +{
 +	struct brcmf_bus *bus;
++	struct brcmf_pciedev_info *devinfo;
 +
 +	device_lock(dev);
 +	if (dev->driver == &brcmf_pciedrvr.driver) {
 +		bus = dev_get_drvdata(dev);
-+		if (bus && bus->dark_held && !pm_dark_wake()) {
-+			dev_warn(dev, "dark wake over without a resume: running deferred firmware reprobe\n");
-+			brcmf_pcie_reprobe(dev);
++		if (bus && !pm_dark_wake()) {
++			devinfo = bus->bus_priv.pcie->devinfo;
++			if (bus->dark_held) {
++				dev_warn(dev, "dark wake over without a resume: running deferred firmware reprobe\n");
++				brcmf_pcie_reprobe(dev);
++			} else if (!apple_radio_sleep_owned(dev)) {
++				brcmf_pcie_unblock_reset(bus, devinfo);
++			}
 +		}
 +	}
 +	device_unlock(dev);
@@ -698,7 +848,7 @@ index 04d998744..b631e544f 100644
  static const struct dev_pm_ops brcmf_pciedrvr_pm = {
  	.prepare = brcmf_pcie_pm_prepare,
  	.complete = brcmf_pcie_pm_complete,
-@@ -3877,13 +3973,23 @@ static struct pci_driver brcmf_pciedrvr = {
+@@ -3877,13 +3982,23 @@ static struct pci_driver brcmf_pciedrvr = {
  
  int brcmf_pcie_register(void)
  {
@@ -724,7 +874,7 @@ index 04d998744..b631e544f 100644
  	pci_unregister_driver(&brcmf_pciedrvr);
  }
 diff --git a/drivers/soc/apple/sleep-test.c b/drivers/soc/apple/sleep-test.c
-index c260bce56..40f8a314a 100644
+index c260bce..40f8a31 100644
 --- a/drivers/soc/apple/sleep-test.c
 +++ b/drivers/soc/apple/sleep-test.c
 @@ -862,6 +862,77 @@ static void apple_sleep_test_coproc_lowers(struct kunit *test)
@@ -814,7 +964,7 @@ index c260bce56..40f8a314a 100644
  };
  
 diff --git a/drivers/soc/apple/sleep.c b/drivers/soc/apple/sleep.c
-index e7c0c6f08..ef1aa2173 100644
+index e7c0c6f..ef1aa21 100644
 --- a/drivers/soc/apple/sleep.c
 +++ b/drivers/soc/apple/sleep.c
 @@ -4442,6 +4442,20 @@ bool apple_sleep_debug_link_up(void)
@@ -902,7 +1052,7 @@ index e7c0c6f08..ef1aa2173 100644
  		return;
  	s->returned = false;
 diff --git a/drivers/soc/apple/t6041-sleep.c b/drivers/soc/apple/t6041-sleep.c
-index a531e13d6..9d8d7295d 100644
+index a531e13..9d8d729 100644
 --- a/drivers/soc/apple/t6041-sleep.c
 +++ b/drivers/soc/apple/t6041-sleep.c
 @@ -119,10 +119,46 @@
@@ -1125,8 +1275,22 @@ index a531e13d6..9d8d7295d 100644
  };
  
  static int t6041_sleep_probe(struct platform_device *pdev)
+diff --git a/include/linux/mfd/macsmc.h b/include/linux/mfd/macsmc.h
+index a6d07b2..7186cc4 100644
+--- a/include/linux/mfd/macsmc.h
++++ b/include/linux/mfd/macsmc.h
+@@ -127,6 +127,9 @@ struct apple_smc {
+ 	bool sleep_pmvc_info;
+ 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
+ 	bool has_wktp;
++	/* Full-wake WKTP restore deferred across a dark wake; unwind on PM_POST_SUSPEND. */
++	bool wktp_dark_pending;
++	struct notifier_block pm_nb;
+ 	/* The saved scope's pmVC after ANS, and when it was answered. */
+ 	bool saved_pmvc_sent;
+ 	u64 saved_pmvc_at;
 diff --git a/include/linux/soc/apple/sleep.h b/include/linux/soc/apple/sleep.h
-index 9fd456077..eb30be72c 100644
+index 9fd4560..eb30be7 100644
 --- a/include/linux/soc/apple/sleep.h
 +++ b/include/linux/soc/apple/sleep.h
 @@ -124,6 +124,8 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
@@ -1154,7 +1318,7 @@ index 9fd456077..eb30be72c 100644
  {
  	return 0;
 diff --git a/tools/asahi/bcm4377-resume-tests.py b/tools/asahi/bcm4377-resume-tests.py
-index bd112f216..37915de79 100755
+index bd112f2..37915de 100755
 --- a/tools/asahi/bcm4377-resume-tests.py
 +++ b/tools/asahi/bcm4377-resume-tests.py
 @@ -12,7 +12,7 @@ def extract(s,n):
@@ -1176,7 +1340,7 @@ index bd112f216..37915de79 100755
   'fail-sleep-on-recovery-error':('bcm4377_suspend','dev_warn(dev, "recovery from the last sleep failed: %d\\n", ret);','return ret;',53),
   'unlocked-recovery-reset':('bcm4377_recover_power_lost','bcm4377->reset_with_pci_lock = pci_locked;','bcm4377->reset_with_pci_lock = false;',52),
 diff --git a/tools/asahi/bcm4377-resume/fixture.h b/tools/asahi/bcm4377-resume/fixture.h
-index 4a444f52b..db0635754 100644
+index 4a444f5..db06357 100644
 --- a/tools/asahi/bcm4377-resume/fixture.h
 +++ b/tools/asahi/bcm4377-resume/fixture.h
 @@ -65,7 +65,7 @@ struct device { struct pci_dev *pci; };
@@ -1200,10 +1364,21 @@ index 4a444f52b..db0635754 100644
  static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
  {
 diff --git a/tools/asahi/brcmfmac-sleep-lifetime-tests.c b/tools/asahi/brcmfmac-sleep-lifetime-tests.c
-index d368e5ee0..2f7860f69 100644
+index d368e5e..6691283 100644
 --- a/tools/asahi/brcmfmac-sleep-lifetime-tests.c
 +++ b/tools/asahi/brcmfmac-sleep-lifetime-tests.c
-@@ -39,6 +39,7 @@ struct brcmf_bus {
+@@ -22,8 +22,9 @@ struct device {
+ };
+ struct brcmf_pciedev_info {
+ 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
+-	bool wowl_irq, wowl_enabled, fwseed;
++	bool wowl_irq, wowl_enabled, fwseed, s2idle_l1_suppressed;
+ 	int state, mbdata_resp_wait;
++	void *pdev;
+ };
+ struct brcmf_pciedev {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -39,15 +40,16 @@ struct brcmf_bus {
  		struct brcmf_pciedev *pcie;
  	} bus_priv;
  	struct brcmf_pub *drvr;
@@ -1211,7 +1386,76 @@ index d368e5ee0..2f7860f69 100644
  	bool removing;
  };
  static struct pci_driver brcmf_pciedrvr;
-@@ -379,13 +380,26 @@ int main(void)
+ static struct device_driver foreign_driver;
+ static struct device endpoint = { .lock = PTHREAD_MUTEX_INITIALIZER };
+ static _Thread_local bool endpoint_locked;
+-static bool owned;
++static bool owned, dark_wake;
+ static void (*finish_callback)(struct device *dev);
+-static unsigned int allows, cancels, schedules;
++static unsigned int allows, cancels, schedules, reprobes;
+ 
+ /* Synchronize the two overlap cases without sleeps or scheduler assumptions. */
+ static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -142,8 +144,31 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ #define BRCMFMAC_PCIE_STATE_DOWN 0
+ #define BRCMF_H2D_HOST_D3_INFORM 0
+ #define BRCMF_PCIE_MBDATA_TIMEOUT 100
++#define PCIE_LINK_STATE_L1 0
+ #define brcmf_dbg(...) ((void)0)
+ #define brcmf_err(...) ((void)0)
++#define dev_info(dev, ...) ((void)(dev))
++#define dev_warn(dev, ...) ((void)(dev))
++static bool pm_dark_wake(void)
++{
++	return dark_wake;
++}
++
++static int brcmf_pcie_reprobe(struct device *dev)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++
++	if (bus)
++		bus->dark_held = false;
++	reprobes++;
++	return 0;
++}
++
++static void pcie_aspm_sleep_restore(void *pdev, int state)
++{
++	(void)pdev;
++	(void)state;
++}
+ /* The asynchronous setup publication is supplied before the callback starts. */
+ #define smp_load_acquire(p) (*(p))
+ #define READ_ONCE(x) (x)
+@@ -205,7 +230,10 @@ static int brcmf_pcie_s2idle_sleep(struct device *dev)
+ 	return -EINVAL;
+ }
+ 
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wunused-parameter"
+ /* ACTUAL_FUNCTIONS */
++#pragma GCC diagnostic pop
+ 
+ static void bind(bool setup_complete)
+ {
+@@ -239,9 +267,13 @@ static void fresh(bool setup_complete)
+ 	assert(!endpoint.data);
+ 	watch_lock = lock_attempted = pause_allow = in_allow = release_allow =
+ 		false;
+-	allows = cancels = schedules = 0;
++	allows = 0;
++	cancels = 0;
++	schedules = 0;
++	reprobes = 0;
+ 	finish_callback = NULL;
+ 	owned = true;
++	dark_wake = false;
+ 	device_lock(&endpoint);
+ 	bind(setup_complete);
+ 	device_unlock(&endpoint);
+@@ -379,13 +411,56 @@ int main(void)
  	assert(allows == 1 && schedules == 1);
  	remove_thread(NULL);
  
@@ -1237,14 +1481,44 @@ index d368e5ee0..2f7860f69 100644
 +	((struct brcmf_bus *)endpoint.data)->dark_held = true;
 +	assert(!suspend_endpoint() && !cancels && !allows);
 +	remove_thread(NULL);
++	/*
++	 * Non-owned hot-resumed radio across a dark wake: the dark .complete()
++	 * keeps reset work blocked; if the next prepare aborts before Wi-Fi,
++	 * PM_POST_SUSPEND must still unwind the reset block and replay reset_wanted.
++	 */
++	fresh(true);
++	owned = false;
++	assert(!suspend_endpoint() && cancels == 1 && !allows);
++	dark_wake = true;
++	device_lock(&endpoint);
++	brcmf_pcie_pm_complete(&endpoint);
++	device_unlock(&endpoint);
++	assert(!allows && ((struct brcmf_bus *)endpoint.data)->removing);
++	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
++	dark_wake = false;
++	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
++	assert(allows == 1 && schedules == 1 && !reprobes);
++	assert(!((struct brcmf_bus *)endpoint.data)->removing);
++	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
++	assert(allows == 1 && schedules == 1);
++	remove_thread(NULL);
++
++	/* Dark-held radio whose re-entry aborted before Wi-Fi prepares still reprobes. */
++	fresh(true);
++	owned = false;
++	((struct brcmf_bus *)endpoint.data)->dark_held = true;
++	dark_wake = false;
++	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
++	assert(reprobes == 1 && !((struct brcmf_bus *)endpoint.data)->dark_held);
++	remove_thread(NULL);
  	puts("PASS: Wi-Fi abort, binding replacement, overlapping remove/finish and reset replay");
  	return 0;
  }
 diff --git a/tools/asahi/brcmfmac-sleep-lifetime-tests.py b/tools/asahi/brcmfmac-sleep-lifetime-tests.py
-index 3ab7da932..fc6a20272 100644
+index 3ab7da9..858a428 100644
 --- a/tools/asahi/brcmfmac-sleep-lifetime-tests.py
 +++ b/tools/asahi/brcmfmac-sleep-lifetime-tests.py
-@@ -17,7 +17,11 @@ root = Path(__file__).resolve().parents[2]
+@@ -17,7 +17,13 @@ root = Path(__file__).resolve().parents[2]
  source = (root / "drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c").read_text()
  actual = "\n".join(
      function(source, name)
@@ -1253,7 +1527,19 @@ index 3ab7da932..fc6a20272 100644
 +        "brcmf_pcie_unblock_reset",
 +        "brcmf_pcie_sleep_finish",
 +        "brcmf_pcie_pm_enter_D3",
++        "brcmf_pcie_pm_complete",
++        "brcmf_pcie_pm_post_suspend_cb",
 +    )
  )
  fixture = Path(__file__).with_suffix(".c").read_text()
  variants = {
+@@ -37,6 +43,9 @@ variants = {
+     "dropped-sleep-reset": actual.replace(
+         "if (READ_ONCE(devinfo->reset_wanted))", "if (false)"
+     ),
++    "stuck-dark-hot-resume-reset": actual.replace(
++        "else if (!apple_radio_sleep_owned(dev))", "else if (false)"
++    ),
+ }
+ with tempfile.TemporaryDirectory(prefix="brcmf-sleep-lifetime-") as tmp:
+     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
