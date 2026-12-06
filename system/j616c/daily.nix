@@ -1,5 +1,5 @@
 # J616c daily hardware integration: SMC thermal fan curve, Apple ISP 60 Hz setup,
-# DMA-heap/CEC udev rules, and manual ANE diagnostics.
+# DMA-heap/CEC udev rules, and ANE diagnostics.
 { lib, pkgs, ... }:
 let
   diagnostics = pkgs.runCommand "j616c-ane-diagnostics" { } ''
@@ -17,8 +17,8 @@ in
     "aurora.client_mem_limit_pct=85"
   ]);
 
-  # H16 ANE remains a manual diagnostic interface (load explicitly when needed).
-  boot.blacklistedKernelModules = [ "ane" "ane_t6021" ];
+  # H16 ANE (ane_t6021) auto-loads at boot on macOS 27.2 (26B123), exposes
+  # /dev/accel/accel0 (ABI 3), and parks itself via runtime PM when idle.
 
   environment.systemPackages = [ diagnostics ];
 
