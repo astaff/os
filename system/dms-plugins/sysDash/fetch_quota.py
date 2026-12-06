@@ -22,8 +22,10 @@ Always exits 0 so the widget can parse the output.
 import base64
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -400,103 +402,151 @@ def _antigravity_family(model_id):
     return "other", "Other"
 
 
+def _find_agy_bin():
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidate = os.path.join(HOME, ".local", "bin", "agy")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _normalize_reset(raw):
+    rs = iso_to_epoch(raw)
+    return rs if rs and rs > 0 else None
+
+
+def _windows_from_agy_groups(groups):
+    windows = []
+    any_reached = False
+    has_gemini = any(
+        "gemini" in str(g.get("name") or "").lower()
+        or any(str(b.get("id") or "").lower().startswith("gemini") for b in (g.get("buckets") or []) if isinstance(b, dict))
+        for g in groups if isinstance(g, dict)
+    )
+    for idx, grp in enumerate(groups):
+        if not isinstance(grp, dict):
+            continue
+        gname = str(grp.get("name") or "")
+        buckets = [b for b in (grp.get("buckets") or []) if isinstance(b, dict)]
+        is_primary = (
+            ("gemini" in gname.lower() or any(str(b.get("id") or "").lower().startswith("gemini") for b in buckets))
+            if has_gemini else (idx == 0)
+        )
+        # Put weekly (7d) before 5h to match Antigravity and Claude/Codex ordering.
+        buckets.sort(key=lambda b: 0 if str(b.get("window") or "").lower() in ("weekly", "7d") else 1)
+        for b in buckets:
+            rem = b.get("remaining_fraction")
+            if rem is None:
+                rem = b.get("remainingFraction")
+            if rem is None:
+                continue
+            rem = float(rem)
+            used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
+            reached = rem <= 0.0
+            rs = _normalize_reset(b.get("reset_time") or b.get("resetTime"))
+            win_kind = str(b.get("window") or b.get("id") or b.get("bucketId") or "").lower()
+            if win_kind in ("weekly", "7d") or "weekly" in win_kind:
+                base_id, base_label, ws = "7d", "7d", 604800
+            elif win_kind in ("5h", "hourly") or "5h" in win_kind:
+                base_id, base_label, ws = "5h", "5h", 18000
+            else:
+                base_id = str(b.get("id") or b.get("bucketId") or win_kind or "quota")
+                base_label = str(b.get("name") or b.get("displayName") or base_id)
+                ws = None
+            if is_primary:
+                any_reached = any_reached or reached
+                windows.append(window(base_id, base_label, used, ws, rs, True, reached))
+            elif used > 0.0 or rs is not None:
+                any_reached = any_reached or reached
+                windows.append(window("3p_" + base_id, "3p " + base_label, used, ws, rs, False, reached))
+    return windows, any_reached
+
+
 def fetch_antigravity():
-    """Fetch live Google AI / Antigravity quota using the agy keyring session."""
+    """Fetch live Google AI / Antigravity quota via `agy usage --json`."""
     data = read_antigravity_keyring()
     tok_obj = data.get("token") if isinstance(data, dict) else None
     access = tok_obj.get("access_token") if isinstance(tok_obj, dict) else None
     if not access:
         raise MissingCredentials("no Antigravity access token in keyring; run agy to sign in")
+
+    windows = []
+    any_reached = False
+    used_cli = False
+
+    agy_bin = _find_agy_bin()
+    if agy_bin:
+        try:
+            res = subprocess.run(
+                [agy_bin, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                payload = json.loads(res.stdout)
+                if payload.get("status") == "SUCCESS":
+                    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+                    windows, any_reached = _windows_from_agy_groups(groups)
+                    if windows:
+                        used_cli = True
+        except Exception:
+            pass
+
+    # Re-read keyring if token was expired (agy usage refreshes it in-place).
     exp = iso_to_epoch(tok_obj.get("expiry"))
-    if exp and exp < now():
-        raise RuntimeError("Antigravity token expired; run agy once to refresh")
+    if used_cli and exp and exp < now():
+        try:
+            data = read_antigravity_keyring()
+            tok_obj = data.get("token") if isinstance(data, dict) else None
+            access = tok_obj.get("access_token") if isinstance(tok_obj, dict) else access
+            exp = iso_to_epoch(tok_obj.get("expiry"))
+        except Exception:
+            pass
 
     headers = {
         "Authorization": "Bearer " + access,
         "User-Agent": "antigravity/1.0 llm-quota",
     }
-    fm = post_json(ANTIGRAVITY_API + "fetchAvailableModels", {}, headers)
 
     plan = "Antigravity"
-    try:
-        ca = post_json(ANTIGRAVITY_API + "loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}}, headers)
-        tier = ca.get("paidTier") or ca.get("currentTier") or {}
-        if isinstance(tier, dict) and tier.get("name"):
-            plan = tier["name"]
-    except Exception:
-        pass
+    if not exp or exp >= now():
+        try:
+            ca = post_json(ANTIGRAVITY_API + "loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}}, headers)
+            tier = ca.get("paidTier") or ca.get("currentTier") or {}
+            if isinstance(tier, dict) and tier.get("name"):
+                plan = tier["name"]
+        except Exception:
+            pass
 
-    # Per-family quota & reset times from fetchAvailableModels
-    fam_buckets = {}
-    for mname, mdata in (fm.get("models") or {}).items():
-        if not isinstance(mdata, dict):
-            continue
-        qi = mdata.get("quotaInfo")
-        if not isinstance(qi, dict) or not qi.get("resetTime"):
-            continue
-        rem = qi.get("remainingFraction")
-        if rem is None:
-            continue
-        fid, flabel = _antigravity_family(mname)
-        rs = iso_to_epoch(qi.get("resetTime"))
-        prev = fam_buckets.get(fid)
-        if prev is None or float(rem) < prev[1]:
-            fam_buckets[fid] = (flabel, float(rem), rs)
-
-    windows = []
-    any_reached = False
-
-    # Gemini bucket (from fetchAvailableModels)
-    if "gemini" in fam_buckets:
-        flabel, rem, rs = fam_buckets["gemini"]
-        used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
-        reached = rem <= 0.0
-        any_reached = any_reached or reached
-        windows.append(window("gemini", flabel, used, None, rs, True, reached))
-
-    # 5h and weekly buckets from retrieveUserQuotaSummary
-    summary_added = False
-    try:
-        qs = post_json(ANTIGRAVITY_API + "retrieveUserQuotaSummary", {}, headers)
-        claude_rs = fam_buckets["claude"][2] if "claude" in fam_buckets else None
-        for grp in qs.get("groups") or []:
-            if not isinstance(grp, dict):
+    if not used_cli:
+        if exp and exp < now():
+            raise RuntimeError("Antigravity token expired; run agy once to refresh")
+        fm = post_json(ANTIGRAVITY_API + "fetchAvailableModels", {}, headers)
+        fam_buckets = {}
+        for mname, mdata in (fm.get("models") or {}).items():
+            if not isinstance(mdata, dict):
                 continue
-            # Put weekly before 5h
-            gbuckets = sorted(
-                (grp.get("buckets") or []),
-                key=lambda b: 0 if str(b.get("window", "")).lower() in ("weekly", "7d") else 1,
-            )
-            for b in gbuckets:
-                if not isinstance(b, dict):
-                    continue
-                rem = b.get("remainingFraction")
-                if rem is None:
-                    continue
-                rem = float(rem)
-                win_kind = str(b.get("window") or b.get("bucketId") or "").lower()
-                if win_kind in ("5h", "hourly") or "5h" in win_kind:
-                    wid, wlabel, ws, rs = "5h", "5h", 18000, iso_to_epoch(b.get("resetTime")) or claude_rs
-                elif win_kind in ("weekly", "7d") or "weekly" in win_kind:
-                    wid, wlabel, ws, rs = "7d", "7d", 604800, iso_to_epoch(b.get("resetTime"))
-                else:
-                    wid = str(b.get("bucketId") or win_kind or "quota")
-                    wlabel = str(b.get("displayName") or wid)
-                    ws, rs = None, iso_to_epoch(b.get("resetTime"))
-                used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
-                reached = rem <= 0.0
-                any_reached = any_reached or reached
-                windows.append(window(wid, wlabel, used, ws, rs, True, reached))
-                summary_added = True
-    except Exception:
-        pass
-
-    if not summary_added and "claude" in fam_buckets:
-        flabel, rem, rs = fam_buckets["claude"]
-        used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
-        reached = rem <= 0.0
-        any_reached = any_reached or reached
-        windows.append(window("claude", flabel, used, None, rs, True, reached))
+            qi = mdata.get("quotaInfo")
+            if not isinstance(qi, dict) or not qi.get("resetTime"):
+                continue
+            rem = qi.get("remainingFraction")
+            if rem is None:
+                continue
+            fid, flabel = _antigravity_family(mname)
+            rs = _normalize_reset(qi.get("resetTime"))
+            prev = fam_buckets.get(fid)
+            if prev is None or float(rem) < prev[1]:
+                fam_buckets[fid] = (flabel, float(rem), rs)
+        if "gemini" in fam_buckets:
+            _, rem, rs = fam_buckets["gemini"]
+            used = round(max(0.0, min(100.0, (1.0 - rem) * 100.0)), 1)
+            reached = rem <= 0.0
+            any_reached = any_reached or reached
+            windows.append(window("5h", "5h", used, 18000, rs, True, reached))
 
     notes = []
     account = data.get("id_token_email") if isinstance(data, dict) else None

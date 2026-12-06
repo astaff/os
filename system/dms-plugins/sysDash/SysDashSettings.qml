@@ -127,7 +127,7 @@ PluginSettings {
     SliderSetting {
         settingKey: "paceAhead"
         label: "LLM pace warning"
-        description: "Points ahead of elapsed window time that turn a window amber (once >= 30% used)"
+        description: "Points below remaining window time that turn a window amber (once <= 70% left)"
         defaultValue: 15
         minimum: 5
         maximum: 40

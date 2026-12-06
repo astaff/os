@@ -281,12 +281,25 @@ PluginComponent {
         return Math.min(1, Math.max(0, 1 - remaining / w.window_s));
     }
 
+    function remainingFrac(w) {
+        if (!w.window_s || !w.resets_at)
+            return 0;
+        const remaining = w.resets_at - nowS;
+        if (remaining <= 0)
+            return 0;
+        return Math.min(1, Math.max(0, remaining / w.window_s));
+    }
+
     function usedPct(w) {
         return Math.min(100, Math.max(0, w.used ?? 0));
     }
 
+    function leftPct(w) {
+        return Math.min(100, Math.max(0, 100 - usedPct(w)));
+    }
+
     function paceDelta(w) {
-        return usedPct(w) - elapsedFrac(w) * 100;
+        return remainingFrac(w) * 100 - leftPct(w);
     }
 
     function windowLevel(w) {
@@ -594,7 +607,7 @@ PluginComponent {
                             return root.maxTemp >= 0 ? root.fmtTemp(root.maxTemp) : "–";
                         if (root.pillMode === "quota" && root.worstQuotaProvider) {
                             const w = root.worstWindow(root.worstQuotaProvider);
-                            return w ? Math.round(root.usedPct(w)) + "%" : "–";
+                            return w ? Math.round(root.leftPct(w)) + "%" : "–";
                         }
                         return root.ram ? root.fmtPct(root.ram.pct) : "–";
                     }
@@ -641,7 +654,8 @@ PluginComponent {
 
             StyledText {
                 text: root.pillMode === "battery" ? "BAT"
-                    : (root.pillMode === "thermal" ? root.hottestLabel : "RAM")
+                    : (root.pillMode === "thermal" ? root.hottestLabel
+                    : (root.pillMode === "quota" ? "LLM" : "RAM"))
                 font.pixelSize: Theme.fontSizeSmall - 2
                 color: root.pillMode === "ram" ? root.textColor(root.ramLevel) : Theme.error
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -653,6 +667,10 @@ PluginComponent {
                         return root.fmtPct(root.battery ? root.battery.pct : null);
                     if (root.pillMode === "thermal")
                         return root.maxTemp >= 0 ? root.fmtTemp(root.maxTemp) : "–";
+                    if (root.pillMode === "quota" && root.worstQuotaProvider) {
+                        const w = root.worstWindow(root.worstQuotaProvider);
+                        return w ? Math.round(root.leftPct(w)) + "%" : "–";
+                    }
                     return root.ram ? root.fmtPct(root.ram.pct) : "–";
                 }
                 font.pixelSize: Theme.fontSizeSmall - 2
@@ -1366,8 +1384,8 @@ PluginComponent {
                                         required property var modelData
                                         readonly property var w: modelData
                                         readonly property int lvl: root.windowLevel(w)
-                                        readonly property real used: root.usedPct(w)
-                                        readonly property real elapsed: root.elapsedFrac(w)
+                                        readonly property real left: root.leftPct(w)
+                                        readonly property real remaining: root.remainingFrac(w)
                                         readonly property bool hasPace: !!w.window_s && !!w.resets_at
                                         width: provBlock.width
                                         height: Math.max(winLbl.implicitHeight, 16)
@@ -1401,20 +1419,20 @@ PluginComponent {
                                                 color: Theme.withAlpha(Theme.surfaceVariantText, 0.22)
 
                                                 Rectangle {
-                                                    width: parent.width * Math.min(1, winRow.used / 100)
+                                                    width: parent.width * Math.min(1, winRow.left / 100)
                                                     height: parent.height
                                                     radius: parent.radius
                                                     color: root.levelColor(winRow.lvl)
                                                 }
                                             }
 
-                                            // Pace tick mark (where elapsed time sits in the window)
+                                            // Pace tick mark (expected % left for time remaining in the window)
                                             Rectangle {
                                                 visible: winRow.hasPace
                                                 width: 2
                                                 height: 10
                                                 radius: 1
-                                                x: Math.max(0, Math.min(parent.width - width, parent.width * winRow.elapsed - width / 2))
+                                                x: Math.max(0, Math.min(parent.width - width, parent.width * winRow.remaining - width / 2))
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 color: Theme.surfaceText
                                             }
@@ -1422,12 +1440,12 @@ PluginComponent {
 
                                         StyledText {
                                             id: pctLbl
-                                            width: 34
+                                            width: 38
                                             horizontalAlignment: Text.AlignRight
                                             anchors.right: resetLbl.visible ? resetLbl.left : parent.right
                                             anchors.rightMargin: resetLbl.visible ? 6 : 0
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: Math.round(winRow.used) + "%"
+                                            text: Math.round(winRow.left) + "%"
                                             font.pixelSize: Theme.fontSizeSmall - 1
                                             font.weight: Font.Bold
                                             color: root.textColor(winRow.lvl)
