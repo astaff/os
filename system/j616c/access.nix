@@ -79,7 +79,10 @@ in
     HandleSuspendKey = "suspend";
     HandleHibernateKey = "ignore";
     HandlePowerKey = "ignore";
-    HoldoffTimeoutSec = "2s";
+    # Give async brcmfmac (~2s) + hci_bcm4377 (~1.2s) resume reprobe and
+    # userspace resume hooks plenty of headroom before logind can re-suspend
+    # on a closed lid (2s caused 1s rapid-resuspend thrashing).
+    HoldoffTimeoutSec = "15s";
     IdleAction = "ignore";
   };
   systemd.targets.hibernate.enable = false;

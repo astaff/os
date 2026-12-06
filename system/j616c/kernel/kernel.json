@@ -7,7 +7,9 @@
     "0001-drm-apple-t6041-26b131-dcp-uuid.patch",
     "0002-drm-asahi-g17-reclaim-lower-va-under-pressure.patch",
     "0003-drm-asahi-t6041-enable-26b123-sleep-restart.patch",
-    "0004-arm64-dts-apple-j616c-mtp-touch-states-and-palm-area.patch"
+    "0004-arm64-dts-apple-j616c-mtp-touch-states-and-palm-area.patch",
+    "0005-t6041-dark-wake-and-wifi-bt-s2r.patch",
+    "0006-drm-apple-t604x-ext-dcp-s2r-relink.patch"
   ],
   "configs": [
     "recipe-asahi.config",

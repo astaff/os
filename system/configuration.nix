@@ -67,35 +67,69 @@ in
   systemd.network.wait-online.enable = false; # don't stall boot on wifi
   services.resolved.enable = true; # also gives Tailscale MagicDNS split DNS
 
-  # m4-max: T6041 S2R deep sleep drops the PCIe link, so the BCM4388 comes back
-  # as a brand-new wiphy every cycle (phy0 -> phy1 -> ...). iwd keeps stale
-  # adapter/station D-Bus objects from before the sleep and never re-runs
-  # autoconnect on the fresh chip, and DMS caches the dead adapter reference
-  # (its toggle then fails with "No matching method found" and Wi-Fi shows as
-  # off). Reset both on resume so autoconnect starts clean.
-  environment.etc = lib.mkIf (!isOem) {
-    "systemd/system-sleep/99-iwd-resume" = {
-      mode = "0755";
-      text = # sh
-        ''
-        #!/bin/sh
-        # systemd-sleep hook: $1 = suspend|resume|pre|post, $2 = mem|disk|...
-        [ "$1" = resume ] || exit 0
-        PATH=/run/current-system/sw/bin:/bin:/usr/bin
+  # m4-max: T6041 S2R deep sleep drops the PCIe link, so the BCM4388 reprobes
+  # asynchronously (~1.7s after wake) as a new wiphy/ifindex (phy0 -> phy1 -> ...).
+  # iwd handles the new wiphy and auto-connects on its own, but DMS 1.6.2 caches
+  # the pre-sleep iwd D-Bus object path and fails Wi-Fi operations with
+  # "No matching method found" until restarted. Run after suspend.target (once
+  # user.slice is thawed), wait for brcmfmac + iwd to register the new Station
+  # object, and restart DMS only when the iwd object path actually changed.
+  systemd.services.m4max-dms-wifi-resume = lib.mkIf (!isOem) {
+    description = "m4-max: refresh DMS after S2R Wi-Fi wiphy reprobe";
+    wantedBy = [ "suspend.target" ];
+    after = [ "suspend.target" ];
+    serviceConfig = {
+      Type = "simple";
+    };
+    path = [ pkgs.coreutils pkgs.systemd pkgs.util-linux ];
+    script = ''
+      set -u
+      state_file=/run/m4max-dms-wifi-path
+      prev=$(cat "$state_file" 2>/dev/null || true)
 
-        # Drop stale wiphy/station objects; iwd re-enumerates the re-probed
-        # chip and re-runs autoconnect against it.
-        systemctl restart iwd
+      # Wait for brcmfmac's async firmware reprobe (~1.7s) and iwd's D-Bus
+      # registration of the new wiphy/device object (up to 15s).
+      cur=""
+      phy_idx=""
+      i=0
+      while [ "$i" -lt 60 ]; do
+        if [ -e /sys/class/net/wlan0/phy80211 ] && [ -r /sys/class/net/wlan0/ifindex ]; then
+          phy=$(basename "$(readlink -f /sys/class/net/wlan0/phy80211)" 2>/dev/null || true)
+          phy_idx=''${phy#phy}
+          ifidx=$(cat /sys/class/net/wlan0/ifindex 2>/dev/null || true)
+          if [ -n "$phy_idx" ] && [ -n "$ifidx" ]; then
+            obj="/net/connman/iwd/$phy_idx/$ifidx"
+            if busctl --no-pager get-property net.connman.iwd "$obj" net.connman.iwd.Station State >/dev/null 2>&1; then
+              cur="$obj"
+              break
+            fi
+          fi
+        fi
+        sleep 0.25
+        i=$((i + 1))
+      done
 
-        # DMS binds to the iwd adapter object at login; make it re-enumerate.
-        uid=$(id -u ${host.user} 2>/dev/null) || exit 0
-        [ -d "/run/user/$uid" ] || exit 0
-        runuser -u ${host.user} -- env \
+      [ -n "$cur" ] || exit 0
+      printf '%s\n' "$cur" > "$state_file"
+
+      # Skip restart if the wiphy/ifindex did not change (e.g. aborted suspend
+      # or hot resume where phy0 stayed intact).
+      if [ "$cur" = "$prev" ] || { [ -z "$prev" ] && [ "$phy_idx" = "0" ]; }; then
+        exit 0
+      fi
+
+      uid=$(id -u ${lib.escapeShellArg host.user} 2>/dev/null) || exit 0
+      [ -d "/run/user/$uid" ] || exit 0
+      if runuser -u ${lib.escapeShellArg host.user} -- env \
+        XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        systemctl --user is-active --quiet dms.service; then
+        runuser -u ${lib.escapeShellArg host.user} -- env \
           XDG_RUNTIME_DIR="/run/user/$uid" \
           DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-          systemctl --user restart dms
-        '';
-    };
+          systemctl --user restart dms.service
+      fi
+    '';
   };
 
   environment.systemPackages = with pkgs; [ git curl vim ];
