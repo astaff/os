@@ -1384,8 +1384,8 @@ PluginComponent {
                                         required property var modelData
                                         readonly property var w: modelData
                                         readonly property int lvl: root.windowLevel(w)
-                                        readonly property real left: root.leftPct(w)
-                                        readonly property real remaining: root.remainingFrac(w)
+                                        readonly property real pctLeft: root.leftPct(w)
+                                        readonly property real remFrac: root.remainingFrac(w)
                                         readonly property bool hasPace: !!w.window_s && !!w.resets_at
                                         width: provBlock.width
                                         height: Math.max(winLbl.implicitHeight, 16)
@@ -1419,7 +1419,7 @@ PluginComponent {
                                                 color: Theme.withAlpha(Theme.surfaceVariantText, 0.22)
 
                                                 Rectangle {
-                                                    width: parent.width * Math.min(1, winRow.left / 100)
+                                                    width: parent.width * Math.min(1, winRow.pctLeft / 100)
                                                     height: parent.height
                                                     radius: parent.radius
                                                     color: root.levelColor(winRow.lvl)
@@ -1432,7 +1432,7 @@ PluginComponent {
                                                 width: 2
                                                 height: 10
                                                 radius: 1
-                                                x: Math.max(0, Math.min(parent.width - width, parent.width * winRow.remaining - width / 2))
+                                                x: Math.max(0, Math.min(parent.width - width, parent.width * winRow.remFrac - width / 2))
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 color: Theme.surfaceText
                                             }
@@ -1445,7 +1445,7 @@ PluginComponent {
                                             anchors.right: resetLbl.visible ? resetLbl.left : parent.right
                                             anchors.rightMargin: resetLbl.visible ? 6 : 0
                                             anchors.verticalCenter: parent.verticalCenter
-                                            text: Math.round(winRow.left) + "%"
+                                            text: Math.round(winRow.pctLeft) + "%"
                                             font.pixelSize: Theme.fontSizeSmall - 1
                                             font.weight: Font.Bold
                                             color: root.textColor(winRow.lvl)
