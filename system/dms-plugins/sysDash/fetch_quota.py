@@ -301,15 +301,10 @@ def _dbus_read_str(buf, off):
     return buf[off + 4:off + 4 + n].decode("utf-8"), off + 4 + n + 1
 
 
-def read_antigravity_keyring():
-    """Read the agy OAuth session JSON from org.freedesktop.secrets over D-Bus."""
-    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    if addr.startswith("unix:path="):
-        path = addr.split("unix:path=", 1)[1].split(",")[0]
-    else:
-        path = "/run/user/%d/bus" % os.getuid()
+def _read_antigravity_keyring_once(path):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5)
+    sess = None
     try:
         s.connect(path)
         s.sendall(b"\x00AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
@@ -343,30 +338,57 @@ def read_antigravity_keyring():
         _, off = _dbus_read_str(rb, 1 + rb[0] + 1)
         sess, _ = _dbus_read_str(rb, off)
 
-        arr = bytearray()
-        for k, v in (("service", "gemini"), ("username", "antigravity")):
-            arr = _dbus_pad(arr, 8) + _dbus_pack_str(k)
-            arr = _dbus_pad(arr, 4) + _dbus_pack_str(v)
-        search_body = struct.pack("<I", len(arr)) + b"\x00\x00\x00\x00" + arr
-        rb = call("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems",
-                  "org.freedesktop.secrets", "a{ss}", search_body)
-        nbytes = struct.unpack_from("<I", rb, 0)[0]
-        if nbytes == 0:
-            locked_len = struct.unpack_from("<I", rb, 4)[0] if len(rb) >= 8 else 0
-            if locked_len > 0:
-                raise RuntimeError("system keyring is locked; unlock keyring to refresh Antigravity")
-            raise MissingCredentials("no Antigravity login in system keyring; run agy to sign in")
-        item_path, _ = _dbus_read_str(rb, 4)
-        rb = call(item_path, "org.freedesktop.Secret.Item", "GetSecret",
-                  "org.freedesktop.secrets", "o", _dbus_pack_str(sess))
-        _, off = _dbus_read_str(rb, 0)
-        off = (off + 3) & ~3
-        off += 4 + struct.unpack_from("<I", rb, off)[0]
-        off = (off + 3) & ~3
-        vlen = struct.unpack_from("<I", rb, off)[0]
-        return json.loads(rb[off + 4:off + 4 + vlen].decode("utf-8"))
+        try:
+            arr = bytearray()
+            for k, v in (("service", "gemini"), ("username", "antigravity")):
+                arr = _dbus_pad(arr, 8) + _dbus_pack_str(k)
+                arr = _dbus_pad(arr, 4) + _dbus_pack_str(v)
+            search_body = struct.pack("<I", len(arr)) + b"\x00\x00\x00\x00" + arr
+            rb = call("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems",
+                      "org.freedesktop.secrets", "a{ss}", search_body)
+            nbytes = struct.unpack_from("<I", rb, 0)[0]
+            if nbytes == 0:
+                locked_len = struct.unpack_from("<I", rb, 4)[0] if len(rb) >= 8 else 0
+                if locked_len > 0:
+                    raise RuntimeError("system keyring is locked; unlock keyring to refresh Antigravity")
+                raise MissingCredentials("no Antigravity login in system keyring; run agy to sign in")
+            item_path, _ = _dbus_read_str(rb, 4)
+            rb = call(item_path, "org.freedesktop.Secret.Item", "GetSecret",
+                      "org.freedesktop.secrets", "o", _dbus_pack_str(sess))
+            _, off = _dbus_read_str(rb, 0)
+            off = (off + 3) & ~3
+            off += 4 + struct.unpack_from("<I", rb, off)[0]
+            off = (off + 3) & ~3
+            vlen = struct.unpack_from("<I", rb, off)[0]
+            return json.loads(rb[off + 4:off + 4 + vlen].decode("utf-8"))
+        finally:
+            if sess:
+                try:
+                    call(sess, "org.freedesktop.Secret.Session", "Close",
+                         "org.freedesktop.secrets")
+                except Exception:
+                    pass
     finally:
         s.close()
+
+
+def read_antigravity_keyring():
+    """Read the agy OAuth session JSON from org.freedesktop.secrets over D-Bus."""
+    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if addr.startswith("unix:path="):
+        path = addr.split("unix:path=", 1)[1].split(",")[0]
+    else:
+        path = "/run/user/%d/bus" % os.getuid()
+    for attempt in range(2):
+        try:
+            return _read_antigravity_keyring_once(path)
+        except MissingCredentials:
+            raise
+        except (OSError, RuntimeError) as exc:
+            if attempt == 0 and (isinstance(exc, OSError) or str(exc).startswith("D-Bus ")):
+                time.sleep(0.15)
+                continue
+            raise
 
 
 def _antigravity_family(model_id):

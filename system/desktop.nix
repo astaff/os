@@ -47,6 +47,15 @@ in
   ];
 
   programs.niri.enable = true; # session, portals, gnome-keyring
+  # Fix GNOME/gnome-keyring#206: OpenSession race crashing gnome-keyring-daemon
+  # mid-session and respawning it locked (upstream MR !119 + !112 guard).
+  nixpkgs.overlays = [
+    (final: prev: {
+      gnome-keyring = prev.gnome-keyring.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/gnome-keyring-open-session-race.patch ];
+      });
+    })
+  ];
   environment.sessionVariables.NIXOS_OZONE_WL = "1"; # native Wayland Chrome/Electron
 
   # ── Desktop plumbing ────────────────────────────────────────────────────
