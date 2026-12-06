@@ -1,9 +1,8 @@
-# Host (x86_64) build of the patched aurora fork for offline work and host tests:
+# Host (x86_64) build of the aurora Mesa fork for offline work and host tests:
 # mesa-aurora plus -Dtools=asahi,drm-shim and -Dbuild-tests=true.
 #
 # checkPhase runs meson's "asahi" suite (test-chip-admission, test-usc-base-page, the
-# AGX3 compiler/packer tests, the drm-shim stream tests including the T6041 shim identity
-# added by drm-shim-t6041.patch). Failures do NOT fail the build: the logs are the
+# AGX3 compiler/packer tests, and the drm-shim stream tests including T6041). Failures do NOT fail the build: the logs are the
 # product and land in $out/share/mesa-aurora-tests/ (asahi-tests.out/.status, results.json).
 # The noop shim (lib/libasahi_noop_drm_shim.so) is installed, so rusticl can be driven
 # against `ASAHI_SHIM_CHIP=t6041` on the Host (no execution, compile/encode only).

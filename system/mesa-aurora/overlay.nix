@@ -1,5 +1,5 @@
-# Overlay: Mesa from the aurora-silicon fork (AGX3 compiler, native G17P/HAL200 path),
-# patched to admit the T6041 (M4 Max) on the asahi_m4 kernel.
+# Overlay: Mesa from the aurora-silicon fork (AGX3 compiler, native G17P/HAL200 path,
+# with T6041 M4 Max support merged upstream in aurora-silicon/mesa).
 #
 #   nixpkgs.overlays = [ (import ./mesa-aurora/overlay.nix) ];
 #   hardware.graphics.package = pkgs.mesa-aurora;
@@ -19,20 +19,7 @@
 #   vulkan:  swrast (lavapipe) and asahi (Honeykrisp/"Borealis", aurora's native AGX3 path).
 #   OpenCL:  rusticl, asahi enabled by default (gallium-rusticl-enable-drivers=asahi).
 #
-# Patches (./patches, each small; the fork checkout is never modified):
-#   t6041-admission.patch       chip 0x6041 gen 16 variant X/C, 4 clusters -> G17P class,
-#                               "Apple M4 Max" name, zink device id, admission test
-#   params-compat.patch         upstream-UAPI kernel params: mask features, imply USC 3 /
-#                               HAL200 for T6041, reserve the asahi_m4 0x71..0x73 VA range
-#   usc-4-clusters.patch        USC base page returns in every slot for clusters 2/3
-#                               (hypothesis to be tested on hardware)
-#   drm-shim-t6041.patch        noop shim identities (aurora-UAPI t6041/t6041x, t6041-gravity); tests
-#   g17p-linear-pbe-stride.patch  AGX3 linear PBE row pitch encoded as pitch - 4 (AGX2's
-#                               proven encoding at the same bits), not pitch - 16;
-#                               ASAHI_G17P_LINEAR_PBE_STRIDE_BIAS=16 restores the old one
-#   rusticl-local-preflight.patch  carried over from mesa-apple9 unchanged
-#
-# Source: ./source.nix (local fork, pinned commit), overridable by `mesa-aurora-src`.
+# Source: ./source.nix (pinned aurora-silicon/mesa commit), overridable by `mesa-aurora-src`.
 final: prev:
 let
   pin = import ./source.nix;
