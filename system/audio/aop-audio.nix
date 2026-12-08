@@ -80,6 +80,6 @@ in {
   systemd.services.aurora-speaker-upgrade = {
     after = [ "os-firstboot.service" ];
     wantedBy = lib.optionals (host.audioAopAutoProtect or false) [ "multi-user.target" ];
-    path = [ auroraAlsaUtils pkgs.util-linux pkgs.systemd ];
+    path = tools;
   };
 }
