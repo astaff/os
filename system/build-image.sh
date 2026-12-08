@@ -242,7 +242,7 @@ if [[ -z "$SYSTEM" ]]; then
     log "using running system toplevel: $SYSTEM"
   else
     log "building NixOS system toplevel from $SCRIPT_DIR#nixosConfigurations.j616c"
-    SYSTEM=$(nix build --no-link --print-out-paths "$SCRIPT_DIR#nixosConfigurations.j616c.config.system.build.toplevel")
+    SYSTEM=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#nixosConfigurations.j616c.config.system.build.toplevel")
   fi
 else
   SYSTEM=$(readlink -f "$SYSTEM")
@@ -379,8 +379,8 @@ cp "$SCRIPT_DIR/host.example.json" "$ST/etc/nixos/host.json"
 EXTRA_ROOTS=()
 if [[ "$WITH_OFFLINE" == "1" ]]; then
   log "building offline devShell + Mesa Rust cache to include in /nix/store"
-  DEV_OUT=$(nix build --no-link --print-out-paths "$SCRIPT_DIR#devShells.aarch64-linux.default")
-  RUST_CACHE_OUT=$(nix build --no-link --print-out-paths "$SCRIPT_DIR#packages.aarch64-linux.mesa-rust-cache")
+  DEV_OUT=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#devShells.aarch64-linux.default")
+  RUST_CACHE_OUT=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#packages.aarch64-linux.mesa-rust-cache")
   EXTRA_ROOTS+=("$DEV_OUT" "$RUST_CACHE_OUT")
   ln -s "$DEV_OUT" "$ST/nix/var/nix/gcroots/os-devshell"
   ln -s "$RUST_CACHE_OUT" "$ST/nix/var/nix/gcroots/os-mesa-rust-cache"
@@ -413,8 +413,7 @@ specs = [
     ("linux", k["owner"], k["repo"], k["base"], None),
     ("mesa", *parse_nix_pin(script_dir / "mesa-aurora/source.nix"), None),
     ("aura", *parse_nix_pin(script_dir / "aura-source.nix"), None),
-    ("llama.cpp", *parse_nix_pin(script_dir / "llama-cpp-source.nix"),
-     script_dir / "inkling/0001-ggml-agx-dequant-q8-conv-proj.patch"),
+    ("llama.cpp", *parse_nix_pin(script_dir / "llama-cpp-source.nix"), None),
 ]
 
 for name, owner, repo, rev, patch in specs:

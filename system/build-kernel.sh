@@ -80,7 +80,7 @@ for pname in spec.get("patches", []):
     subprocess.run(["git", "-C", str(lsrc), "apply", str(ppath)], check=True)
 PATCH_PY
 
-nix develop --extra-experimental-features "nix-command flakes" "$SCRIPT_DIR#default" -c bash -c '
+nix develop --extra-experimental-features "nix-command flakes" "path:$SCRIPT_DIR#default" -c bash -c '
 set -euo pipefail
 LINUX_SRC="$1"
 KERNEL_DIR="$2"
