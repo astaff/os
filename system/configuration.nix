@@ -132,6 +132,12 @@ in
     '';
   };
 
+  # Also trigger the refresh on net/wlan0 add so raw rtcwake -m mem /
+  # /sys/power/state sleeps (which bypass suspend.target) refresh DMS too.
+  services.udev.extraRules = lib.mkIf (!isOem) ''
+    ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="m4max-dms-wifi-resume.service"
+  '';
+
   environment.systemPackages = with pkgs; [ git curl vim ];
 
   # m4-max: system.stateVersion is set in j616c/default.nix (a new install: 26.11).

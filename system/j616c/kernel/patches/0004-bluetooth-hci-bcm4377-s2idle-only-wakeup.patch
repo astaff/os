@@ -1,0 +1,222 @@
+From feab520d0905c8e6303964c9ba06b1f9faa55459 Mon Sep 17 00:00:00 2001
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Date: Tue, 8 Dec 2026 15:52:22 -0500
+Subject: [PATCH] Bluetooth: hci_bcm4377: limit in-band MSI wakeup to
+ suspend-to-idle
+
+hci_bcm4377's remote wakeup path keeps the Bluetooth controller running
+in PCI D0 and arms enable_irq_wake(pdev->irq) so an incoming connection
+raises an in-band PCIe MSI. That works only while the PCIe link stays up
+in suspend-to-idle.
+
+During firmware-driven deep sleep (S2R), Apple PCIe hosts power down the
+root complex and links, so apple_msi_set_wake() rejects enable_irq_wake()
+with -EOPNOTSUPP. On boards whose bluetooth0 DT node declares wake-gpios
+(such as J614c, J616c, and J616s), pci_configure_of_wake_gpio() enables
+power/wakeup at boot by default, causing bcm4377_suspend() to fail with
+-EOPNOTSUPP and abort every deep sleep out of the box (and likewise on
+any system where Bluetooth wakeup is enabled for s2idle). In hibernation,
+bcm4377_hci_wakeup() also returned true even though bcm4377_freeze()
+always quiesces without arming wake.
+
+Gate both bcm4377_hci_wakeup() and __bcm4377_suspend()'s D0 MSI wakeup
+path on !pm_suspend_via_firmware() && pm_suspend_target_state ==
+PM_SUSPEND_TO_IDLE, matching brcmfmac's s2idle-only MSI wakeup policy.
+Deep sleep and hibernation now suspend HCI without remote wakeup and
+quiesce the controller cleanly, while s2idle keeps in-band MSI remote
+wakeup and its arming-failure rollback intact.
+
+Add control case 67 and mutation deep-sleep-msi-wake to
+tools/asahi/bcm4377-resume-tests.py.
+
+Signed-off-by: Artyom Astafurov <artyom.astafurov@gmail.com>
+---
+ drivers/bluetooth/hci_bcm4377.c       | 17 +++++++++++++++--
+ tools/asahi/bcm4377-resume-tests.py   |  7 ++++---
+ tools/asahi/bcm4377-resume/controls.c | 27 +++++++++++++++++++++++++++
+ tools/asahi/bcm4377-resume/fixture.h  | 21 ++++++++++++++++-----
+ tools/asahi/run-host-tests.py         |  3 ++-
+ 5 files changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_bcm4377.c b/drivers/bluetooth/hci_bcm4377.c
+index 73b8d16e38241..2d73d9ae38779 100644
+--- a/drivers/bluetooth/hci_bcm4377.c
++++ b/drivers/bluetooth/hci_bcm4377.c
+@@ -3004,11 +3004,24 @@ static void bcm4377_hci_free_dev(void *data)
+ 	hci_free_dev(data);
+ }
+ 
++/*
++ * Remote wakeup keeps the controller running in D0 and wakes the host with an
++ * in-band PCIe MSI. That works only while the PCIe link stays up in
++ * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
++ * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
++ * with -EOPNOTSUPP and aborting system sleep.
++ */
++static bool bcm4377_may_wakeup(struct device *dev)
++{
++	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
++}
++
+ static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
+ {
+ 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+ 
+-	return device_may_wakeup(&bcm4377->pdev->dev);
++	return bcm4377_may_wakeup(&bcm4377->pdev->dev);
+ }
+ 
+ static struct workqueue_struct *bcm4377_reset_wq;
+@@ -3499,7 +3512,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
+ 		return ret;
+ 	}
+ 
+-	if (wake && device_may_wakeup(dev)) {
++	if (wake && bcm4377_may_wakeup(dev)) {
+ 		ret = enable_irq_wake(pdev->irq);
+ 		if (ret) {
+ 			int resume_ret;
+diff --git a/tools/asahi/bcm4377-resume-tests.py b/tools/asahi/bcm4377-resume-tests.py
+index 1040ba145e4de..e13cf7e34b8b3 100755
+--- a/tools/asahi/bcm4377-resume-tests.py
++++ b/tools/asahi/bcm4377-resume-tests.py
+@@ -3,7 +3,7 @@
+ """Compile retained Bluetooth resume callbacks against controlled core/PCI services."""
+ import argparse, hashlib, json, os, re, resource, subprocess
+ from pathlib import Path
+-p=argparse.ArgumentParser();p.add_argument('--out',required=True);p.add_argument('--old-ref');p.add_argument('--mutation',choices=['epoch','close','producer-fence','active-fence','board','rom-reset','rom-recheck','rom-rebind','rom-irq-guard','flush-frozen-firmware','fail-sleep-on-recovery-error','unlocked-recovery-reset','resume-mmio-guard','rom-present-guard','s2idle-window-reset','high-window-rom-boot','high-window-live-keep','high-window-rom-irq-guard','unquiesce-pending']);a=p.parse_args()
++p=argparse.ArgumentParser();p.add_argument('--out',required=True);p.add_argument('--old-ref');p.add_argument('--mutation',choices=['epoch','close','producer-fence','active-fence','board','rom-reset','rom-recheck','rom-rebind','rom-irq-guard','flush-frozen-firmware','fail-sleep-on-recovery-error','unlocked-recovery-reset','resume-mmio-guard','rom-present-guard','s2idle-window-reset','high-window-rom-boot','high-window-live-keep','high-window-rom-irq-guard','unquiesce-pending','deep-sleep-msi-wake']);a=p.parse_args()
+ r=Path(__file__).resolve().parents[2];o=Path(a.out);o.mkdir(parents=True,exist_ok=False);(o/'tmp').mkdir()
+ def extract(s,n):
+  m=re.search(r'^(?:static )?(?:int|void|bool) '+n+r'\([^;]*?\)\n\{',s,re.M|re.S)
+@@ -12,7 +12,7 @@ def extract(s,n):
+  while depth:depth+=(s[b]=='{')-(s[b]=='}');b+=1
+  return s[m.start():b]+'\n'
+ s=(r/'drivers/bluetooth/hci_bcm4377.c').read_text();core=(r/'net/bluetooth/hci_sync.c').read_text();core_hci=(r/'net/bluetooth/hci_core.c').read_text()
+-names=['bcm4377_setup_retry_allowed','bcm4377_queue_setup_retry','bcm4377_setup_retry_work','bcm4377_resume_recovery_supported','bcm4377_resume_recovery_allowed','bcm4377_resume_recovery_invalidate','bcm4377_resume_recovery_sync','bcm4377_resume_recovery_destroy','bcm4377_resume_recovery_work','bcm4377_hci_timeout','bcm4377_resume_recovery_stop','bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_setup_once','bcm4377_hci_setup','bcm4377_clamp_acl_mtu','bcm4377_hci_post_init','bcm4377_hci_unregister_dev','bcm4377_sleep_finish','bcm4377_recover_power_lost','bcm4377_power_lost_work','__bcm4377_suspend','bcm4377_suspend','bcm4377_mmio_ready','bcm4377_read_rom_ready','bcm4377_prepare_sleep_boot','bcm4377_check_sleep_rom','bcm4377_resume_power_lost','bcm4377_resume']
++names=['bcm4377_setup_retry_allowed','bcm4377_queue_setup_retry','bcm4377_setup_retry_work','bcm4377_resume_recovery_supported','bcm4377_resume_recovery_allowed','bcm4377_resume_recovery_invalidate','bcm4377_resume_recovery_sync','bcm4377_resume_recovery_destroy','bcm4377_resume_recovery_work','bcm4377_hci_timeout','bcm4377_resume_recovery_stop','bcm4377_hci_open','bcm4377_hci_close','bcm4377_hci_setup_once','bcm4377_hci_setup','bcm4377_clamp_acl_mtu','bcm4377_hci_post_init','bcm4377_hci_unregister_dev','bcm4377_may_wakeup','bcm4377_hci_wakeup','bcm4377_sleep_finish','bcm4377_recover_power_lost','bcm4377_power_lost_work','__bcm4377_suspend','bcm4377_suspend','bcm4377_mmio_ready','bcm4377_read_rom_ready','bcm4377_prepare_sleep_boot','bcm4377_check_sleep_rom','bcm4377_resume_power_lost','bcm4377_resume']
+ bodies={n:extract(s,n) for n in names};shared=[]
+ if a.old_ref:
+  old=subprocess.check_output(['git','show',a.old_ref+':drivers/bluetooth/hci_bcm4377.c'],cwd=r,text=True)
+@@ -38,6 +38,7 @@ mutations={
+  'high-window-live-keep':('bcm4377_resume','if (ready) {','if (true) {',60),
+  'high-window-rom-irq-guard':('bcm4377_check_sleep_rom','if (!ret)\n\t\tWRITE_ONCE(bcm4377->irq_blocked, false);','',59),
+  'unquiesce-pending':('bcm4377_hci_open','WRITE_ONCE(bcm4377->unquiesce_pending, true);','',66),
++ 'deep-sleep-msi-wake':('bcm4377_may_wakeup',' && !pm_suspend_via_firmware() &&\n\t       pm_suspend_target_state == PM_SUSPEND_TO_IDLE','',67),
+ }
+ if a.mutation:
+  n,old,new,case=mutations[a.mutation];assert old in bodies[n];bodies[n]=bodies[n].replace(old,new,1)
+@@ -76,7 +77,7 @@ c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-fu
+ (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
+ def no_core():resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+ results=[]
+-for n in ([mutations[a.mutation][3]] if a.mutation else [0,1,2,28] if a.old_ref else range(67)):
++for n in ([mutations[a.mutation][3]] if a.mutation else [0,1,2,28] if a.old_ref else range(68)):
+  c=subprocess.run([str(o/'controls'),str(n)],capture_output=True,text=True,preexec_fn=no_core,env=dict(env,ASAN_OPTIONS='detect_leaks=1'))
+  results.append({'case':n,'exit':c.returncode,'stdout':c.stdout,'stderr':c.stderr})
+ expected=-6 if a.old_ref or a.mutation else 0
+diff --git a/tools/asahi/bcm4377-resume/controls.c b/tools/asahi/bcm4377-resume/controls.c
+index 0bdfed91e9df2..273d4dde688bc 100644
+--- a/tools/asahi/bcm4377-resume/controls.c
++++ b/tools/asahi/bcm4377-resume/controls.c
+@@ -407,6 +407,33 @@ int main(int argc,char **argv) {
+ 		resume_cycle(&dev);
+ 		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && unquiesce_waits == 1);
+ 		break;
++	case 67:
++		/* In-band MSI remote wakeup applies only to suspend-to-idle: firmware-driven
++		 * deep sleep (S2R) and hibernation quiesce cleanly even when power/wakeup is
++		 * enabled, while s2idle still arms the wake IRQ and aborts on arming error. */
++		fixture_wakeup = true;
++		wake_irq_error = -EOPNOTSUPP;
++		firmware_suspend = true;
++		pm_suspend_target_state = PM_SUSPEND_MEM;
++		assert(!bcm4377_hci_wakeup(&h));
++		assert(!bcm4377_suspend(&dev));
++		assert(!wake_irq_calls && !b.wake_armed && !pci_save_calls);
++		assert(b.quiesced && quiesces == 1);
++		assert(!bcm4377_resume(&dev));
++		firmware_suspend = false;
++		pm_suspend_target_state = PM_SUSPEND_ON;
++		assert(!bcm4377_hci_wakeup(&h));
++		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
++		wake_irq_error = 0;
++		assert(bcm4377_hci_wakeup(&h));
++		assert(!bcm4377_suspend(&dev));
++		assert(wake_irq_calls == 1 && b.wake_armed && pci_save_calls == 1 && quiesces == 1);
++		assert(!bcm4377_resume(&dev));
++		assert(!b.wake_armed);
++		wake_irq_error = -EIO;
++		assert(bcm4377_suspend(&dev) == -EIO);
++		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
++		break;
+  default:abort();
+  }
+ 	if (control == 6 || control == 44 || control == 45 ||
+diff --git a/tools/asahi/bcm4377-resume/fixture.h b/tools/asahi/bcm4377-resume/fixture.h
+index 7cbe541970cd5..b3a88e8bdf28f 100644
+--- a/tools/asahi/bcm4377-resume/fixture.h
++++ b/tools/asahi/bcm4377-resume/fixture.h
+@@ -58,11 +58,13 @@ struct bcm4377_data;
+ struct firmware { const unsigned char *data; int size; };
+ struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+ struct ring { bool enabled; };
++struct pci_dev;
++struct device { struct pci_dev *pci; };
+ struct pci_dev {
+-	int irq, dev;
++	int irq;
++	struct device dev;
+ 	void *data;
+ };
+-struct device { struct pci_dev *pci; };
+ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
+ struct bcm4377_data {
+  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
+@@ -143,7 +145,14 @@ static void hci_cmd_timeout(struct work_struct *work);
+ static struct bcm4377_data *active;
+ static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
+ /* Controls choose between a retained (s2idle-like) and a firmware-mediated resume. */
+-static bool firmware_resume, dark_wake;
++enum {
++	PM_SUSPEND_ON = 0,
++	PM_SUSPEND_TO_IDLE = 1,
++	PM_SUSPEND_MEM = 3,
++};
++static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
++static bool firmware_suspend, firmware_resume, dark_wake;
++static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
+ static bool pm_resume_via_firmware(void) { return firmware_resume; }
+ static bool pm_dark_wake(void) { return dark_wake; }
+ 
+@@ -222,8 +231,10 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
+ static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
+ static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
+ static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
+-static void pci_save_state(struct pci_dev *p) {}
+-static int enable_irq_wake(int irq) { return 0; }
++static int wake_irq_error;
++static unsigned int wake_irq_calls, pci_save_calls;
++static void pci_save_state(struct pci_dev *p) { pci_save_calls++; }
++static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
+ static void disable_irq_wake(int irq) {}
+ /* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
+ static u32 rom_stage, rom_rti;
+diff --git a/tools/asahi/run-host-tests.py b/tools/asahi/run-host-tests.py
+index 3b0bade528183..56cbf1dac536a 100644
+--- a/tools/asahi/run-host-tests.py
++++ b/tools/asahi/run-host-tests.py
+@@ -339,7 +339,8 @@ ASAHI_TESTS = {
+                                    'unlocked-recovery-reset', 'resume-mmio-guard',
+                                    'rom-present-guard', 's2idle-window-reset',
+                                    'high-window-rom-boot', 'high-window-live-keep',
+-                                   'high-window-rom-irq-guard', 'unquiesce-pending'), out(), PASS),
++                                   'high-window-rom-irq-guard', 'unquiesce-pending',
++                                   'deep-sleep-msi-wake'), out(), PASS),
+     'bcm4377-sleep-config-tests.py': [([], PASS)],
+     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
+         + mutations('--mutation', ('drop-quirk',), []),
+-- 
+2.55.0
+

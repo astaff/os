@@ -1,15 +1,13 @@
 {
   "recipe": "build/recipes/linux-kboot-aurora-nixos-media.json",
-  "base": "49d5220916b80ce2ffe6efba762df3c661de30a3",
+  "base": "1d8759984d0a87ab4399c89f3db4f5dc4a516dfa",
   "version": "7.3.0",
-  "srcHash": "sha256-FIvBxZ1W8bfjhHx+tDNIz9W3++fKii2zhM/2/Wc9+kY=",
+  "srcHash": "sha256-IhlQfS8ZEojvNvC/OUXcL5goPbzRaaM/0GgAOSA14pc=",
   "patches": [
-    "0001-drm-apple-t6041-26b131-dcp-uuid.patch",
-    "0002-drm-asahi-g17-reclaim-lower-va-under-pressure.patch",
-    "0003-drm-asahi-t6041-enable-26b123-sleep-restart.patch",
-    "0004-arm64-dts-apple-j616c-mtp-touch-states-and-palm-area.patch",
-    "0005-t6041-dark-wake-and-wifi-bt-s2r.patch",
-    "0006-drm-apple-t604x-ext-dcp-s2r-relink.patch"
+    "0001-drm-apple-t6041-ext-dcp-s2r-relink.patch",
+    "0002-arm64-dts-apple-t6041-serial0-ps-uart0.patch",
+    "0003-wifi-brcmfmac-pcie-use-dev-info.patch",
+    "0004-bluetooth-hci-bcm4377-s2idle-only-wakeup.patch"
   ],
   "configs": [
     "recipe-asahi.config",

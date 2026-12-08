@@ -1,0 +1,50 @@
+From 9485715b3fc7c004bcdd6ffc411db5a8453551c1 Mon Sep 17 00:00:00 2001
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Date: Tue, 8 Dec 2026 15:49:55 -0500
+Subject: [PATCH] wifi: brcmfmac: pcie: use dev_info() instead of brcmf_info()
+
+pcie.c redefines brcmf_err(bus, fmt, ...) with a leading struct brcmf_bus
+argument before including debug.h. When CONFIG_BRCMDBG or
+CONFIG_BRCM_TRACING is enabled, debug.h defines brcmf_info as brcmf_err,
+so calling brcmf_info(fmt, ...) from pcie.c passes the format string as
+struct brcmf_bus * and fails to compile.
+
+Use dev_info() for the two WoWLAN deep-sleep log lines in pcie.c,
+matching the rest of pcie.c.
+
+Fixes: ffd45b754395 ("wifi: brcmfmac: keep WoWLAN armed in a deep sleep the SMC relays")
+Signed-off-by: Artyom Astafurov <artyom.astafurov@gmail.com>
+---
+ drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index a509d72a58c7b..8becd1e11cb15 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3692,9 +3692,10 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32
+ 		return;
+ 	devinfo->wowl_deep = false;
+ 	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
+-	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
+-		   hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
+-		   intmask, shared, devinfo->shared.tcm_base_address);
++	dev_info(&devinfo->pdev->dev,
++		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
++		 hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
++		 intmask, shared, devinfo->shared.tcm_base_address);
+ }
+ 
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+@@ -3765,7 +3766,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	 */
+ 	devinfo->wowl_deep = devinfo->wowl_enabled && bus->wowl_deep_relay;
+ 	if (devinfo->wowl_deep)
+-		brcmf_info("WoWLAN armed for a firmware sleep: the platform relays the wake\n");
++		dev_info(dev, "WoWLAN armed for a firmware sleep: the platform relays the wake\n");
+ 
+ 	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+ 		return brcmf_pcie_s2idle_sleep(dev);
+-- 
+2.55.0
+
