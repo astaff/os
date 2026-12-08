@@ -38,6 +38,13 @@ in {
   systemd.services.pipewire.environment.ALSA_CONFIG_UCM2 = ucmDir;
   systemd.services.wireplumber.environment.ALSA_CONFIG_UCM2 = ucmDir;
 
+  # Expose /var/lib/os/firmware at the standard Aurora installer vendorfw path
+  # so speakerguardd-v2 and aurora-speaker-upgrade find pre-installed
+  # apple/audio-tuning bundles unpacked by os-firstboot.
+  systemd.tmpfiles.rules = [
+    "L+ /run/aurora-firmware/vendorfw - - - - /var/lib/os/firmware"
+  ];
+
   boot.initrd.availableKernelModules = [ "snd-seq" ];
 
   # speakersafetyd is replaced by speakerguardd v2.
@@ -49,7 +56,10 @@ in {
     wantedBy = lib.optionals (host.audioAopAutoProtect or false) [ "multi-user.target" ];
     path = tools;
   };
-  systemd.services.speakerguardd-v2-provision.path = tools;
+  systemd.services.speakerguardd-v2-provision = {
+    after = [ "os-firstboot.service" ];
+    path = tools;
+  };
   systemd.services.speakerguardd-v2-selfcheck.path = tools;
   systemd.services.speakerguardd-v2-switchtest.path = tools;
   systemd.services.speakerguardd-v2-seat.path = tools;
@@ -68,6 +78,7 @@ in {
   };
 
   systemd.services.aurora-speaker-upgrade = {
+    after = [ "os-firstboot.service" ];
     wantedBy = lib.optionals (host.audioAopAutoProtect or false) [ "multi-user.target" ];
     path = [ auroraAlsaUtils pkgs.util-linux pkgs.systemd ];
   };

@@ -17,7 +17,7 @@ All 4 upstream components are pinned by exact commit SHA and NAR hash via pure `
 | **Bootloader** | `aurora-silicon/aura` (PR #662, 27.2.1 `26B131` DCP handoff) | `system/aura-source.nix` |
 | **Local LLM** | `astaff/llama.cpp` PR #3 (`agx/qwen4-m4-max`, bare-metal AGX3 compute) | `system/llama-cpp-source.nix` |
 
-- **Desktop**: `niri` (Wayland) + `DankMaterialShell` (`llmQuota`, `ramUsage`, `sysTemp`, battery indicator) + `ghostty` + `PipeWire` + six-speaker `speakersafetyd` protection.
+- **Desktop**: `niri` (Wayland) + `DankMaterialShell` (`llmQuota`, `ramUsage`, `sysTemp`, battery indicator) + `ghostty` + `PipeWire` + six-speaker `speakerguardd v2` protection (supports offline pre-collection during the macOS phase via `system/audio/collect-macos-speaker-tuning.sh`, with automatic online fallback via `aurora-speaker-upgrade`).
 - **M4 Max AGX3 Tunings** (`system/j616c/daily.nix`): `85%` GPU memory ceiling (`~52.9 GiB` on 64 GiB M4 Max), SMC `performance` platform profile, and P-core (`0,5-9`) affinity for the `28a600000.mailbox-recv` GPU completion IRQ.
 - **Local AI**: `qwen4-server.service` serving **Qwen4-35B-A3B Q8_0** (`128K` ctx, `Q8_0` KV cache, `MTP-Q8_0` `dmax=1`, AGX0-offloaded `mmproj-Q8_0` vision, lazy-mmap CPU tensors, `--cache-ram 0`) at `http://127.0.0.1:8080/v1` (peaking at **108.1 tok/s** on SpecBench), with automatic fallback to `qwen-server.service` (Inkling-2-Mini) when Qwen4 weights are absent.
 - **Zero proprietary Apple blobs in git**: Wi-Fi/BT/ISP/audio firmware is extracted locally from the user's own macOS partition during installation and loaded at runtime from `/var/lib/os/firmware` (`firmware_class.path=/var/lib/os/firmware`).

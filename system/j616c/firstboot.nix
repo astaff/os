@@ -101,6 +101,34 @@ let
         if [ -d /var/lib/os/firmware/lib/firmware ]; then
           cp -a /var/lib/os/firmware/lib/firmware/. /var/lib/os/firmware/
         fi
+        if [ ! -f /var/lib/os/firmware/apple/audio-tuning/manifest.json ] && [ -f /var/lib/os/firmware/audio-tuning/manifest.json ]; then
+          mkdir -p /var/lib/os/firmware/apple
+          cp -a /var/lib/os/firmware/audio-tuning /var/lib/os/firmware/apple/audio-tuning
+        fi
+        # If the macOS installer pre-collected this unit's 27.2 speaker tuning bundle,
+        # wire speakerguardd v2 to use it directly so speakers come up offline on first boot.
+        # speakerguardd-v2-provision and speakerguardd-v2-selfcheck still verify board,
+        # unit_id, speaker_id, and every SHA-256 before granting speaker playback.
+        if [ -f /var/lib/os/firmware/apple/audio-tuning/manifest.json ]; then
+          log "configuring pre-installed speakerguardd v2 tuning bundle from /var/lib/os/firmware/apple/audio-tuning"
+          mkdir -p /etc/speakerguardd
+          chmod 0755 /etc/speakerguardd
+          printf '%s\n' \
+            "# Pre-installed during macOS phase by os-firstboot" \
+            "SGV2_BUNDLE=/var/lib/os/firmware/apple/audio-tuning" \
+            > /etc/speakerguardd/provision.conf
+          chmod 0644 /etc/speakerguardd/provision.conf
+
+          mkdir -p /var/lib/aurora-speaker-upgrade
+          chmod 0700 /var/lib/aurora-speaker-upgrade
+          rm -rf /var/lib/aurora-speaker-upgrade/bundle
+          cp -a /var/lib/os/firmware/apple/audio-tuning /var/lib/aurora-speaker-upgrade/bundle
+          chmod 0700 /var/lib/aurora-speaker-upgrade/bundle
+          printf 'v2\n' > /var/lib/aurora-speaker-upgrade/interface
+          chmod 0600 /var/lib/aurora-speaker-upgrade/interface
+          printf '{"source": "macos-installer", "switched": true}\n' > /var/lib/aurora-speaker-upgrade/state.json
+          chmod 0600 /var/lib/aurora-speaker-upgrade/state.json
+        fi
         if [ -f "$MNT/os-firstboot/install-meta.json" ]; then
           log "moving ESP/os-firstboot/install-meta.json -> /var/lib/os/install-meta.json"
           cp -a "$MNT/os-firstboot/install-meta.json" /var/lib/os/install-meta.json
