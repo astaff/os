@@ -1,5 +1,5 @@
 # Mirrored from the Host's /etc/nixos/desktop.nix. Changes are marked "m4-max:".
-{ lib, pkgs, inputs, host, ... }:
+{ config, lib, pkgs, inputs, host, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
@@ -15,6 +15,10 @@ let
 
   inklingServer = pkgs.callPackage ./inkling/server.nix { };
   qwen4Server = pkgs.callPackage ./inkling/qwen4-server.nix { };
+  screenRecord = pkgs.callPackage ./screen-record.nix {
+    niri = config.programs.niri.package;
+    dms-shell = config.programs.dms-shell.package;
+  };
   osDefaults = import ./os-defaults.nix { inherit lib pkgs host; };
 in
 {
@@ -183,6 +187,7 @@ in
     # /run/current-system/sw/{bin,share/applications} immediately on first boot).
     browser
     ghostty
+    vscode
     orca-slicer
     (mpv.override {
       scripts = with mpvScripts; [ uosc thumbfast mpris ];
@@ -218,6 +223,9 @@ in
     fastfetch # system and hardware summary
     ffmpeg-full # codecs and VAAPI filters (Aurora AVD via media/default.nix)
     yt-dlp
+    wf-recorder
+    slurp
+    screenRecord
 
     # Core CLI utilities
     git

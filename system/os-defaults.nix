@@ -20,6 +20,11 @@ let
     currentThemeCategory = "registry";
     customThemeFile = "${./dms-themes/tokyoNightStorm}/theme.json";
     cornerRadius = 16;
+    displayNameMode = "model";
+    mouseNaturalScroll = true;
+    touchpadTapToClick = false;
+    touchpadDisableWhileTyping = true;
+    touchpadNaturalScroll = true;
     controlCenterShowMicPercent = true;
     appIdSubstitutions = [ ];
     networkPreference = "wifi";
@@ -212,8 +217,16 @@ let
     (builtins.readFile ./niri.kdl)
     + ''
 
-      // DMS owns the writable display layout; reload it on startup and edits.
+      // DMS owns writable display, theme, layout, input, rule, and bind fragments.
+      include optional=true "dms/colors.kdl"
+      include optional=true "dms/layout.kdl"
+      include optional=true "dms/alttab.kdl"
+      include optional=true "dms/binds.kdl"
       include optional=true "dms/outputs.kdl"
+      include optional=true "dms/windowrules.kdl"
+      include optional=true "dms/cursor.kdl"
+      include optional=true "dms/wpblur.kdl"
+      include optional=true "dms/input.kdl"
     '';
 
   # Seed host-specific scaling once; DMS can replace it with the saved layout.

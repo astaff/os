@@ -66,8 +66,8 @@ binds {
     // m4-max: no "quit" binds: when niri exits the panel is powered down, which
     // crashes the DCP firmware (black screen until a reboot). Restart instead.
     Super+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
-    // Cmd+Shift+3/4/5 screenshots, Cmd+Ctrl+F fullscreen and Ctrl+arrows
-    // Spaces/Mission Control are sent by xremap straight to `niri msg`.
+    // Cmd+Shift+3/4/5 screenshots, Cmd+Shift+6 screen recording, Cmd+Ctrl+F
+    // fullscreen and Ctrl+arrows Spaces/Mission Control are handled by xremap.
 
     // ── Tiling: Ctrl+Opt ──────────────────────────────────────────────────
     Ctrl+Alt+Slash { show-hotkey-overlay; }
