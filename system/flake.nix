@@ -161,6 +161,7 @@
 
       packages.aarch64-linux = {
         os-oobe = nativePkgs.callPackage ./oobe { };
+        camera-overlay = nativePkgs.callPackage ./j616c/camera-overlay/package.nix { };
         llama-cpp-agx = nativePkgs.callPackage ./inkling/llama-agx.nix { };
         inkling-models = nativePkgs.callPackage ./models/inkling.nix { };
         qwen4-models = nativePkgs.callPackage ./models/qwen4.nix { };
@@ -179,6 +180,10 @@
             { name = "llama.cpp"; path = nativePkgs.fetchFromGitHub { inherit (llamaPin) owner repo rev hash; }; }
             { name = "mesa-rust-cache"; path = nativePkgs.callPackage ./mesa-aurora/rust-cache.nix { }; }
           ];
+      };
+
+      checks.aarch64-linux = {
+        camera-overlay = self.packages.aarch64-linux.camera-overlay;
       };
 
       packages.x86_64-linux =

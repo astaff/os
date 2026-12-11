@@ -1,0 +1,107 @@
+#version 450
+/* SPDX-License-Identifier: MIT
+ * Pass 2: Motion-adaptive patch-based temporal IIR denoiser (NV12 -> NV12).
+ *
+ * Eliminates 30 Hz temporal shimmer ("crawling static") on static regions
+ * (walls, shadows, still face) while immediately dropping temporal history to
+ * 0% (alpha = 1.0) on any coherent 3x3 patch motion or sharp edge shift,
+ * preventing static-center face blur when rocking your head left and right.
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r8)  readonly  uniform image2D curY;
+layout(set = 0, binding = 1, rg8) readonly  uniform image2D curUV;
+layout(set = 0, binding = 2, r8)  readonly  uniform image2D prevY;
+layout(set = 0, binding = 3, rg8) readonly  uniform image2D prevUV;
+layout(set = 0, binding = 4, r8)  writeonly uniform image2D dstY;
+layout(set = 0, binding = 5, rg8) writeonly uniform image2D dstUV;
+layout(set = 0, binding = 6, r8)  writeonly uniform image2D nextY;
+layout(set = 0, binding = 7, rg8) writeonly uniform image2D nextUV;
+
+layout(push_constant) uniform TnrParams {
+    uint out_w;
+    uint out_h;
+    uint reset;
+    uint _pad;
+} pc;
+
+float filter_luma(ivec2 p, ivec2 maxp, out float motion_out)
+{
+    float yc = imageLoad(curY, p).r;
+    if (pc.reset != 0u) {
+        motion_out = 1.0;
+        return yc;
+    }
+
+    float yp = imageLoad(prevY, p).r;
+
+    /* 3x3 patch mean difference: averages out uncorrelated pixel noise by 3x
+     * while catching coherent motion even on smooth shaded skin. */
+    float sum_c = 0.0;
+    float sum_p = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        int yy = clamp(p.y + dy, 0, maxp.y);
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = ivec2(clamp(p.x + dx, 0, maxp.x), yy);
+            sum_c += imageLoad(curY, q).r;
+            sum_p += imageLoad(prevY, q).r;
+        }
+    }
+    float d_patch = abs(sum_c - sum_p) * (1.0 / 9.0);
+    float d_pix   = abs(yc - yp);
+
+    /* Ramp cleanly to alpha=1.0 on gentle head motion; hold alpha=0.18 on static pixels */
+    float m_patch = smoothstep(0.008, 0.022, d_patch);
+    float m_pix   = smoothstep(0.022, 0.050, d_pix);
+    float motion  = max(m_patch, m_pix);
+    motion_out = motion;
+
+    float alpha = mix(0.18, 1.0, motion);
+    return mix(yp, yc, alpha);
+}
+
+void main()
+{
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= (pc.out_w >> 1) || gy >= (pc.out_h >> 1))
+        return;
+
+    int x0 = int(gx << 1);
+    int y0 = int(gy << 1);
+    ivec2 maxp = ivec2(int(pc.out_w) - 1, int(pc.out_h) - 1);
+
+    float m00, m10, m01, m11;
+    float y00 = filter_luma(ivec2(x0,     y0),     maxp, m00);
+    float y10 = filter_luma(ivec2(x0 + 1, y0),     maxp, m10);
+    float y01 = filter_luma(ivec2(x0,     y0 + 1), maxp, m01);
+    float y11 = filter_luma(ivec2(x0 + 1, y0 + 1), maxp, m11);
+
+    imageStore(dstY,  ivec2(x0,     y0),     vec4(y00, 0.0, 0.0, 0.0));
+    imageStore(dstY,  ivec2(x0 + 1, y0),     vec4(y10, 0.0, 0.0, 0.0));
+    imageStore(dstY,  ivec2(x0,     y0 + 1), vec4(y01, 0.0, 0.0, 0.0));
+    imageStore(dstY,  ivec2(x0 + 1, y0 + 1), vec4(y11, 0.0, 0.0, 0.0));
+
+    imageStore(nextY, ivec2(x0,     y0),     vec4(y00, 0.0, 0.0, 0.0));
+    imageStore(nextY, ivec2(x0 + 1, y0),     vec4(y10, 0.0, 0.0, 0.0));
+    imageStore(nextY, ivec2(x0,     y0 + 1), vec4(y01, 0.0, 0.0, 0.0));
+    imageStore(nextY, ivec2(x0 + 1, y0 + 1), vec4(y11, 0.0, 0.0, 0.0));
+
+    /* Chroma: combine max luma motion in 2x2 block with chroma difference */
+    ivec2 cp = ivec2(int(gx), int(gy));
+    vec2 cc = imageLoad(curUV, cp).rg;
+    vec2 cout;
+    if (pc.reset != 0u) {
+        cout = cc;
+    } else {
+        vec2 cpv = imageLoad(prevUV, cp).rg;
+        float m_luma = max(max(m00, m10), max(m01, m11));
+        float m_chr  = smoothstep(0.008, 0.024, length(cc - cpv));
+        float alpha_c = mix(0.16, 1.0, max(m_luma, m_chr));
+        cout = mix(cpv, cc, alpha_c);
+    }
+
+    imageStore(dstUV,  cp, vec4(cout, 0.0, 0.0));
+    imageStore(nextUV, cp, vec4(cout, 0.0, 0.0));
+}

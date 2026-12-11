@@ -7,7 +7,10 @@
     "0001-drm-apple-t6041-ext-dcp-s2r-relink.patch",
     "0002-arm64-dts-apple-t6041-serial0-ps-uart0.patch",
     "0003-wifi-brcmfmac-pcie-use-dev-info.patch",
-    "0004-bluetooth-hci-bcm4377-s2idle-only-wakeup.patch"
+    "0004-bluetooth-hci-bcm4377-s2idle-only-wakeup.patch",
+    "0005-phy-apple-t6040-power-usb2-before-dwc3-reset-release.patch",
+    "0006-media-apple-isp-h17-macos-26b131-parity.patch",
+    "0007-media-apple-ave-qualify-t6041-mctf.patch"
   ],
   "configs": [
     "recipe-asahi.config",

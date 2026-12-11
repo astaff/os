@@ -197,12 +197,13 @@ PY
     if [ -w /sys/module/firmware_class/parameters/path ]; then
       printf '%s' /var/lib/os/firmware > /sys/module/firmware_class/parameters/path || true
     fi
-    log "reloading brcmfmac and hci_bcm4377 with /var/lib/os/firmware"
-    for m in brcmfmac_wcc brcmfmac hci_bcm4377; do
+    log "reloading brcmfmac, hci_bcm4377, and apple_isp with /var/lib/os/firmware"
+    for m in brcmfmac_wcc brcmfmac hci_bcm4377 apple_isp; do
       modprobe -r "$m" 2>/dev/null || true
     done
     modprobe brcmfmac || true
     modprobe hci_bcm4377 || true
+    modprobe apple_isp || true
     for addr in 0000:01:00.0 0000:01:00.1; do
       if [ -d "/sys/bus/pci/devices/$addr" ] && [ ! -e "/sys/bus/pci/devices/$addr/driver" ]; then
         printf '%s' "$addr" > /sys/bus/pci/drivers_probe 2>/dev/null || true

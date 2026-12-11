@@ -1,0 +1,198 @@
+#version 450
+/* SPDX-License-Identifier: MIT
+ * Single-pass NV12 -> NV12 rectilinear lens dewarp + edge-preserving 5x5
+ * bilateral spatial denoise compute shader.
+ *
+ * Evaluates Apple J616c factory 8-term even radial distortion polynomial
+ * (0x7002 CISP_CMD_CH_DISTORTION_DATA_GET) in physical sensor mm directly
+ * from 12MP (3040x2880) V4L2 DMA-BUF NV12 planes into linear DMA-BUF NV12.
+ *
+ * Uses a 5x5 edge-preserving bilateral kernel spanning the ISP's ~4-6 px
+ * demosaic/sharpen grain clumps (100% spatial: zero temporal lag or motion
+ * smearing) to match macOS daylight smoothness while keeping hair/eyes sharp.
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcY;
+layout(set = 0, binding = 1) uniform sampler2D srcUV;
+layout(set = 0, binding = 2, r8)  writeonly uniform image2D dstY;
+layout(set = 0, binding = 3, rg8) writeonly uniform image2D dstUV;
+
+layout(push_constant) uniform Params {
+    vec4 fwd0;        /* fwd_poly[0..3] */
+    vec4 fwd1;        /* fwd_poly[4..7] */
+    uint out_w;
+    uint out_h;
+    uint flags;       /* bit 0: bypass, bit 1: flip_h */
+    uint _pad;
+    float x0_mm;      /* dx_mm at output x = 0.0 */
+    float y0_mm;      /* dy_mm at output y = 0.0 */
+    float dx_step_mm; /* dx_mm step per output pixel (negated if flip_h) */
+    float dy_step_mm; /* dy_mm step per output pixel (square physical angle) */
+    float u_bias;     /* (cx_px - crop_x) / crop_w */
+    float v_bias;     /* (cy_px - crop_y) / crop_h */
+    float u_scale;    /* 1.0 / (pitch_mm * crop_w) */
+    float v_scale;    /* 1.0 / (pitch_mm * crop_h) */
+} pc;
+
+vec2 map_rect_to_uv(float px, float py)
+{
+    if ((pc.flags & 1u) != 0u) {
+        float u = px / float(pc.out_w);
+        if ((pc.flags & 2u) != 0u)
+            u = 1.0 - u;
+        float v = py / float(pc.out_h);
+        return vec2(u, v);
+    }
+
+    float dx = pc.x0_mm + px * pc.dx_step_mm;
+    float dy = pc.y0_mm + py * pc.dy_step_mm;
+    float r2 = dx * dx + dy * dy;
+
+    /* 8-term even radial polynomial via Horner's rule */
+    float p = pc.fwd1.w;
+    p = fma(p, r2, pc.fwd1.z);
+    p = fma(p, r2, pc.fwd1.y);
+    p = fma(p, r2, pc.fwd1.x);
+    p = fma(p, r2, pc.fwd0.w);
+    p = fma(p, r2, pc.fwd0.z);
+    p = fma(p, r2, pc.fwd0.y);
+    p = fma(p, r2, pc.fwd0.x);
+
+    float sc = 1.0 + 0.01 * p;
+    float u = pc.u_bias + (dx * sc) * pc.u_scale;
+    float v = pc.v_bias + (dy * sc) * pc.v_scale;
+    return vec2(u, v);
+}
+
+float fetch_y(vec2 uv)
+{
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return 16.0 / 255.0; /* Rec.709 limited-range black */
+    return textureLod(srcY, uv, 0.0).r;
+}
+
+vec2 fetch_uv(vec2 uv)
+{
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return vec2(128.0 / 255.0, 128.0 / 255.0); /* neutral chroma */
+    return textureLod(srcUV, uv, 0.0).rg;
+}
+
+/*
+ * Edge-preserving 5x5 bilateral filter in source UV space using exact local
+ * Jacobian (du_x, du_y) from the 2x2 block corners.
+ * - Inner 2x2 average gives an impulse-resistant reference y_ref.
+ * - Tap spacing scales gently with output resolution so 1080p and 720p cover
+ *   the same ~8x8 source-pixel physical footprint (spanning ISP grain clumps).
+ * - Adaptive range sigma (0.078 in shadows -> 0.052 in brights) smooths flat
+ *   walls/sweater/skin cleanly while preserving fine hair & eye contrast.
+ */
+float sample_y_bilateral(vec2 uv_c, vec2 du_x, vec2 du_y)
+{
+    if (uv_c.x < 0.0 || uv_c.x > 1.0 || uv_c.y < 0.0 || uv_c.y > 1.0)
+        return 16.0 / 255.0;
+
+    float y_ref = 0.25 * (
+        fetch_y(uv_c - 0.35 * du_x - 0.35 * du_y) +
+        fetch_y(uv_c + 0.35 * du_x - 0.35 * du_y) +
+        fetch_y(uv_c - 0.35 * du_x + 0.35 * du_y) +
+        fetch_y(uv_c + 0.35 * du_x + 0.35 * du_y));
+
+    float sigma_r = mix(0.062, 0.042, clamp((y_ref - 0.15) * 1.4, 0.0, 1.0));
+    float inv_2sr2 = 0.5 / (sigma_r * sigma_r);
+    const float inv_2ss2 = 0.5 / (1.55 * 1.55);
+
+    /* Resolution-normalized step: 1.05 out-px at 1080p, 0.72 out-px at 720p */
+    float step_px = (pc.out_w >= 1600u) ? 1.05 : 0.72;
+    vec2 sx = du_x * step_px;
+    vec2 sy = du_y * step_px;
+
+    float sum_w = 0.0;
+    float sum_y = 0.0;
+    for (int j = -2; j <= 2; j++) {
+        float fj = float(j);
+        vec2 row_uv = uv_c + fj * sy;
+        float rj2 = (fj * step_px) * (fj * step_px);
+        for (int i = -2; i <= 2; i++) {
+            float fi = float(i);
+            float yv = fetch_y(row_uv + fi * sx);
+            float dy = yv - y_ref;
+            float ri2 = (fi * step_px) * (fi * step_px);
+            float w = exp(-(ri2 + rj2) * inv_2ss2 - (dy * dy) * inv_2sr2);
+            sum_y += yv * w;
+            sum_w += w;
+        }
+    }
+    return (sum_w > 1e-6) ? (sum_y / sum_w) : y_ref;
+}
+
+/* Edge-preserving 4x4 bilateral chroma filter (eliminates shadow chroma mottle) */
+vec2 sample_uv_bilateral(vec2 uv_c, vec2 du_x, vec2 du_y)
+{
+    if (uv_c.x < 0.0 || uv_c.x > 1.0 || uv_c.y < 0.0 || uv_c.y > 1.0)
+        return vec2(128.0 / 255.0, 128.0 / 255.0);
+
+    vec2 c_ref = 0.25 * (
+        fetch_uv(uv_c - 0.5 * du_x - 0.5 * du_y) +
+        fetch_uv(uv_c + 0.5 * du_x - 0.5 * du_y) +
+        fetch_uv(uv_c - 0.5 * du_x + 0.5 * du_y) +
+        fetch_uv(uv_c + 0.5 * du_x + 0.5 * du_y));
+
+    const float inv_2sc2 = 0.5 / (0.045 * 0.045);
+    const float inv_2ss2 = 0.5 / (2.0 * 2.0);
+    const float offs[4] = float[4](-2.4, -0.8, 0.8, 2.4);
+
+    float sum_w = 0.0;
+    vec2 sum_c = vec2(0.0);
+    for (int j = 0; j < 4; j++) {
+        float oy = offs[j];
+        vec2 row_uv = uv_c + oy * du_y;
+        float oy2 = oy * oy;
+        for (int i = 0; i < 4; i++) {
+            float ox = offs[i];
+            vec2 cv = fetch_uv(row_uv + ox * du_x);
+            vec2 dc = cv - c_ref;
+            float w = exp(-(ox * ox + oy2) * inv_2ss2 - dot(dc, dc) * inv_2sc2);
+            sum_c += cv * w;
+            sum_w += w;
+        }
+    }
+    return (sum_w > 1e-6) ? (sum_c / sum_w) : c_ref;
+}
+
+void main()
+{
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= (pc.out_w >> 1) || gy >= (pc.out_h >> 1))
+        return;
+
+    int x0 = int(gx << 1);
+    int y0 = int(gy << 1);
+
+    float fx0 = float(x0) + 0.5;
+    float fx1 = float(x0) + 1.5;
+    float fy0 = float(y0) + 0.5;
+    float fy1 = float(y0) + 1.5;
+
+    vec2 uv00 = map_rect_to_uv(fx0, fy0);
+    vec2 uv10 = map_rect_to_uv(fx1, fy0);
+    vec2 uv01 = map_rect_to_uv(fx0, fy1);
+    vec2 uv11 = map_rect_to_uv(fx1, fy1);
+
+    /* Exact local 1-output-pixel UV Jacobian for this 2x2 block */
+    vec2 du_x = 0.5 * ((uv10 - uv00) + (uv11 - uv01));
+    vec2 du_y = 0.5 * ((uv01 - uv00) + (uv11 - uv10));
+
+    imageStore(dstY, ivec2(x0,     y0),     vec4(sample_y_bilateral(uv00, du_x, du_y), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(x0 + 1, y0),     vec4(sample_y_bilateral(uv10, du_x, du_y), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(x0,     y0 + 1), vec4(sample_y_bilateral(uv01, du_x, du_y), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(x0 + 1, y0 + 1), vec4(sample_y_bilateral(uv11, du_x, du_y), 0.0, 0.0, 0.0));
+
+    /* 4:2:0 chroma sample at 2x2 luma block center */
+    vec2 uv_mid = 0.25 * (uv00 + uv10 + uv01 + uv11);
+    vec2 c = sample_uv_bilateral(uv_mid, du_x, du_y);
+    imageStore(dstUV, ivec2(int(gx), int(gy)), vec4(c, 0.0, 0.0));
+}

@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" width="400" height="260">
+  <defs>
+    <!-- Rich plush crimson velvet gradient for the Santa hat cone -->
+    <linearGradient id="velvetGrad" x1="0.2" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#F03A3E"/>
+      <stop offset="38%" stop-color="#CC1720"/>
+      <stop offset="78%" stop-color="#9B0B14"/>
+      <stop offset="100%" stop-color="#6E050B"/>
+    </linearGradient>
+
+    <!-- Deeper shadow for the folded drooping tail -->
+    <linearGradient id="tailGrad" x1="0.05" y1="0.1" x2="0.95" y2="0.9">
+      <stop offset="0%" stop-color="#D92028"/>
+      <stop offset="55%" stop-color="#A60E17"/>
+      <stop offset="100%" stop-color="#76060D"/>
+    </linearGradient>
+
+    <!-- Fluffy snow-white fur cuff gradient -->
+    <linearGradient id="furGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#F4F6FA"/>
+      <stop offset="100%" stop-color="#D5DCE8"/>
+    </linearGradient>
+
+    <!-- Soft radial pom-pom gradient -->
+    <radialGradient id="pomGrad" cx="0.38" cy="0.35" r="0.65">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F1F4FA"/>
+      <stop offset="100%" stop-color="#C8D1E0"/>
+    </radialGradient>
+  </defs>
+
+  <!--
+    Head-silhouette-matched crown arch geometry (head_w = 200 SVG units, x = 100..300):
+    - Crown apex anchor: (200, 218)
+    - White fur cuff arches across the crown from x = 90..310 (just past temples)
+      curving gently down on the sides to hug the top of the head naturally.
+  -->
+  <g>
+    <!-- Drooping back tail of the Santa hat (curves gracefully to the right) -->
+    <path d="M 222,42
+             C 268,46 312,78 332,126
+             C 338,142 332,158 318,162
+             C 302,165 292,150 284,132
+             C 272,106 254,88 228,82 Z"
+          fill="url(#tailGrad)" stroke="#4A050A" stroke-width="4.2"
+          stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- Main sculpted red velvet dome rising from the fur cuff -->
+    <path d="M 104,218
+             C 110,148 138,76 196,42
+             C 226,25 266,34 294,68
+             C 272,62 246,74 236,98
+             C 264,126 286,166 296,218 Z"
+          fill="url(#velvetGrad)" stroke="#4A050A" stroke-width="4.4"
+          stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- Soft cloth fold crease & plush velvet highlight -->
+    <path d="M 134,196 C 142,140 164,88 206,56"
+          fill="none" stroke="#FF8A8E" stroke-width="6.5"
+          stroke-linecap="round" opacity="0.34"/>
+    <path d="M 234,98 C 216,112 206,134 208,160"
+          fill="none" stroke="#5E040A" stroke-width="3.2"
+          stroke-linecap="round" opacity="0.40"/>
+    <path d="M 244,54 C 276,62 306,88 320,126"
+          fill="none" stroke="#FF8A8E" stroke-width="4.0"
+          stroke-linecap="round" opacity="0.30"/>
+
+    <!-- Fluffy white fur brim arching across the head crown (x = 88..312) -->
+    <path d="M 94,234
+             C 84,224 88,206 102,202
+             C 114,194 134,191 150,194
+             C 166,187 186,185 202,188
+             C 218,185 238,187 254,194
+             C 270,191 290,194 300,202
+             C 314,207 316,225 306,235
+             C 294,246 274,244 258,238
+             C 240,234 220,231 200,231
+             C 180,231 160,234 142,238
+             C 126,244 106,246 94,234 Z"
+          fill="url(#furGrad)" stroke="#6E7B91" stroke-width="3.8"
+          stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- Subtle fluffy tuft lines along the fur cuff -->
+    <path d="M 118,214 Q 134,208 150,213 M 176,208 Q 200,204 224,208 M 250,213 Q 266,208 282,214"
+          fill="none" stroke="#FFFFFF" stroke-width="3.2"
+          stroke-linecap="round" opacity="0.85"/>
+    <path d="M 112,232 Q 154,222 200,222 Q 246,222 288,232"
+          fill="none" stroke="#BAC5D8" stroke-width="2.4"
+          stroke-linecap="round" opacity="0.65"/>
+
+    <!-- Fluffy white pom-pom at the drooping tip -->
+    <path d="M 326,134
+             C 336,130 348,136 350,147
+             C 357,154 356,168 347,174
+             C 344,185 332,190 322,186
+             C 311,190 299,183 298,172
+             C 291,164 294,150 304,145
+             C 307,135 318,130 326,134 Z"
+          fill="url(#pomGrad)" stroke="#6E7B91" stroke-width="3.6"
+          stroke-linejoin="round"/>
+    <path d="M 314,150 Q 324,144 334,150"
+          fill="none" stroke="#FFFFFF" stroke-width="3.0"
+          stroke-linecap="round" opacity="0.9"/>
+  </g>
+</svg>

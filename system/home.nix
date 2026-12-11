@@ -33,6 +33,10 @@ in
     source = osDefaults.dmsPlugins.sysDash;
     recursive = true;
   };
+  xdg.configFile."DankMaterialShell/plugins/camOverlay" = {
+    source = osDefaults.dmsPlugins.camOverlay;
+    recursive = true;
+  };
 
   # Seed writable DMS config/state on fresh installs (preserves later user edits).
   home.activation.seedDmsDefaults = lib.hm.dag.entryAfter [ "writeBoundary" ] ''

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300">
+  <!-- Pelican riding a bicycle (wheels drawn separately as pelican_wheel.svg).
+       Rear axle (90,240), front axle (310,240), anchor = (200,240). -->
+
+  <!-- ==== bicycle frame ==== -->
+  <g stroke="#c0392b" stroke-width="9" stroke-linecap="round" fill="none">
+    <path d="M90 240 L200 240"/>          <!-- chain stay -->
+    <path d="M90 240 L168 140"/>          <!-- seat stay -->
+    <path d="M200 240 L168 140"/>         <!-- seat tube -->
+    <path d="M200 240 L278 128"/>         <!-- down tube -->
+    <path d="M168 140 L278 128"/>         <!-- top tube -->
+    <path d="M278 128 L310 240"/>         <!-- fork -->
+  </g>
+
+  <!-- handlebar + grip -->
+  <path d="M278 128 L290 98 L272 92" stroke="#2b2b2b" stroke-width="8" stroke-linecap="round" fill="none"/>
+
+  <!-- seat post + saddle -->
+  <line x1="168" y1="140" x2="164" y2="126" stroke="#2b2b2b" stroke-width="7" stroke-linecap="round"/>
+  <ellipse cx="160" cy="122" rx="27" ry="9" fill="#2b2b2b"/>
+
+  <!-- chainring + cranks + pedals -->
+  <circle cx="200" cy="240" r="19" fill="none" stroke="#5f6368" stroke-width="5"/>
+  <line x1="200" y1="240" x2="216" y2="256" stroke="#202124" stroke-width="7" stroke-linecap="round"/>
+  <line x1="200" y1="240" x2="184" y2="224" stroke="#202124" stroke-width="7" stroke-linecap="round"/>
+  <rect x="206" y="252" width="22" height="8" rx="3" fill="#202124"/>
+  <rect x="172" y="216" width="22" height="8" rx="3" fill="#202124"/>
+
+  <!-- ==== far leg (behind body, darker) ==== -->
+  <g stroke="#d98216" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M156 126 L166 176 L182 218"/>
+  </g>
+  <path d="M182 218 l16 2 l-14 8 z" fill="#d98216"/>
+
+  <!-- ==== pelican ==== -->
+  <!-- tail feathers -->
+  <path d="M104 84 L64 62 L86 92 L58 88 L92 106 Z" fill="#e8e6dc"/>
+  <!-- body -->
+  <ellipse cx="150" cy="92" rx="60" ry="46" fill="#f8f6ee" transform="rotate(-14 150 92)"/>
+  <!-- belly shading -->
+  <path d="M104 116 Q150 148 202 112 Q160 138 104 116 Z" fill="#dcd8ca"/>
+  <!-- neck -->
+  <path d="M186 74 Q210 62 232 44 L248 58 Q222 82 198 92 Z" fill="#f8f6ee"/>
+  <!-- head -->
+  <circle cx="242" cy="42" r="21" fill="#f8f6ee"/>
+  <!-- head tuft -->
+  <path d="M234 22 q-2 -12 8 -16 q-2 8 4 12 z" fill="#e8e6dc"/>
+  <!-- beak pouch (lower) -->
+  <path d="M250 46 Q300 58 344 60 Q318 88 276 78 Q254 70 250 46 Z" fill="#f0a030"/>
+  <!-- beak (upper) -->
+  <path d="M252 34 L348 58 L344 64 L252 48 Z" fill="#e8871e"/>
+  <!-- eye -->
+  <circle cx="248" cy="34" r="4.5" fill="#202124"/>
+  <circle cx="249.5" cy="32.5" r="1.5" fill="#ffffff"/>
+  <!-- wing reaching the handlebar -->
+  <path d="M172 78 Q230 78 282 98 Q286 104 280 108 Q220 100 168 98 Q160 88 172 78 Z" fill="#efece0"/>
+  <path d="M282 98 q10 2 8 10 q-8 4 -12 -2 z" fill="#dcd8ca"/>
+
+  <!-- near leg (in front, pedaling down) -->
+  <g stroke="#f5a623" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M166 128 L198 182 L214 250"/>
+  </g>
+  <path d="M214 250 l18 4 l-16 8 z" fill="#f5a623"/>
+</svg>

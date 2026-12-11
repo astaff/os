@@ -50,11 +50,12 @@ let
         centerWidgets = [ ];
         rightWidgets = [
           "systemTray"
+          "camOverlay"
           "sysDash"
-          "notificationButton"
-          "controlCenterButton"
           "weather"
           "clock"
+          "notificationButton"
+          "controlCenterButton"
         ];
         spacing = 0;
         innerPadding = -4;
@@ -112,6 +113,7 @@ let
 
   dmsPluginSettingsJson = pkgs.writeText "dms-plugin-settings.json" (builtins.toJSON {
     sysDash = { enabled = true; };
+    camOverlay = { enabled = true; };
   });
 
   dmsSessionJson = pkgs.writeText "dms-session.json" (builtins.toJSON {
@@ -250,6 +252,7 @@ let
 
   dmsPlugins = {
     sysDash = mkDmsPlugin "sysDash" ./dms-plugins/sysDash;
+    camOverlay = mkDmsPlugin "camOverlay" ./dms-plugins/camOverlay;
   };
 
   osTemplateTree = pkgs.runCommand "os-etc-template" { } ''
@@ -266,6 +269,7 @@ let
     cp ${dmsSettingsJson} "$out/.config/DankMaterialShell/settings.json"
     cp ${dmsPluginSettingsJson} "$out/.config/DankMaterialShell/plugin_settings.json"
     cp -r ${dmsPlugins.sysDash} "$out/.config/DankMaterialShell/plugins/sysDash"
+    cp -r ${dmsPlugins.camOverlay} "$out/.config/DankMaterialShell/plugins/camOverlay"
     : > "$out/.config/DankMaterialShell/.firstlaunch"
     : > "$out/.config/DankMaterialShell/.changelog-1.6"
 

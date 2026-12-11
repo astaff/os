@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 130" width="130" height="130">
+  <!-- Bicycle wheel: tire, rim, 8 spokes, hub, red valve marker so spin is visible -->
+  <circle cx="65" cy="65" r="57" fill="none" stroke="#2b2b2b" stroke-width="11"/>
+  <circle cx="65" cy="65" r="47" fill="none" stroke="#9aa0a6" stroke-width="4"/>
+  <g stroke="#c8ccd0" stroke-width="3" stroke-linecap="round">
+    <line x1="65" y1="65" x2="112" y2="65"/>
+    <line x1="65" y1="65" x2="98.2" y2="98.2"/>
+    <line x1="65" y1="65" x2="65" y2="112"/>
+    <line x1="65" y1="65" x2="31.8" y2="98.2"/>
+    <line x1="65" y1="65" x2="18" y2="65"/>
+    <line x1="65" y1="65" x2="31.8" y2="31.8"/>
+    <line x1="65" y1="65" x2="65" y2="18"/>
+    <line x1="65" y1="65" x2="98.2" y2="31.8"/>
+  </g>
+  <rect x="61.5" y="12" width="7" height="12" rx="2" fill="#e74c3c"/>
+  <circle cx="65" cy="65" r="9" fill="#5f6368"/>
+  <circle cx="65" cy="65" r="4" fill="#202124"/>
+</svg>

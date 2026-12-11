@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200">
+  <defs>
+    <!-- Hot golden radial gradient, brightest near the upper core -->
+    <radialGradient id="starGrad" cx="0.5" cy="0.42" r="0.78">
+      <stop offset="0%"  stop-color="#FFF3A6"/>
+      <stop offset="45%" stop-color="#FFD93B"/>
+      <stop offset="80%" stop-color="#FFB300"/>
+      <stop offset="100%" stop-color="#F59300"/>
+    </radialGradient>
+  </defs>
+
+  <!--
+    Classic Looney Tunes dizzy star: chunky 5-point gold star with a
+    thick burnt-orange outline and googly cross-eyed pupils.
+    Star centered at (100, 100); anchor is the sprite center.
+  -->
+  <path d="M100,12 L120,72.5 L183.7,72.8 L132.3,110.5 L151.7,171.2
+           L100,134 L48.3,171.2 L67.7,110.5 L16.3,72.8 L80,72.5 Z"
+        fill="url(#starGrad)" stroke="#E8590C" stroke-width="9" stroke-linejoin="round"/>
+
+  <!-- Googly eyes -->
+  <ellipse cx="83"  cy="86" rx="14" ry="17" fill="#FFFFFF" stroke="#3B2B20" stroke-width="3.5"/>
+  <ellipse cx="117" cy="86" rx="14" ry="17" fill="#FFFFFF" stroke="#3B2B20" stroke-width="3.5"/>
+  <circle cx="88"  cy="91" r="6" fill="#1A1A1A"/>
+  <circle cx="112" cy="91" r="6" fill="#1A1A1A"/>
+  <circle cx="90"  cy="89" r="2" fill="#FFFFFF"/>
+  <circle cx="114" cy="89" r="2" fill="#FFFFFF"/>
+
+  <!-- Dazed squiggly mouth -->
+  <path d="M86,116 Q93,110 100,116 Q107,122 114,116"
+        fill="none" stroke="#3B2B20" stroke-width="4.5" stroke-linecap="round"/>
+</svg>

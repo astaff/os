@@ -1,0 +1,945 @@
+diff --git a/drivers/media/platform/apple/isp/isp-cam.c b/drivers/media/platform/apple/isp/isp-cam.c
+index 45fdcc6fb..722f73447 100644
+--- a/drivers/media/platform/apple/isp/isp-cam.c
++++ b/drivers/media/platform/apple/isp/isp-cam.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/firmware.h>
+ #include <linux/gcd.h>
++#include <linux/moduleparam.h>
+ #include <linux/of_platform.h>
+ #include <linux/unaligned.h>
+ #include <linux/soc/apple/display.h>
+@@ -545,7 +546,7 @@ static int isp_add_call_sizes(struct apple_isp *isp)
+ 	struct isp_preset candidate;
+ 	u32 square = 0;
+ 
+-	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 1,
++	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 2,
+ 			       sizeof(*presets), GFP_KERNEL);
+ 	if (!presets)
+ 		return -ENOMEM;
+@@ -563,6 +564,44 @@ static int isp_add_call_sizes(struct apple_isp *isp)
+ 			square = max(square, side);
+ 	}
+ 	num = isp_append_size(presets, num, sources, (struct coord){ square, square });
++
++	/*
++	 * Expose the full uncropped active sensor frame (e.g. 3040x2880 on
++	 * IMX958 config 6) so userspace GPU dewarp/Center Stage can run on the
++	 * exact uncropped ISP output macOS uses without double-cropping.
++	 */
++	for (unsigned int i = 0; i < sources; i++) {
++		const struct isp_preset *src = &presets[i];
++		struct coord frame;
++		bool exists = false;
++
++		if (src->index >= isp->num_sensor_configs)
++			continue;
++		if (!isp_sensor_config_frame(
++			    (const struct cmd_ch_camera_config *)
++				    isp->sensor_configs[src->index].reply,
++			    &frame))
++			continue;
++		for (unsigned int j = 0; j < num; j++) {
++			if (presets[j].output_dim.x == frame.x &&
++			    presets[j].output_dim.y == frame.y) {
++				exists = true;
++				break;
++			}
++		}
++		if (!exists) {
++			presets[num++] = (struct isp_preset){
++				.index = src->index,
++				.input_dim = src->input_dim,
++				.crop_offset = { 0, 0 },
++				.crop_size = frame,
++				.output_dim = frame,
++				.p010 = src->p010,
++			};
++			break;
++		}
++	}
++
+ 	isp->presets = presets;
+ 	isp->num_presets = num;
+ 	return 0;
+@@ -616,6 +655,30 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
+ 		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
+ }
+ 
++static int isp_ch_cache_distortion_data(struct apple_isp *isp, u32 ch)
++{
++	u32 version;
++	int err;
++
++	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
++		return 0;
++
++	devm_kfree(isp->dev, isp->distortion_data);
++	isp->distortion_data = NULL;
++
++	err = isp_cmd_ch_distortion_data_get(isp, ch, &isp->distortion_data);
++	if (err) {
++		dev_dbg(isp->dev, "ch %u: distortion calibration unavailable (%d)\n",
++			ch, err);
++		return READ_ONCE(isp->ipc_error);
++	}
++
++	version = get_unaligned_le32(isp->distortion_data + 0x10);
++	dev_info(isp->dev, "ch %u: factory distortion data cached (ver 0x%x, %u bytes)\n",
++		 ch, version, ISP_DISTORTION_DATA_SIZE);
++	return 0;
++}
++
+ static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+ {
+ 	struct isp_permodule_lsc *lsc = &isp->lsc;
+@@ -713,6 +776,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
+ 		err = isp_add_call_sizes(isp);
+ 	if (!err)
+ 		err = isp_ch_cache_permodule_lsc(isp, ch);
++	if (!err)
++		err = isp_ch_cache_distortion_data(isp, ch);
+ 
+ exit:
+ 	kfree(args);
+@@ -1442,23 +1507,45 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
+ }
+ 
+ /*
+- * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
+- * (2) from a total gain of 0 and at the stream's frame rate or below, so it
+- * never leaves and has nothing to fade out. On the J616s in room light this
+- * is as clean as with higher gain thresholds, which only take MLVNR away.
+- *
+- * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
+- * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
+- * Without MLVNR the sharpening is mostly grain, so it stays as it is.
++ * H17 ANE MLVNR, sharpness, AWB colorspace, and exposure bias defaults
++ * calibrated against macOS 27.2.1 (26B131) Photo Booth on J616c (M4 Max):
++ * - MLVNR matches macOS 0xc11f thresholds (enter=0x0e00=14x, exit=0x0b00=11x,
++ *   ramp=30) with neutral sharpness 0x80: daylight uses Band0 TNR + MBNR + RNF
++ *   with crisp motion, and ANE MLVNR engages automatically in low light.
++ * - awb_colorspace=1 (0x831d) selects the wide-gamut/Display-P3-matched CCM
++ *   (skin R/G=1.374 vs macOS 1.377, wall R/G=1.173 vs 1.162).
+  */
+-#define ISP_MLVNR_SHARPNESS 0xc0
++static unsigned int mlvnr_enter_gain = 3584;
++module_param(mlvnr_enter_gain, uint, 0644);
++MODULE_PARM_DESC(mlvnr_enter_gain, "MLVNR entry total gain in 1/256 steps (macOS default 3584=14x)");
++
++static unsigned int mlvnr_exit_gain = 2816;
++module_param(mlvnr_exit_gain, uint, 0644);
++MODULE_PARM_DESC(mlvnr_exit_gain, "MLVNR exit total gain in 1/256 steps (macOS default 2816=11x)");
++
++static unsigned int mlvnr_ramp_frames = 30;
++module_param(mlvnr_ramp_frames, uint, 0644);
++MODULE_PARM_DESC(mlvnr_ramp_frames, "MLVNR ramp frames (default 30)");
++
++static unsigned int sharpness = 0x80;
++module_param(sharpness, uint, 0644);
++MODULE_PARM_DESC(sharpness, "ISP sharpness knob 0..255 (macOS neutral default 0x80)");
++
++static unsigned int awb_colorspace = 1;
++module_param(awb_colorspace, uint, 0644);
++MODULE_PARM_DESC(awb_colorspace, "H17 AWB RGB colorspace (0x831d: 1=Display P3 CCM, 0=sRGB)");
++
++static unsigned int ae_bias = 0x100;
++module_param(ae_bias, uint, 0644);
++MODULE_PARM_DESC(ae_bias, "H17 AE exposure bias Q8.8 (0x100=0EV, 0x140=+0.3EV)");
++
++#define ISP_MLVNR_SHARPNESS 0x80
+ #define ISP_DEFAULT_SHARPNESS 0x80
+ 
+ /*
+- * The H17 firmware finds faces with networks it runs on the ANE, from the
+- * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
+- * endpoint and the face detection control (on by default); it is enabled
+- * with the channel's setup and started once the channel runs.
++ * The H17 firmware finds faces and bodies with ANE networks from the ispane
++ * bundle and weighs them in AE. Configure/enable before CH_START and start
++ * (0xc bytes) once the channel is running.
+  */
+ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+ {
+@@ -1469,33 +1556,34 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+ 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
+ 		return 0;
+ 
+-	err = isp_cmd_ch_face_detection_enable(isp, ch);
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_BODY_DETECTION_CONTROL, ch, 1);
+ 	if (err)
+ 		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_CONTROL_BODY_DETECTION, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_face_detection_config_set(isp, ch, 10, 0, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_face_detection_enable(isp, ch, 1);
++	if (err)
++		return err;
++
+ 	isp->face_detection = true;
+ 	return 0;
+ }
+ 
+ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
+ {
+-	int err;
+-
+-	/* Firmware that kept running after the endpoint failed still has 0xc0. */
+ 	if (!isp_ane_mlvnr_usable(isp))
+-		return isp->ane_failed ?
+-			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+-	if (!enable) {
+-		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
+-							     0, 0, 0, 0);
+-		if (err)
+-			return err;
+-		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+-	}
+-	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
+-						     isp->frame_rate, 0);
+-	if (err)
+-		return err;
+-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
++		return 0;
++	if (!enable)
++		return isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
++							      0, 0, 0, 0);
++	return isp_cmd_apple_ch_mlvnr_mode_config_set(
++		isp, ch, 2, mlvnr_enter_gain,
++		min(mlvnr_exit_gain, mlvnr_enter_gain),
++		isp_get_stream_frame_rate(isp), mlvnr_ramp_frames);
+ }
+ 
+ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
+@@ -1521,7 +1609,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
+ 		if (err)
+ 			return err;
+ 
+-		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 0);
++		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 1);
+ 		if (err)
+ 			return err;
+ 
+@@ -1580,6 +1668,228 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
+ 							  fmt->strides[1]);
+ }
+ 
++/*
++ * H17 NV12 capture configuration matching the exact macOS 27.2.1 (26B131)
++ * J616c command sequence: Highlight Recovery + SIFR, LTM mode 1, Semantic
++ * Video/AWB, AWB temporal stabilizer, CPP mode 1, LSC strength -1.0f, MBNR
++ * (chroma=0 + config), neutral RNF/Sharpness/LCE knobs, H17 FD/Body AE,
++ * SIF format (1, 0), preview stream 3, Band0 TNR high-strength, and ANE MLVNR.
++ */
++static int isp_ch_configure_capture_h17(struct apple_isp *isp, u32 ch,
++					const struct isp_preset *active,
++					bool mlvnr_ok)
++{
++	static const u8 mbnr_cfg[16] = {
++		0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
++		0x80, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
++	};
++	static const u32 be_lasetting[8] = {
++		0x00020000, 0x00960028, 0, 0, 0, 0x00008086, 0, 0,
++	};
++	struct isp_format *fmt = isp_get_stream_format(isp);
++	u32 sharp = min(sharpness, 0xffu);
++	int err;
++
++	/* Phase 1: sensor config selection & recycle */
++	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_camera_config_select(isp, ch, active->index);
++	if (err)
++		return err;
++	err = isp_cmd_ch_buffer_recycle_mode_set(
++		isp, ch, CISP_BUFFER_RECYCLE_MODE_EMPTY_ONLY);
++	if (err)
++		return err;
++	err = isp_cmd_ch_buffer_recycle_start(isp, ch);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE,
++			     ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_MAX_FRAME_RATE_ALLOW, ch, 0x1e01);
++	if (err)
++		return err;
++
++	/* Phase 2: MLVNR, CNR, LTM mode 1, AWB, RNF/Sharpness/LCE, MBNR */
++	err = isp_ch_configure_mlvnr(isp, ch, mlvnr_ok);
++	if (err)
++		return err;
++	err = isp_cmd_ch_cnr_start(isp, ch);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_GAIN_CAP_SET, ch, 0x6000);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_GAMMA_SET, ch, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_MODE_SET, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_HDRC_ENABLE, ch, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET,
++			     ch, awb_colorspace);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_CAR_ENABLE, ch, 1);
++	if (err)
++		return err;
++
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_RNF_STRENGTH_SET, ch, 0, 0x80);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_sharpness_set(isp, ch, sharp);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_LCE_KNOB_SET, ch, 0, 0x80);
++	if (err)
++		return err;
++
++	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_mbnr_config(isp, ch, 0, mbnr_cfg);
++	if (err)
++		return err;
++
++	/* Semantic Video/AWB, CPP, LSC strength, Highlight Recovery + SIFR */
++	err = isp_cmd_ch_semantic_video_enable(isp, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_semantic_awb_enable(isp, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_CPP_MODE, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LSC_STRENGTH_SET, ch, 0xbf800000);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_HR_ENABLE, ch, 0, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE, ch, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_ENABLE, ch, 0);
++	if (err)
++		return err;
++
++	/* AE table, LA setting, H17 FD scene metering, AE/AWB stability */
++	err = isp_cmd_ch_ae_integration_table_set(isp, ch, 4);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, ch, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_be_lasetting_set(isp, ch, be_lasetting);
++	if (err)
++		return err;
++	err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp, ch);
++	if (err)
++		return err;
++	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET, ch,
++			       ae_bias, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_ae_stability_set(isp, ch, 16);
++	if (err)
++		return err;
++	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 8);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_2WAYSPEED_SET, ch, 0x00001c1c);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET,
++			     ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL_ROI_SET, ch,
++			       0, 0x03e803e8);
++	if (err)
++		return err;
++
++	if (!isp_stream_is_desk(isp)) {
++		err = isp_cmd_ch_tile_gdc_enable(isp, ch, 0);
++		if (err)
++			return err;
++	}
++
++	/* Local raw + FEP thumbnail raw, SIF format (1,0), camera control */
++	err = isp_cmd_ch_local_raw_buffer_enable(isp, ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp,
++			     CISP_CMD_CH_LOCAL_FEP_THUMBNAIL_RAW_BUFFER_ENABLE,
++			     ch, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL, ch, 3, 1);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL, ch, 4, 0);
++	if (err)
++		return err;
++
++	/* Preview stream 3, SCL1 crop & output, chroma sample offset */
++	err = isp_cmd_ch_preview_stream_set(isp, ch, 3);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SECONDARY_SCALER_SOURCE_SET, ch, 0);
++	if (err)
++		return err;
++	err = isp_cmd_ch_crop_set(isp, ch, active->crop_offset.x,
++				  active->crop_offset.y,
++				  active->crop_size.x,
++				  active->crop_size.y);
++	if (err)
++		return err;
++	err = isp_cmd_ch_output_config_set(isp, ch, active->output_dim.x,
++					   active->output_dim.y,
++					   fmt->strides, CISP_COLORSPACE_REC709,
++					   CISP_OUTPUT_FORMAT_YUV_2PLANE);
++	if (err)
++		return err;
++	err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_SCALER_CHROMA_SAMPLE_OFFSET_SET,
++			       ch, 0x100, 1);
++	if (err)
++		return err;
++
++	/* Body & Face detection (before CH_START, matching macOS) */
++	err = isp_ch_configure_face_detection(isp, ch);
++	if (err)
++		return err;
++
++	/* Frame rate limits, Band0 TNR (high strength), and buffer pools */
++	err = isp_ch_configure_frame_rate(isp, ch);
++	if (err)
++		return err;
++	err = isp_ch_configure_temporal_filter(isp, ch);
++	if (err)
++		return err;
++
++	isp_ch_desk_view(isp, ch);
++
++	return isp_ch_configure_pools(isp, ch);
++}
++
+ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ {
+ 	struct isp_format *fmt = isp_get_stream_format(isp);
+@@ -1588,9 +1898,11 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ 	bool mlvnr_ok;
+ 	int err;
+ 
+-	err = isp_cmd_flicker_sensor_set(isp, 0);
+-	if (isp_is_p010(isp) && err)
+-		return err;
++	if (!h17 || isp_is_p010(isp)) {
++		err = isp_cmd_flicker_sensor_set(isp, 0);
++		if (isp_is_p010(isp) && err)
++			return err;
++	}
+ 
+ 	/* The proxy-qualified P010 route uses the firmware defaults. */
+ 	if (isp_is_p010(isp))
+@@ -1621,6 +1933,9 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
+ 	if (isp_is_p010(isp))
+ 		active = *fmt->preset;
+ 
++	if (h17 && !isp_is_p010(isp))
++		return isp_ch_configure_capture_h17(isp, ch, &active, mlvnr_ok);
++
+ 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
+ 	if (err)
+ 		return err;
+@@ -1939,12 +2254,18 @@ int apple_isp_start_capture(struct apple_isp *isp)
+ 		return err;
+ 	}
+ 
+-	/* The stream does not depend on it. */
+-	if (isp->face_detection) {
+-		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
++	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp)) {
++		u32 ch = isp->current_ch;
++
++		if (isp->face_detection)
++			isp_cmd_ch_face_detection_start(isp, ch);
+ 
+-		if (ret)
+-			dev_warn(isp->dev, "face detection not started: %d\n", ret);
++		/* Post-start metering & histogram setup matching macOS 26B131. */
++		isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL_ROI_SET, ch,
++				 0, 0x03e803e8);
++		isp_cmd_ch_u32(isp, CISP_CMD_CH_HISTOGRAM_ENABLE, ch, 1);
++		isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp, ch);
++		isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
+ 	}
+ 
+ 	return 0;
+@@ -1955,8 +2276,27 @@ void apple_isp_stop_capture(struct apple_isp *isp)
+ 	bool drained = false;
+ 
+ 	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING &&
+-	    !isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
++	    !isp_cmd_ch_stop(isp, 0)) { /* TODO channel mask */
+ 		drained = !isp_cmd_ch_buffer_return(isp, isp->current_ch);
++		if (drained && isp->hw->fw_abi == ISP_FW_ABI_H17 &&
++		    !isp_is_p010(isp)) {
++			u32 ch = isp->current_ch;
++			struct isp_format *fmt = isp_get_format(isp, ch);
++
++			if (isp->face_detection) {
++				isp_cmd_ch_face_detection_stop(isp, ch);
++				isp_cmd_ch_face_detection_disable(isp, ch);
++				isp->face_detection = false;
++			}
++			isp_cmd_ch_als_disable(isp, ch);
++			if (isp_setfiles[fmt->id].temporal_filter ==
++			    ISP_TEMPORAL_FILTER_BAND0) {
++				isp_cmd_apple_ch_temporal_filter_disable(isp, ch);
++				isp_cmd_apple_ch_motion_history_stop(isp, ch);
++				isp_cmd_apple_ch_temporal_filter_stop(isp, ch);
++			}
++		}
++	}
+ 
+ 	/* Without a drain receipt stop_camera() halts the firmware before clearing it. */
+ 	apple_isp_wdt_stop(isp);
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.c b/drivers/media/platform/apple/isp/isp-cmd.c
+index 220d2dae8..04774117e 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.c
++++ b/drivers/media/platform/apple/isp/isp-cmd.c
+@@ -554,24 +554,56 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
+-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
++int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
++					 u32 max_faces, u32 unk10, u32 unk14)
++{
++	struct cmd_ch_face_detection_config_set args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_CONFIG_SET),
++		.chan = chan,
++		.max_faces = max_faces,
++		.unk_10 = unk10,
++		.unk_14 = unk14,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg)
+ {
+ 	struct cmd_ch_face_detection args = {
+ 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+ 		.chan = chan,
++		.arg = arg,
+ 	};
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
+ int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+ {
+-	struct cmd_ch_face_detection args = {
++	struct cmd_ch_face_detection_ctl args = {
+ 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+ 		.chan = chan,
+ 	};
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
++int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan)
++{
++	struct cmd_ch_face_detection_ctl args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_STOP),
++		.chan = chan,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan)
++{
++	struct cmd_ch_face_detection_ctl args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_DISABLE),
++		.chan = chan,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
+ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+ 			   u32 mode, u32 enable_chroma)
+ {
+@@ -585,13 +617,97 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+ 	return CISP_SEND_IN(isp, args);
+ }
+ 
++int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
++			   const u8 cfg[16])
++{
++	struct cmd_ch_mbnr_config args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_MBNR_CONFIG),
++		.chan = chan,
++		.use_case = use_case,
++	};
++	memcpy(args.cfg, cfg, sizeof(args.cfg));
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val)
++{
++	struct cmd_ch_u32 args = {
++		.opcode = CISP_OPCODE(opcode),
++		.chan = chan,
++		.val = val,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
++		     u32 val1)
++{
++	struct cmd_ch_u32x2 args = {
++		.opcode = CISP_OPCODE(opcode),
++		.chan = chan,
++		.val0 = val0,
++		.val1 = val1,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
++					u32 count)
++{
++	struct cmd_ch_ae_integration_table_set args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_INTEGRATION_TABLE_SET),
++		.chan = chan,
++		.count = count,
++	};
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_be_lasetting_set(struct apple_isp *isp, u32 chan,
++				const u32 words[8])
++{
++	struct cmd_ch_be_lasetting_set args = {
++		.opcode = CISP_OPCODE(CISP_CMD_CH_BE_LASETTING_SET),
++		.chan = chan,
++	};
++	memcpy(args.words, words, sizeof(args.words));
++	return CISP_SEND_IN(isp, args);
++}
++
++int isp_cmd_ch_distortion_data_get(struct apple_isp *isp, u32 chan, u8 **out)
++{
++	u8 *buf;
++	int err;
++
++	buf = kzalloc(ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	put_unaligned_le64(CISP_OPCODE(CISP_CMD_CH_DISTORTION_DATA_GET), buf);
++	put_unaligned_le32(chan, buf + 8);
++
++	err = isp_cmd_send_data(isp, buf, ISP_DISTORTION_DATA_SIZE,
++				ISP_DISTORTION_DATA_SIZE, CISP_TIMEOUT);
++	if (err) {
++		kfree(buf);
++		return err;
++	}
++
++	*out = devm_kmemdup(isp->dev, buf, ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
++	kfree(buf);
++	if (!*out)
++		return -ENOMEM;
++
++	return 0;
++}
++
+ int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
+ {
++	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
+ 	struct cmd_ch_sif_pixel_format_set args = {
+ 		.opcode = CISP_OPCODE(CISP_CMD_CH_SIF_PIXEL_FORMAT_SET),
+ 		.chan = chan,
+-		.format = 3,
+-		.type = 1,
++		.format = h17 ? 1 : 3,
++		.type = h17 ? 0 : 1,
+ 		.compress = 0,
+ 		.unk_10 = 0,
+ 	};
+@@ -761,6 +877,7 @@ int isp_cmd_apple_ch_tnr_start_h17(struct apple_isp *isp, u32 chan)
+ 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START),
+ 		.chan = chan,
+ 		.unk_c = 1,
++		.unk_10 = 1,
+ 	};
+ 	return CISP_SEND_IN(isp, args);
+ }
+diff --git a/drivers/media/platform/apple/isp/isp-cmd.h b/drivers/media/platform/apple/isp/isp-cmd.h
+index ea4de2264..3fa033787 100644
+--- a/drivers/media/platform/apple/isp/isp-cmd.h
++++ b/drivers/media/platform/apple/isp/isp-cmd.h
+@@ -47,14 +47,23 @@
+ #define CISP_CMD_CH_SET_META_DATA_REQUIRED		     0x014f
+ #define CISP_CMD_CH_BUFFER_POOL_RETURN			     0x015b
+ #define CISP_CMD_CH_CAMERA_AGILE_FREQ_ARRAY_CURRENT_GET	     0x015e
++#define CISP_CMD_CH_CAMERA_CONTROL			     0x0141
++#define CISP_CMD_CH_CAR_ENABLE				     0x0164
++#define CISP_CMD_CH_MAX_FRAME_RATE_ALLOW		     0x0167
++#define CISP_CMD_CH_LOCAL_FEP_THUMBNAIL_RAW_BUFFER_ENABLE    0x0169
+ #define CISP_CMD_CH_AE_START				     0x0200
+ #define CISP_CMD_CH_AE_STOP				     0x0201
++#define CISP_CMD_CH_AE_BIAS_EXPOSURE_SET		     0x0204
+ #define CISP_CMD_CH_AE_FRAME_RATE_MAX_GET		     0x0207
+ #define CISP_CMD_CH_AE_FRAME_RATE_MAX_SET		     0x0208
+ #define CISP_CMD_CH_AE_FRAME_RATE_MIN_GET		     0x0209
+ #define CISP_CMD_CH_AE_FRAME_RATE_MIN_SET		     0x020a
++#define CISP_CMD_CH_AE_GAIN_CAP_SET			     0x020c
+ #define CISP_CMD_CH_AE_STABILITY_SET			     0x021a
+ #define CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET		     0x0229
++#define CISP_CMD_CH_AE_INTEGRATION_TABLE_SET		     0x0240
++#define CISP_CMD_CH_AE_2WAYSPEED_SET			     0x0243
++#define CISP_CMD_CH_AE_CONTROL_BODY_DETECTION		     0x0249
+ #define CISP_CMD_CH_SENSOR_NVM_GET			     0x0501
+ #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_INFO_GET	     0x0507
+ #define CISP_CMD_CH_SENSOR_PERMODULE_LSC_GRID_GET	     0x0511
+@@ -66,17 +75,31 @@
+ #define CISP_CMD_CH_CROP_SCL1_GET			     0x080b
+ #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
+ #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
++#define CISP_CMD_CH_CAMERA_CONTROL_ROI_SET		     0x0815
++#define CISP_CMD_CH_SECONDARY_SCALER_SOURCE_SET		     0x0816
++#define CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE	     0x0903
+ #define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
++#define CISP_CMD_CH_HISTOGRAM_ENABLE			     0x0a0f
++#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE		     0x0a13
++#define CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE		     0x0a14
++#define CISP_CMD_CH_BE_LASETTING_SET			     0x0a15
+ #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
+ #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
+ #define CISP_CMD_CH_CNR_START				     0x0a2f
+ #define CISP_CMD_CH_MBNR_ENABLE				     0x0a3a
++#define CISP_CMD_CH_MBNR_CONFIG				     0x0a3b
++#define CISP_CMD_CH_RNF_STRENGTH_SET			     0x0a3d
++#define CISP_CMD_CH_LCE_KNOB_SET			     0x0a40
+ #define CISP_CMD_CH_TILE_GDC_ENABLE			     0x0a42
+ #define CISP_CMD_CH_MAX_GDC_STRENGTH_GET		     0x0a46
+ #define CISP_CMD_CH_GDC_STRENGTH_SET			     0x0a47
++#define CISP_CMD_CH_HDRC_ENABLE				     0x0a48
++#define CISP_CMD_CH_CPP_MODE				     0x0a4b
++#define CISP_CMD_CH_LSC_STRENGTH_SET			     0x0a4c
+ #define CISP_CMD_CH_DESKVIEW_MODE_SET			     0x0a50
+ #define CISP_CMD_CH_OUTPUT_CONFIG_SET			     0x0b01
+ #define CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET		     0x0b09
++#define CISP_CMD_CH_SCALER_CHROMA_SAMPLE_OFFSET_SET	     0x0b0a
+ #define CISP_CMD_CH_PREVIEW_STREAM_SET			     0x0b0d
+ #define CISP_CMD_CH_SEMANTIC_VIDEO_ENABLE		     0x0b17
+ #define CISP_CMD_CH_SEMANTIC_AWB_ENABLE			     0x0b18
+@@ -86,6 +109,12 @@
+ #define CISP_CMD_CH_FACE_DETECTION_CONFIG_SET		     0x0d03
+ #define CISP_CMD_CH_FACE_DETECTION_DISABLE		     0x0d04
+ #define CISP_CMD_CH_FACE_DETECTION_ENABLE		     0x0d05
++#define CISP_CMD_CH_HR_ENABLE				     0x1005
++#define CISP_CMD_CH_VHDR_ENABLE				     0x1006
++#define CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE		     0x1007
++#define CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET		     0x1008
++#define CISP_CMD_CH_LTM_MODE_SET			     0x2004
++#define CISP_CMD_CH_LTM_GAMMA_SET			     0x200a
+ #define CISP_CMD_CH_FID_START				     0x3000
+ #define CISP_CMD_CH_FID_STOP				     0x3001
+ #define CISP_CMD_IPC_ENDPOINT_SET2			     0x300c
+@@ -93,9 +122,13 @@
+ #define CISP_CMD_SET_DSID_CLR_REG_BASE2			     0x3204
+ #define CISP_CMD_SET_DSID_CLR_REG_BASE			     0x3205
+ #define CISP_CMD_SET_DSID_CLR_MULTI_BC_REG_BASE		     0x3206
++#define CISP_CMD_CH_BODY_DETECTION_CONTROL		     0x5006
++#define CISP_CMD_CH_DISTORTION_DATA_GET			     0x7002
+ #define CISP_CMD_APPLE_CH_AE_METERING_MODE_SET		     0x8206
+ #define CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET    0x820e
+ #define CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET 0x8212
++#define CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET	     0x831d
++#define CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET	     0x8327
+ #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START		     0xc100
+ #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_STOP		     0xc101
+ #define CISP_CMD_APPLE_CH_MOTION_HISTORY_START		     0xc102
+@@ -536,6 +569,59 @@ struct cmd_ch_face_detection {
+ } __packed;
+ static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+ 
++struct cmd_ch_face_detection_ctl {
++	u64 opcode;
++	u32 chan;
++} __packed;
++static_assert(sizeof(struct cmd_ch_face_detection_ctl) == 0xc);
++
++struct cmd_ch_face_detection_config_set {
++	u64 opcode;
++	u32 chan;
++	u32 max_faces;
++	u32 unk_10;
++	u32 unk_14;
++} __packed;
++static_assert(sizeof(struct cmd_ch_face_detection_config_set) == 0x18);
++
++struct cmd_ch_mbnr_config {
++	u64 opcode;
++	u32 chan;
++	u32 use_case;
++	u8 cfg[16];
++} __packed;
++static_assert(sizeof(struct cmd_ch_mbnr_config) == 0x20);
++
++struct cmd_ch_u32 {
++	u64 opcode;
++	u32 chan;
++	u32 val;
++} __packed;
++static_assert(sizeof(struct cmd_ch_u32) == 0x10);
++
++struct cmd_ch_u32x2 {
++	u64 opcode;
++	u32 chan;
++	u32 val0;
++	u32 val1;
++} __packed;
++static_assert(sizeof(struct cmd_ch_u32x2) == 0x14);
++
++struct cmd_ch_ae_integration_table_set {
++	u64 opcode;
++	u32 chan;
++	u32 count;
++	u32 entries[49];
++} __packed;
++static_assert(sizeof(struct cmd_ch_ae_integration_table_set) == 0xd4);
++
++struct cmd_ch_be_lasetting_set {
++	u64 opcode;
++	u32 chan;
++	u32 words[8];
++} __packed;
++static_assert(sizeof(struct cmd_ch_be_lasetting_set) == 0x2c);
++
+ struct cmd_ch_mbnr_enable {
+ 	u64 opcode;
+ 	u32 chan;
+@@ -598,10 +684,24 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
+ int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
+ int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
++int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
++					 u32 max_faces, u32 unk10, u32 unk14);
++int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan, u32 arg);
+ int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
++int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan);
++int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+ 			   u32 mode, u32 enable_chroma);
++int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
++			   const u8 cfg[16]);
++int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val);
++int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
++		     u32 val1);
++int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
++					u32 count);
++int isp_cmd_ch_be_lasetting_set(struct apple_isp *isp, u32 chan,
++				const u32 words[8]);
++int isp_cmd_ch_distortion_data_get(struct apple_isp *isp, u32 chan, u8 **out);
+ int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);
+ int isp_cmd_ch_lpdp_hs_receiver_tuning_set(struct apple_isp *isp, u32 chan, u32 unk1, u32 unk2);
+ 
+diff --git a/drivers/media/platform/apple/isp/isp-drv.c b/drivers/media/platform/apple/isp/isp-drv.c
+index c46e36a68..fbdaa733f 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.c
++++ b/drivers/media/platform/apple/isp/isp-drv.c
+@@ -2038,12 +2038,41 @@ static ssize_t capture_active_show(struct device *dev, struct device_attribute *
+ }
+ static DEVICE_ATTR_RO(capture_active);
+ 
++static ssize_t distortion_data_read(struct file *filp, struct kobject *kobj,
++				    const struct bin_attribute *attr, char *buf,
++				    loff_t off, size_t count)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct apple_isp *isp = dev_get_drvdata(dev);
++
++	if (!isp || !isp->distortion_data)
++		return -ENODATA;
++
++	return memory_read_from_buffer(buf, count, &off, isp->distortion_data,
++				       ISP_DISTORTION_DATA_SIZE);
++}
++static BIN_ATTR_RO(distortion_data, ISP_DISTORTION_DATA_SIZE);
++
+ static struct attribute *apple_isp_attrs[] = {
+ 	&dev_attr_capture_active.attr,
+ 	&dev_attr_sensor.attr,
+ 	NULL,
+ };
+-ATTRIBUTE_GROUPS(apple_isp);
++
++static const struct bin_attribute *const apple_isp_bin_attrs[] = {
++	&bin_attr_distortion_data,
++	NULL,
++};
++
++static const struct attribute_group apple_isp_group = {
++	.attrs = apple_isp_attrs,
++	.bin_attrs = apple_isp_bin_attrs,
++};
++
++static const struct attribute_group *apple_isp_groups[] = {
++	&apple_isp_group,
++	NULL,
++};
+ 
+ static struct platform_driver apple_isp_driver = {
+ 	.driver	= {
+diff --git a/drivers/media/platform/apple/isp/isp-drv.h b/drivers/media/platform/apple/isp/isp-drv.h
+index ba002d78f..0fda52764 100644
+--- a/drivers/media/platform/apple/isp/isp-drv.h
++++ b/drivers/media/platform/apple/isp/isp-drv.h
+@@ -386,6 +386,7 @@ struct isp_format {
+ #define ISP_LSC_MAX_GRID_X		27
+ #define ISP_LSC_MAX_GRID_Y		38
+ #define ISP_LSC_MAX_DATA_SIZE		0x2010
++#define ISP_DISTORTION_DATA_SIZE	0x1118
+ 
+ struct isp_permodule_lsc {
+ 	bool valid;
+@@ -428,6 +429,7 @@ struct apple_isp {
+ 	int num_channels;
+ 	struct isp_format fmts[ISP_MAX_CHANNELS];
+ 	struct isp_permodule_lsc lsc;
++	u8 *distortion_data;
+ 	unsigned int current_ch;
+ 
+ 	struct video_device vdev;

@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artyom Astafurov <artyom.astafurov@gmail.com>
+Date: Thu, 10 Dec 2026 13:22:00 -0500
+Subject: [PATCH] phy: apple: t6040-usb2: power USB2 before DWC3 reset release on all modes
+
+dwc3_core_init() runs dwc3_core_soft_reset() (DWC3_DCTL_CSFTRST) before
+calling dwc3_phy_power_on(). DWC3_DCTL_CSFTRST synchronizes against the
+USB2 PHY clock and times out with -ETIMEDOUT (-110) whenever USB2 has
+been powered off and its clocks gated by t6040_usb2_power_off(), or lost
+power with the SoC.
+
+Previously, t6040_usb2_reset_deassert() only powered USB2 up early when
+(tphy->usb2_first && tphy->cio_up) || tphy->usb2_cold was set. That hid
+the bug on host-only non-CIO sequences only because dwc->current_dr_role
+stayed DWC3_GCTL_PRTCAP_HOST across unplugs (causing
+dwc3_core_soft_reset() to return early). If a port ran a USB
+device/gadget session first (leaving current_dr_role ==
+DWC3_GCTL_PRTCAP_DEVICE) and disconnected, any later non-CIO host attach
+— such as a USB-C DisplayPort Alt Mode monitor with an integrated USB
+hub — hit DWC3 soft-reset timeout (-110) on every attempt, causing
+sn201202x to repeatedly tear down DisplayPort in a revalidation loop
+while leaving the USB hub dead until reboot.
+
+Remove both the CIO-only usb2_first flag and the power-loss usb2_cold
+flag, and always power the USB2 PHY up in t6040_usb2_reset_deassert()
+whenever it is not already powered and in a valid host/device mode.
+dwc3_core_init()'s phy_power_on() then takes over ownership cleanly, and
+a failed start undoes it via t6040_usb2_early_undo_locked() on reset
+assert.
+
+Add KUnit coverage for t6040_usb2_needs_early_power_on() in
+t6040-recovery-test.c.
+
+Signed-off-by: Artyom Astafurov <artyom.astafurov@gmail.com>
+---
+ drivers/phy/apple/t6040-recovery-test.c | 42 +++++++++++++++++++++++
+ drivers/phy/apple/t6040-usb2.c          | 59 +++++++++++++--------------------
+ 2 files changed, 65 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/phy/apple/t6040-recovery-test.c b/drivers/phy/apple/t6040-recovery-test.c
+index ab0a5ade0..0bfed3177 100644
+--- a/drivers/phy/apple/t6040-recovery-test.c
++++ b/drivers/phy/apple/t6040-recovery-test.c
+@@ -496,8 +496,50 @@ static void t6040_usb2_device_needs_tunables_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t6040_usb2_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
+ }
+ 
++/*
++ * Any unpowered USB2 PHY in host or device mode must power on before DWC3
++ * reset release so dwc3_core_soft_reset() always has a live USB2 clock,
++ * including non-CIO ports (plain USB and 4-lane DP Alt Mode after a prior
++ * power-off such as a device session).
++ */
++static void t6040_usb2_early_power_on_test(struct kunit *test)
++{
++	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
++
++	KUNIT_ASSERT_NOT_NULL(test, tphy);
++
++	/* Non-CIO host (e.g. 4-lane DP Alt Mode + USB2 hub after device-mode detach). */
++	tphy->powered = false;
++	tphy->cio_up = false;
++	tphy->dp_alt = true;
++	tphy->dp_up = true;
++	tphy->mode = PHY_MODE_USB_HOST;
++	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_early_power_on(tphy));
++
++	/* Non-CIO device mode. */
++	tphy->dp_alt = false;
++	tphy->dp_up = false;
++	tphy->mode = PHY_MODE_USB_DEVICE;
++	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_early_power_on(tphy));
++
++	/* CIO host mode. */
++	tphy->cio_up = true;
++	tphy->mode = PHY_MODE_USB_HOST;
++	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_early_power_on(tphy));
++
++	/* Already powered: no duplicate early power-on. */
++	tphy->powered = true;
++	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_early_power_on(tphy));
++
++	/* Invalid mode: never power on early. */
++	tphy->powered = false;
++	tphy->mode = PHY_MODE_INVALID;
++	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_early_power_on(tphy));
++}
++
+ static struct kunit_case t6040_usb2_mode_test_cases[] = {
+ 	KUNIT_CASE(t6040_usb2_device_needs_tunables_test),
++	KUNIT_CASE(t6040_usb2_early_power_on_test),
+ 	{}
+ };
+ 
+diff --git a/drivers/phy/apple/t6040-usb2.c b/drivers/phy/apple/t6040-usb2.c
+index 4be5188ee..1456a808c 100644
+--- a/drivers/phy/apple/t6040-usb2.c
++++ b/drivers/phy/apple/t6040-usb2.c
+@@ -422,8 +422,6 @@ struct t6040_usb2_phy {
+ 	bool router_running;	/* the USB4 router runs on this port's CIO link */
+ 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
+ 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
+-	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
+-	bool usb2_cold;		/* USB2 lost power with the SoC: the same, on any port */
+ 	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
+ 
+ 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
+@@ -650,11 +648,8 @@ static int t6040_usb2_power_on(struct phy *phy)
+ 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
+ 		return -EINVAL;
+ 	if (tphy->powered) {
+-		/* The PHY core has taken over the power-on for this start. */
+-		if (tphy->usb2_early) {
+-			tphy->usb2_early = false;
+-			tphy->usb2_cold = false;
+-		}
++		/* USB2 the reset release powered early is the PHY core's from here. */
++		tphy->usb2_early = false;
+ 		return 0;
+ 	}
+ 
+@@ -662,7 +657,6 @@ static int t6040_usb2_power_on(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 	tphy->powered = true;
+-	tphy->usb2_cold = false;
+ 	/*
+ 	 * The controller's reset released and USB2 came up, which is all that
+ 	 * keeping a host through a sleep needs to work again at its wake.
+@@ -753,8 +747,6 @@ static void t6040_usb2_early_undo_locked(struct t6040_usb2_phy *tphy)
+ 		return;
+ 	}
+ 	tphy->powered = false;
+-	/* The next start of the CIO port needs it powered first again. */
+-	tphy->usb2_first = tphy->cio_up;
+ 	tphy->mode = PHY_MODE_USB_HOST;
+ }
+ 
+@@ -775,9 +767,6 @@ static int t6040_usb2_power_off(struct phy *phy)
+ 		return ret;
+ 	tphy->powered = false;
+ 	tphy->usb2_early = false;
+-	/* A CIO port's next start needs USB2 running before its soft reset. */
+-	if (tphy->cio_up)
+-		tphy->usb2_first = true;
+ 	tphy->sleep_down = false;
+ 	t6040_sleep_back_done(tphy);
+ 	/*
+@@ -2931,7 +2920,6 @@ static void t6040_cio_remove(void *data)
+ 		dev_warn(tphy->dev, "CIO: unbound under a running USB4 router\n");
+ 	tphy->router_running = false;
+ 	tphy->cio_sleep = false;
+-	tphy->usb2_first = false;
+ 	t6040_cio_down_locked(tphy);
+ }
+ 
+@@ -3532,6 +3520,21 @@ static int t6040_dwc3_start_allowed(const struct t6040_usb2_phy *tphy)
+ 	return tphy->cio_sleep ? -ENOLINK : 0;
+ }
+ 
++/*
++ * DWC3's core soft reset (DWC3_DCTL_CSFTRST, run in dwc3_core_init() before
++ * phy_power_on() whenever current_dr_role != HOST — on a first probe, after a
++ * device session, or after a restart that cleared the role) synchronizes
++ * against the USB2 PHY clock and times out with -ETIMEDOUT if USB2 was powered
++ * off or lost power with the SoC. Power USB2 up before releasing DWC3 reset
++ * whenever it is not already powered, regardless of whether the port is in
++ * CIO, DisplayPort Alt Mode, or plain USB.
++ */
++static bool t6040_usb2_needs_early_power_on(const struct t6040_usb2_phy *tphy)
++{
++	return !tphy->powered &&
++	       (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE);
++}
++
+ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
+ 				     unsigned long id)
+ {
+@@ -3551,32 +3554,25 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
+ 	if (ret)
+ 		return ret;
+ 	/*
+-	 * On a port in CIO whose USB2 side was powered off (a stop of its
+-	 * controller, or one before CIO went down for a sleep), the core's soft
+-	 * reset times out unless USB2 runs, as the boot loader leaves it at boot.
+-	 * Power it up in the mode dwc3-apple has selected before the release;
+-	 * the power_on that dwc3_core_init() makes after its soft reset then
+-	 * finds it powered.
++	 * Ensure USB2 is running before releasing the controller's reset so
++	 * dwc3_core_soft_reset() always has a live USB2 PHY clock; the
++	 * power_on() that dwc3_core_init() makes after its soft reset then
++	 * takes over ownership, and a failed start undoes it on reset assert.
+ 	 */
+-	if (((tphy->usb2_first && tphy->cio_up) || tphy->usb2_cold) && !tphy->powered &&
+-	    (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE)) {
++	if (t6040_usb2_needs_early_power_on(tphy)) {
+ 		ret = t6040_usb2_on_locked(tphy);
+ 		if (ret)
+ 			return ret;
+ 		tphy->powered = true;
+ 		tphy->usb2_early = true;
+ 		tphy->sleep_no_keep = false;
+-		/* Keep the cold state until the PHY core takes over the power-on. */
+-		dev_dbg(tphy->dev, "USB2 up before the controller's start %s\n",
+-			tphy->usb2_cold ? "after power loss" : "on the CIO port");
++		dev_dbg(tphy->dev, "USB2 up before the controller's reset release\n");
+ 	}
+-	tphy->usb2_first = false;
+ 	ret = t6040_dwc3_reset_release_locked(tphy);
+ 	if (ret) {
+ 		/* Hold the controller again and leave USB2 as it was before the start. */
+ 		t6040_dwc3_reset_hold_locked(tphy);
+ 		t6040_usb2_early_undo_locked(tphy);
+-		tphy->usb2_first = tphy->cio_up && !tphy->powered;
+ 		return ret;
+ 	}
+ 	tphy->sleep_reset = false;
+@@ -3984,7 +3980,6 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
+ 		tphy->sleep_ret = ret;
+ 		return ret;
+ 	}
+-	tphy->usb2_cold = false;
+ 	tphy->sleep_down = false;
+ 	tried = t6040_sleep_wake_usb3(tphy);
+ 	if (tried) {
+@@ -4075,13 +4070,6 @@ static void __maybe_unused t6040_power_lost(struct t6040_usb2_phy *tphy)
+ 	t6040_recovery_power_lost(&tphy->recovery);
+ 	tphy->shutdown_failed = false;
+ 	WRITE_ONCE(tphy->fw_live, false);
+-	/*
+-	 * Nor does USB2 run as the boot loader leaves it at boot: the next
+-	 * controller start powers it before the core's soft reset, which
+-	 * otherwise times out (t6040_usb2_reset_deassert()). A host kept
+-	 * through the sleep has it powered at its wake instead.
+-	 */
+-	tphy->usb2_cold = true;
+ }
+ 
+ #ifdef CONFIG_HIBERNATION
+@@ -4215,7 +4203,6 @@ static int t6040_usb2_sleep(struct device *dev, const char *what)
+ 	}
+ 	t6040_cio_down_locked(tphy);
+ 	tphy->cio_sleep = true;
+-	tphy->usb2_first |= !tphy->powered;
+ 	dev_info(dev, "%s: CIO down for system sleep; the Type-C controller brings it back\n",
+ 		 what);
+ 	return 0;

@@ -1,0 +1,17 @@
+{
+    "id": "camOverlay",
+    "name": "Camera Overlay",
+    "description": "Live camera overlay selector for built-in and external USB cameras",
+    "version": "1.0.0",
+    "author": "astaff",
+    "type": "widget",
+    "capabilities": [
+        "dankbar-widget"
+    ],
+    "component": "./CamOverlayWidget.qml",
+    "icon": "videocam",
+    "permissions": [
+        "process"
+    ],
+    "requires_dms": ">=1.6.0"
+}

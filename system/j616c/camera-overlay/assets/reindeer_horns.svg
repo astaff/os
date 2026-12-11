@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" width="400" height="260">
+  <defs>
+    <!-- Rich warm wood-brown antler gradient -->
+    <linearGradient id="antlerGrad" x1="0.15" y1="0.05" x2="0.85" y2="0.98">
+      <stop offset="0%" stop-color="#D9A875"/>
+      <stop offset="28%" stop-color="#B0743F"/>
+      <stop offset="68%" stop-color="#7D491F"/>
+      <stop offset="100%" stop-color="#532C10"/>
+    </linearGradient>
+
+    <!-- Deeper shadow tint for antler base & burr -->
+    <linearGradient id="burrGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8C582B"/>
+      <stop offset="100%" stop-color="#47230B"/>
+    </linearGradient>
+
+    <!-- Warm caramel reindeer ear outer fur -->
+    <linearGradient id="earOuterGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C6884C"/>
+      <stop offset="60%" stop-color="#9A5F2C"/>
+      <stop offset="100%" stop-color="#6B3C17"/>
+    </linearGradient>
+
+    <!-- Soft warm blush-cream inner ear -->
+    <linearGradient id="earInnerGrad" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#F6D0B4"/>
+      <stop offset="65%" stop-color="#E4A783"/>
+      <stop offset="100%" stop-color="#C9835E"/>
+    </linearGradient>
+  </defs>
+
+  <!--
+    Head-silhouette-matched crown arch geometry (head_w = 200 SVG units, x = 100..300):
+    - Crown apex anchor: (200, 218)
+    - Antler bases sit on upper-left/right crown at x = 152 & 248, y = 224
+    - Ears attach along outer upper-temple silhouette at x = 126 & 274, y = 236
+      and flare outward past the head sides to x = 44 & 356
+  -->
+  <g>
+
+    <!-- ================= LEFT EAR & ANTLER ================= -->
+    <g id="left-side">
+      <!-- Cute fuzzy reindeer ear hugging left crown/temple silhouette -->
+      <path d="M 136,227
+               C 114,212 76,204 44,216
+               C 54,238 82,256 116,253
+               C 129,252 138,244 143,234 Z"
+            fill="url(#earOuterGrad)" stroke="#331808" stroke-width="3.8"
+            stroke-linejoin="round" stroke-linecap="round"/>
+
+      <!-- Inner ear hollow -->
+      <path d="M 124,231
+               C 107,221 82,216 61,223
+               C 70,237 90,247 113,245
+               C 121,244 127,239 130,235 Z"
+            fill="url(#earInnerGrad)" stroke="#6B3C17" stroke-width="1.6"
+            stroke-linejoin="round"/>
+
+      <!-- Little fluffy inner-ear fur tufts -->
+      <path d="M 123,233 Q 114,228 108,233 M 119,238 Q 109,235 103,239"
+            fill="none" stroke="#FBE3CE" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.85"/>
+
+      <!-- Main sculpted left antler sweeping from left crown (x=152, y=224) -->
+      <path d="M 164,224
+               C 163,208 159,194 154,181
+               C 160,167 166,149 163,132
+               C 162,127 156,127 154,133
+               C 150,146 145,159 138,169
+               C 130,155 121,142 112,129
+               C 119,109 125,83 120,57
+               C 119,51 112,51 110,57
+               C 107,77 102,97 94,113
+               C 84,101 75,88 67,75
+               C 73,55 77,35 72,16
+               C 70,11 64,11 62,17
+               C 58,33 54,50 48,63
+               C 36,51 25,38 15,23
+               C 11,17 4,20 6,27
+               C 12,49 25,71 41,89
+               C 28,88 18,86 10,83
+               C 5,81 4,88 10,92
+               C 21,100 36,106 51,108
+               C 69,133 89,159 113,185
+               C 127,199 137,211 142,224
+               Z"
+            fill="url(#antlerGrad)" stroke="#311708" stroke-width="4.2"
+            stroke-linejoin="round" stroke-linecap="round"/>
+
+      <!-- Warm lighter wood highlight strokes along upper edges -->
+      <path d="M 147,215 C 135,196 112,170 89,143 C 66,116 41,84 14,33"
+            fill="none" stroke="#F4CFA5" stroke-width="3.4"
+            stroke-linecap="round" opacity="0.48"/>
+      <path d="M 150,170 C 155,157 159,146 159,137"
+            fill="none" stroke="#F6D8B4" stroke-width="2.6"
+            stroke-linecap="round" opacity="0.52"/>
+      <path d="M 103,119 C 111,101 115,81 115,63"
+            fill="none" stroke="#F6D8B4" stroke-width="2.8"
+            stroke-linecap="round" opacity="0.52"/>
+      <path d="M 56,67 C 62,51 66,35 67,21"
+            fill="none" stroke="#F6D8B4" stroke-width="2.6"
+            stroke-linecap="round" opacity="0.55"/>
+      <path d="M 36,95 C 25,94 15,91 7,88"
+            fill="none" stroke="#F6D8B4" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.45"/>
+
+      <!-- Subtle dark depth crease along lower beam -->
+      <path d="M 158,218 C 152,200 141,182 125,161 C 108,139 89,118 71,97"
+            fill="none" stroke="#42200A" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.35"/>
+
+      <!-- Textured antler base burr (coronet) tilted slightly to follow skull curve -->
+      <path d="M 137,226
+               C 139,219 146,216 153,218
+               C 159,215 166,218 168,224
+               C 167,230 160,233 153,232
+               C 146,233 138,232 137,226 Z"
+            fill="url(#burrGrad)" stroke="#311708" stroke-width="3.2"
+            stroke-linejoin="round"/>
+      <path d="M 143,223 Q 153,219 162,222"
+            fill="none" stroke="#C9925D" stroke-width="2"
+            stroke-linecap="round" opacity="0.6"/>
+    </g>
+
+    <!-- ================= RIGHT EAR & ANTLER (exact horizontal mirror around x=200) ================= -->
+    <g id="right-side" transform="translate(400, 0) scale(-1, 1)">
+      <path d="M 136,227
+               C 114,212 76,204 44,216
+               C 54,238 82,256 116,253
+               C 129,252 138,244 143,234 Z"
+            fill="url(#earOuterGrad)" stroke="#331808" stroke-width="3.8"
+            stroke-linejoin="round" stroke-linecap="round"/>
+
+      <path d="M 124,231
+               C 107,221 82,216 61,223
+               C 70,237 90,247 113,245
+               C 121,244 127,239 130,235 Z"
+            fill="url(#earInnerGrad)" stroke="#6B3C17" stroke-width="1.6"
+            stroke-linejoin="round"/>
+
+      <path d="M 123,233 Q 114,228 108,233 M 119,238 Q 109,235 103,239"
+            fill="none" stroke="#FBE3CE" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.85"/>
+
+      <path d="M 164,224
+               C 163,208 159,194 154,181
+               C 160,167 166,149 163,132
+               C 162,127 156,127 154,133
+               C 150,146 145,159 138,169
+               C 130,155 121,142 112,129
+               C 119,109 125,83 120,57
+               C 119,51 112,51 110,57
+               C 107,77 102,97 94,113
+               C 84,101 75,88 67,75
+               C 73,55 77,35 72,16
+               C 70,11 64,11 62,17
+               C 58,33 54,50 48,63
+               C 36,51 25,38 15,23
+               C 11,17 4,20 6,27
+               C 12,49 25,71 41,89
+               C 28,88 18,86 10,83
+               C 5,81 4,88 10,92
+               C 21,100 36,106 51,108
+               C 69,133 89,159 113,185
+               C 127,199 137,211 142,224
+               Z"
+            fill="url(#antlerGrad)" stroke="#311708" stroke-width="4.2"
+            stroke-linejoin="round" stroke-linecap="round"/>
+
+      <path d="M 147,215 C 135,196 112,170 89,143 C 66,116 41,84 14,33"
+            fill="none" stroke="#F4CFA5" stroke-width="3.4"
+            stroke-linecap="round" opacity="0.48"/>
+      <path d="M 150,170 C 155,157 159,146 159,137"
+            fill="none" stroke="#F6D8B4" stroke-width="2.6"
+            stroke-linecap="round" opacity="0.52"/>
+      <path d="M 103,119 C 111,101 115,81 115,63"
+            fill="none" stroke="#F6D8B4" stroke-width="2.8"
+            stroke-linecap="round" opacity="0.52"/>
+      <path d="M 56,67 C 62,51 66,35 67,21"
+            fill="none" stroke="#F6D8B4" stroke-width="2.6"
+            stroke-linecap="round" opacity="0.55"/>
+      <path d="M 36,95 C 25,94 15,91 7,88"
+            fill="none" stroke="#F6D8B4" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.45"/>
+
+      <path d="M 158,218 C 152,200 141,182 125,161 C 108,139 89,118 71,97"
+            fill="none" stroke="#42200A" stroke-width="2.2"
+            stroke-linecap="round" opacity="0.35"/>
+
+      <path d="M 137,226
+               C 139,219 146,216 153,218
+               C 159,215 166,218 168,224
+               C 167,230 160,233 153,232
+               C 146,233 138,232 137,226 Z"
+            fill="url(#burrGrad)" stroke="#311708" stroke-width="3.2"
+            stroke-linejoin="round"/>
+      <path d="M 143,223 Q 153,219 162,222"
+            fill="none" stroke="#C9925D" stroke-width="2"
+            stroke-linecap="round" opacity="0.6"/>
+    </g>
+
+  </g>
+</svg>

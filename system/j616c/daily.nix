@@ -1,5 +1,6 @@
 # J616c daily hardware integration: SMC thermal fan curve, Apple ISP 60 Hz setup,
-# DMA-heap/CEC udev rules, and ANE diagnostics.
+# zero-copy Vulkan factory-calibrated PipeWire camera dewarp, DMA-heap/CEC/accel
+# udev rules, and ANE diagnostics.
 { lib, pkgs, ... }:
 let
   diagnostics = pkgs.runCommand "j616c-ane-diagnostics" { } ''
@@ -17,15 +18,29 @@ in
     "aurora.client_mem_limit_pct=85"
   ]);
 
+  # Match macOS 27.2.1 (26B131) 0xc11f MLVNR thresholds (14x enter / 11x exit):
+  # daylight uses ISP Band0 TNR + MBNR + RNF + 2x2-SSAA without stacking dark-room
+  # ANE MLVNR (which locks smooth moving skin in daylight); ANE MLVNR auto-engages
+  # in low light at >= 14x gain. Also baked into kernel patch 0006.
+  boot.extraModprobeConfig = ''
+    options apple_isp mlvnr_enter_gain=3584 mlvnr_exit_gain=2816
+  '';
+
   # H16 ANE (ane_t6021) auto-loads at boot on macOS 27.2 (26B123), exposes
   # /dev/accel/accel0 (ABI 3), and parks itself via runtime PM when idle.
+  # All live camera denoising (Band0 TNR + MBNR + RNF + ISP<->ANE MLVNR) runs
+  # inside kernel apple-isp + ANE hardware; services.cameraOverlay handles
+  # zero-copy Apple ISP lens dewarp and generalized external USB UVC overlays.
 
   environment.systemPackages = [ diagnostics ];
+
+  services.cameraOverlay.enable = true;
 
   services.udev.extraRules = ''
     SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"
     SUBSYSTEM=="cec", GROUP="video", MODE="0660"
-    SUBSYSTEM=="video4linux", ATTR{name}=="Apple ISP*", RUN+="${pkgs.python3}/bin/python3 -I -B /etc/m4max/isp-60hz.py %N"
+    SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0660", TAG+="uaccess"
+    ACTION=="add|change", SUBSYSTEM=="video4linux", ATTR{name}=="apple-isp", RUN+="${pkgs.python3}/bin/python3 -I -B /etc/m4max/isp-60hz.py $devnode"
   '';
 
   environment.etc."m4max/isp-60hz.py" = {

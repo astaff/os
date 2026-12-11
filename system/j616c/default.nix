@@ -23,6 +23,7 @@ in
     ./access.nix
     ./firstboot.nix
     ./oobe.nix
+    ./camera-overlay.nix
   ];
 
   nixpkgs.hostPlatform = "aarch64-linux";
@@ -42,7 +43,7 @@ in
   # Keep flake input sources in the system closure so `os-oobe` can run
   # `nixos-rebuild switch --offline --flake /etc/nixos#j616c` with zero network.
   system.extraDependencies =
-    [ inputs.nixpkgs.outPath inputs.home-manager.outPath inputs.llm-agents.outPath ]
+    [ inputs.nixpkgs.outPath inputs.home-manager.outPath inputs.llm-agents.outPath inputs.nixos-aurora.outPath ]
     ++ lib.optional (m4max.kernel.passthru.configIsDerivation or false) m4max.kernel.configfile;
 
   # ── No initrd, no bootloader ─────────────────────────────────────────────

@@ -8,17 +8,15 @@ let
   hostKeys = lib.optional (builtins.pathExists ../authorized_keys.pub) (lib.fileContents ../authorized_keys.pub);
 in
 {
-  # ── sshd: key only, port 22 open on the LAN ───────────────────────────────
+  # ── sshd: key + user password auth, port 22 open on the LAN ──────────────
   services.openssh = {
     enable = true;
     openFirewall = true;
     ports = [ 22 ];
     settings = {
-      PasswordAuthentication = false;
-      KbdInteractiveAuthentication = false;
-      # Root by key only (the Host's key): the Host updates the system over the wired
-      # link (nixos/update.sh: nix copy to root, switch-to-configuration boot), and a
-      # Mac whose internal keyboard fails natively stays reachable. No passwords.
+      PasswordAuthentication = true;
+      KbdInteractiveAuthentication = true;
+      # Root stays key-only; user accounts may log in by key or password.
       PermitRootLogin = "prohibit-password";
     };
   };
