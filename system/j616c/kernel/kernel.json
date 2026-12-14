@@ -10,7 +10,9 @@
     "0004-bluetooth-hci-bcm4377-s2idle-only-wakeup.patch",
     "0005-phy-apple-t6040-power-usb2-before-dwc3-reset-release.patch",
     "0006-media-apple-isp-h17-macos-26b131-parity.patch",
-    "0007-media-apple-ave-qualify-t6041-mctf.patch"
+    "0007-media-apple-ave-qualify-t6041-mctf.patch",
+    "0008-drm-asahi-g17-release-failed-work-state-leases.patch",
+    "0009-drm-asahi-g17-vacate-idle-open-compute-pools.patch"
   ],
   "configs": [
     "recipe-asahi.config",
