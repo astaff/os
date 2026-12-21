@@ -216,8 +216,12 @@ let
     enabledModels = [ "llamacpp/qwen4-35b-a3b-q8" ];
   });
 
+  hexBindings = lib.optionalString (host.hex or false) (lib.concatStringsSep "\n    " [
+    ''Ctrl+Shift+Space repeat=false hotkey-overlay-title="Hex: Toggle dictation" { spawn "hex" "dictation" "toggle"; }''
+    ''Alt+Shift+V repeat=false hotkey-overlay-title="Hex: Paste last dictation" { spawn "hex" "paste-last"; }''
+  ]);
   niriConfigText = builtins.replaceStrings
-    [ "layout \"us\"" ] [ "layout \"${host.keyboard}\"" ]
+    [ "layout \"us\"" "// @hex-bindings@" ] [ "layout \"${host.keyboard}\"" hexBindings ]
     (builtins.readFile ./niri.kdl)
     + ''
 

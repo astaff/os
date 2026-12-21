@@ -13,5 +13,6 @@
   "audioAop": true,
   "audioAopAutoProtect": true,
   "audioRouting": true,
+  "hex": false,
   "waydroid": false
 }

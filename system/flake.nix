@@ -11,6 +11,7 @@
       url = "github:numtide/llm-agents.nix/ca2e9d5f14679c3fce79fa812c1cbd3a6d2ba745";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    hex.url = "github:anomalyco/hex/26e54a836bad1398b825bccd436b67eb573004b5";
     nixos-aurora.url = "github:aurora-silicon/nixos-aurora";
   };
 
@@ -40,6 +41,7 @@
         audioAop = true;
         audioAopAutoProtect = true;
         audioRouting = true;
+        hex = false;
         sepTouchId = false;
         waydroid = false;
       };
@@ -177,6 +179,13 @@
         os-audio = nativePkgs.callPackage ./audio/package.nix {
           inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
         };
+        # Separate from flake check to keep large model downloads opt-in.
+        audio-hex-recording-test = nativePkgs.callPackage ./audio/tests/record-hex.nix {
+          inherit audioTestEnv;
+          inherit (inputs.hex.packages.aarch64-linux) hex;
+          inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
+          inherit (self.packages.aarch64-linux) os-audio;
+        };
         os-oobe = nativePkgs.callPackage ./oobe { };
         camera-overlay = nativePkgs.callPackage ./j616c/camera-overlay/package.nix { };
         llama-cpp-agx = nativePkgs.callPackage ./inkling/llama-agx.nix { };
@@ -200,6 +209,10 @@
       };
 
       checks.aarch64-linux = {
+        audio-hex = nativePkgs.callPackage ./audio/tests/hex.nix {
+          inherit (inputs.hex.packages.aarch64-linux) hex;
+          inherit (self.packages.aarch64-linux) os-audio;
+        };
         speaker-upgrade = import ./audio/speaker-upgrade.nix inputs.nixos-aurora.packages.aarch64-linux;
         audio = nativePkgs.callPackage ./audio/checks.nix {
           inherit audioTestEnv;

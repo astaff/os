@@ -47,6 +47,7 @@ screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"
 window-rule {
     exclude app-id="^tui\\."
     exclude app-id="^com\\.danklinux\\.dms$"
+    exclude app-id="^anomaly\\.hex$"
     open-maximized true
 }
 
@@ -69,6 +70,8 @@ binds {
     Super+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
     // Cmd+Shift+3/4/5 screenshots, Cmd+Shift+6 screen recording, Cmd+Ctrl+F
     // fullscreen and Ctrl+arrows Spaces/Mission Control are handled by xremap.
+
+    // @hex-bindings@
 
     // ── Tiling: Ctrl+Opt ──────────────────────────────────────────────────
     Ctrl+Alt+Slash { show-hotkey-overlay; }

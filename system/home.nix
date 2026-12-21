@@ -10,7 +10,7 @@ let
   tui = name: cmd: "${lib.getExe pkgs.ghostty} --class=tui.${name} -e ${cmd}";
 in
 {
-  imports = [ ./inkling ];
+  imports = [ ./inkling ] ++ lib.optional (host.hex or false) ./audio/hex.nix;
 
   home.username = host.user;
   home.homeDirectory = "/home/${host.user}";
