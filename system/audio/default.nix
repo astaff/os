@@ -1,6 +1,8 @@
-{ lib, host, ... }:
+{ config, lib, pkgs, host, ... }:
 let
   aop = host.audioAop or false;
+  routing = aop && (host.audioRouting or true);
+  pw = config.services.pipewire;
 in {
   imports = lib.optional aop ./aop-audio.nix;
 
@@ -9,6 +11,9 @@ in {
     enable = true;
     alsa.enable = true;
     pulse.enable = true;
+    configPackages = lib.optional routing (pkgs.writeTextDir
+      "share/pipewire/pipewire.conf.d/85-os-audio.conf"
+      (builtins.readFile ./routing/pipewire.conf));
     wireplumber = {
       enable = true;
       # The J616 speaker card has only the amps and sense PCMs. The jack
@@ -32,6 +37,20 @@ in {
           actions.update-props."node.disabled" = true;
         }
       ];
+      configPackages = lib.optional routing (pkgs.writeTextDir
+        "share/wireplumber/wireplumber.conf.d/99-os-audio.conf"
+        (builtins.readFile ./routing/wireplumber.conf));
+      extraScripts = lib.optionalAttrs routing {
+        "os-audio.lua" = builtins.readFile ./routing/os-audio.lua;
+      };
     };
   };
+
+  environment.systemPackages = [
+    pkgs.pulseaudio # pactl for Pulse clients and Hex meeting capture
+    (pkgs.callPackage ./package.nix {
+      pipewire = pw.package;
+      wireplumber = pw.wireplumber.package;
+    })
+  ];
 }

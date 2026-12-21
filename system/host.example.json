@@ -12,5 +12,6 @@
   "graphics": "aurora",
   "audioAop": true,
   "audioAopAutoProtect": true,
+  "audioRouting": true,
   "waydroid": false
 }

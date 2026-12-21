@@ -1,0 +1,7 @@
+{
+  "microphone": "system-default",
+  "release_microphone_while_idle": true,
+  "avoid_bluetooth_microphone": false,
+  "meetings.enabled": true,
+  "labs.meeting_audio_source": true
+}

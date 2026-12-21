@@ -39,6 +39,7 @@
         desktopProbe = false;
         audioAop = true;
         audioAopAutoProtect = true;
+        audioRouting = true;
         sepTouchId = false;
         waydroid = false;
       };
@@ -52,6 +53,19 @@
 
       nativePkgs = import nixpkgs { system = "aarch64-linux"; };
       crossPkgs = import nixpkgs { localSystem = "x86_64-linux"; crossSystem = "aarch64-linux"; };
+
+      # Exercise the shipped drop-ins together, independent of personal host
+      # options, a prebuilt kernel or an installed NixOS generation.
+      audioTestEnv = let
+        cfg = (lib.nixosSystem {
+          system = "aarch64-linux";
+          specialArgs = { inherit inputs; host = defaults; };
+          modules = [ ./audio { system.stateVersion = "26.11"; } ];
+        }).config;
+      in {
+        OS_AUDIO_PIPEWIRE_CONFIG = cfg.environment.etc.pipewire.source;
+        OS_AUDIO_WIREPLUMBER_PATH = cfg.systemd.user.services.wireplumber.environment.XDG_DATA_DIRS;
+      };
 
       # Placeholder kernel used only when evaluating on a fresh git clone before
       # `./system/build-kernel.sh` has populated `system/j616c/kernel-prebuilt/`.
@@ -160,6 +174,9 @@
       devShells.aarch64-linux.default = import ./devshell.nix { pkgs = nativePkgs; };
 
       packages.aarch64-linux = {
+        os-audio = nativePkgs.callPackage ./audio/package.nix {
+          inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
+        };
         os-oobe = nativePkgs.callPackage ./oobe { };
         camera-overlay = nativePkgs.callPackage ./j616c/camera-overlay/package.nix { };
         llama-cpp-agx = nativePkgs.callPackage ./inkling/llama-agx.nix { };
@@ -184,6 +201,12 @@
 
       checks.aarch64-linux = {
         speaker-upgrade = import ./audio/speaker-upgrade.nix inputs.nixos-aurora.packages.aarch64-linux;
+        audio = nativePkgs.callPackage ./audio/checks.nix {
+          inherit audioTestEnv;
+          auroraSources = lib.importJSON (inputs.nixos-aurora + "/sources.json");
+          inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
+          inherit (self.packages.aarch64-linux) os-audio;
+        };
         camera-overlay = self.packages.aarch64-linux.camera-overlay;
       };
 
