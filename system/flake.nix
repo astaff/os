@@ -183,6 +183,7 @@
       };
 
       checks.aarch64-linux = {
+        speaker-upgrade = import ./audio/speaker-upgrade.nix inputs.nixos-aurora.packages.aarch64-linux;
         camera-overlay = self.packages.aarch64-linux.camera-overlay;
       };
 

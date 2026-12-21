@@ -10,6 +10,10 @@ result-*
 # Prebuilt kernel artifacts produced locally by ./system/build-kernel.sh
 /system/j616c/kernel-prebuilt/
 
+# Per-unit speaker tuning and Python caches from local audio checks
+audio-tuning/
+__pycache__/
+
 # Local model weights & disk images
 *.gguf
 *.img

@@ -1,0 +1,63 @@
+--- a/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
++++ b/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
+@@ -13,4 +13,5 @@
+    Apple's restore image of the pinned macOS release (27.2, the speaker
+-   safety stack's), read by HTTP ranges (ipsw.py). Never from an installed
+-   macOS, an older bundle or another build; no restore image, no bundle.
++   safety stack's). A boot run may reuse the trusted installer's collection
++   from that build. Otherwise read the restore image by HTTP ranges
++   (ipsw.py). Never use the installed macOS as the source of tuning.
+    Only this unit's own values come from the Mac (unit.py: the ADT, the
+@@ -143,3 +144,8 @@
+             with open(self.state_path) as f:
+-                return json.load(f)
++                state = json.load(f)
++            # Early os-firstboot versions wrote "switched" merely on finding
++            # a manifest. Re-enter the normal upgrade path for those records.
++            if state == {"source": "macos-installer", "switched": True}:
++                return {}
++            return state
+         except (OSError, ValueError):
+@@ -275,3 +281,34 @@
+-def acquire(identity, a):
++def precollected(identity, a, spid, known):
++    """Optional firmware from this Mac's trusted installer, only at boot.
++
++    Re-read the complete bundle with the installer's bounded, hash-checking
++    reader. Never import a macOS runtime parameter fill. If the tuning needs
++    one, leave derivation from AudioDSP to the normal restore image path.
++    """
++    if not getattr(a, "at_boot", False) or a.ipsw or getattr(a, "force", False):
++        return None
++    if not a.installer_dirs or not identity.board or not identity.unit or not identity.spts:
++        return None
++    for path in a.installer_dirs:
++        if os.path.basename(path) != audio_tuning.FALLBACK_DIR:
++            continue
++        bundle = audio_tuning.AudioTuningFWCollection(path=os.path.dirname(path)).bundle
++        if not bundle:
++            continue
++        meta = json.loads(bundle[audio_tuning.MANIFEST])
++        if (meta.get("board") != identity.board or meta.get("unit_id") != identity.unit
++                or meta.get("acoustic_id") != identity.acoustic
++                or bundle.get(audio_tuning.SPTS) != identity.spts
++                or audio_tuning.LATTICE not in bundle
++                or meta.get("macos_build") not in (b for b, _ in ipsw.pin()[1])
++                or (known and meta.get("speaker_id") != spid)
++                or (not known and collect.selects_by_speaker_id(bundle[audio_tuning.DATABASE]))
++                or meta.get("lsm2_param_fill") is not None or collect.lsm2_fill.needs_fill(bundle)):
++            continue
++        return bundle, {"source": "macos-installer"}, None
++    return None
++
++
++def acquire(identity, a):
+-    """(bundle, provenance) from the pinned restore image, or Refused."""
++    """(bundle, provenance) from the trusted installer or pinned restore image."""
+     spid, known, spid_from = speaker_id_source(identity, a.chosen, a.installer_dirs)
+@@ -281,3 +318,4 @@
+         try:
+-            b, prov, component = from_ipsw(identity, a, spid, known, scratch)
++            b, prov, component = (precollected(identity, a, spid, known)
++                                  or from_ipsw(identity, a, spid, known, scratch))
+         except collect.CollectError as e:

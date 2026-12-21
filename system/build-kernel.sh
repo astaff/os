@@ -121,8 +121,8 @@ ARCH=arm64 KCONFIG_CONFIG="$KBUILD/.config" bash scripts/kconfig/merge_config.sh
   "$ASAHI_CFG" \
   "$KERNEL_DIR/recipe-loop.config" \
   "$KERNEL_DIR/recipe-aurora-j616c.config" \
-  "$KERNEL_DIR/recipe-aurora-j616c-aop-audio.config" \
-  "$KERNEL_DIR/recipe-nixos.config"
+  "$KERNEL_DIR/recipe-nixos.config" \
+  "$KERNEL_DIR/recipe-aurora-j616c-aop-audio.config"
 make O="$KBUILD" LLVM=1 HOSTCC=cc HOSTCXX=c++ ARCH=arm64 olddefconfig
 
 echo "[build-kernel] verifying critical kernel configs..."
@@ -146,7 +146,12 @@ for req in \
   CONFIG_ZRAM_BACKEND_ZSTD=y; do
   grep -qx "$req" "$KBUILD/.config" || { echo "ERROR: missing required config $req" >&2; exit 1; }
 done
-echo "[build-kernel] all 17 critical configs verified."
+# olddefconfig can silently discard an audio driver when a dependency changes.
+while IFS= read -r req; do
+  [[ "$req" == CONFIG_* ]] || continue
+  grep -Fqx "$req" "$KBUILD/.config" || { echo "ERROR: missing audio config $req" >&2; exit 1; }
+done < "$KERNEL_DIR/recipe-aurora-j616c-aop-audio.config"
+echo "[build-kernel] critical and audio configs verified."
 
 make O="$KBUILD" LLVM=1 HOSTCC=cc HOSTCXX=c++ ARCH=arm64 LOCALVERSION= -j"$JOBS" Image.gz dtbs modules
 

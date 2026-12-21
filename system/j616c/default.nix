@@ -120,8 +120,9 @@ in
   # apple_wdt is built in, so its line is documentation only (so is nvmem-apple-spmi
   # on aurora). Aurora adds modules gravity never built (its asahi.config is mostly
   # =m): of those, the SMC power button/lid (macsmc-input: logind would act on a
-  # lid close, and there is no suspend) and the speaker card (snd-soc-macaudio: no
-  # speaker protection here) stay refused. The SMC battery/charger (macsmc-power)
+  # lid close, and there is no suspend) stays refused. With AOP off, also
+  # refuse modular macaudio. For built-in drivers the audio module excludes
+  # the speaker card in WirePlumber. The SMC battery/charger (macsmc-power)
   # is enabled (reviewed 2026-12-01): it only reads SMC keys at probe (B0AV/CHCE/
   # CHCC/CH0R/BSFC, features CHTE/CH0C/CH0I/CH0J/CHLS/CHWA, BCF0 size) and
   # registers macsmc-battery (capacity, voltage, current, health, charge

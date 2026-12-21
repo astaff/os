@@ -19,8 +19,8 @@
     "recipe-asahi.config",
     "recipe-loop.config",
     "recipe-aurora-j616c.config",
-    "recipe-aurora-j616c-aop-audio.config",
-    "recipe-nixos.config"
+    "recipe-nixos.config",
+    "recipe-aurora-j616c-aop-audio.config"
   ],
   "strict": "recipe-nixos.config",
   "owner": "aurora-silicon",

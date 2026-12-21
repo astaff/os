@@ -1,10 +1,11 @@
 # Protected J616 six-speaker audio using upstream aurora-silicon speakerguardd v2
 # and aurora-speaker-upgrade (sourced from aurora-silicon/nixos-aurora).
-{ config, lib, pkgs, inputs, host, ... }:
+{ lib, pkgs, inputs, host, ... }:
 let
   auroraPkgs = inputs.nixos-aurora.packages.${pkgs.stdenv.hostPlatform.system};
   sgv2 = auroraPkgs.speakerguardd-v2;
-  speakerUpgrade = auroraPkgs.speaker-upgrade;
+  speakerUpgrade = import ./speaker-upgrade.nix auroraPkgs;
+  automatic = host.audioAopAutoProtect or false;
   speakerStack = auroraPkgs.speaker-stack;
   auroraPipewire = auroraPkgs.pipewire;
   auroraAlsaUtils = auroraPkgs.alsa-utils;
@@ -13,6 +14,16 @@ let
   tools = [ auroraAlsaUtils auroraPipewire pkgs.systemd pkgs.util-linux sgv2 ];
   ucmDir = "${auroraUcm}/share/alsa/ucm2";
 in {
+  assertions = [
+    {
+      assertion = sgv2.passthru.dualInterface or false;
+      message = "J616 needs speakerguardd v2 with dual-interface kernel support.";
+    }
+    {
+      assertion = auroraAudio.noSpeakerGraphs or false;
+      message = "The v2 speaker graph must be the only speaker graph in asahi-audio.";
+    }
+  ];
   environment.systemPackages = [
     auroraAlsaUtils
     sgv2
@@ -26,17 +37,12 @@ in {
     package = lib.mkDefault auroraPipewire;
     configPackages = [ auroraAudio ];
     extraLv2Packages = [ sgv2 ];
-    wireplumber = {
-      enable = true;
-      configPackages = [ auroraAudio ];
-    };
+    wireplumber.configPackages = [ auroraAudio ];
   };
 
   environment.variables.ALSA_CONFIG_UCM2 = ucmDir;
   systemd.user.services.pipewire.environment.ALSA_CONFIG_UCM2 = ucmDir;
   systemd.user.services.wireplumber.environment.ALSA_CONFIG_UCM2 = ucmDir;
-  systemd.services.pipewire.environment.ALSA_CONFIG_UCM2 = ucmDir;
-  systemd.services.wireplumber.environment.ALSA_CONFIG_UCM2 = ucmDir;
 
   # Expose /var/lib/os/firmware at the standard Aurora installer vendorfw path
   # so speakerguardd-v2 and aurora-speaker-upgrade find pre-installed
@@ -45,15 +51,13 @@ in {
     "L+ /run/aurora-firmware/vendorfw - - - - /var/lib/os/firmware"
   ];
 
-  boot.initrd.availableKernelModules = [ "snd-seq" ];
-
   # speakersafetyd is replaced by speakerguardd v2.
   systemd.services.speakersafetyd.enable = false;
 
   systemd.packages = [ sgv2 speakerUpgrade ];
 
   systemd.services.speakerguardd-v2 = {
-    wantedBy = lib.optionals (host.audioAopAutoProtect or false) [ "multi-user.target" ];
+    wantedBy = lib.optional automatic "multi-user.target";
     path = tools;
   };
   systemd.services.speakerguardd-v2-provision = {
@@ -65,9 +69,15 @@ in {
   systemd.services.speakerguardd-v2-seat.path = tools;
   systemd.services.speakerguardd-v2-sleep = {
     wantedBy = [ "sleep.target" ];
+    # The wake helper restarts the supervisor. In manual mode run the
+    # sleep/wake pair only if the user had actually started protection.
+    serviceConfig.ExecCondition = lib.mkIf (!automatic)
+      "${pkgs.systemd}/bin/systemctl --quiet is-active speakerguardd-v2.service";
     path = tools;
   };
-  systemd.paths.speakerguardd-v2-seat.wantedBy = [ "multi-user.target" ];
+  systemd.paths.speakerguardd-v2-seat.wantedBy = lib.optional automatic "multi-user.target";
+  # Keep the per-user hooks even in manual mode. They also remove stale
+  # graphs and gate the session helper on a successfully provisioned seat.
   systemd.user.services.speakerguardd-v2-graph = {
     wantedBy = [ "pipewire.service" ];
     path = tools;
@@ -79,7 +89,7 @@ in {
 
   systemd.services.aurora-speaker-upgrade = {
     after = [ "os-firstboot.service" ];
-    wantedBy = lib.optionals (host.audioAopAutoProtect or false) [ "multi-user.target" ];
+    wantedBy = lib.optional automatic "multi-user.target";
     path = tools;
   };
 }

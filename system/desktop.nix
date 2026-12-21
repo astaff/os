@@ -96,21 +96,15 @@ in
   environment.sessionVariables.NIXOS_OZONE_WL = "1"; # native Wayland Chrome/Electron
 
   # ── Desktop plumbing ────────────────────────────────────────────────────
-  security.rtkit.enable = true;
-  services.pipewire = {
-    enable = true;
-    alsa.enable = true;
-    pulse.enable = true;
-    wireplumber = {
-      configPackages = [ wireplumberBluezFix ];
-      extraConfig."51-bluez-dont-restore-off" = {
-        "monitor.bluez.rules" = [
-          {
-            matches = [ { "device.name" = "~bluez_card\\..*"; } ];
-            actions.update-props."session.dont-restore-off-profile" = true;
-          }
-        ];
-      };
+  services.pipewire.wireplumber = {
+    configPackages = [ wireplumberBluezFix ];
+    extraConfig."51-bluez-dont-restore-off" = {
+      "monitor.bluez.rules" = [
+        {
+          matches = [ { "device.name" = "~bluez_card\\..*"; } ];
+          actions.update-props."session.dont-restore-off-profile" = true;
+        }
+      ];
     };
   };
   # m4-max: Bluetooth is BCM4388 over PCIe (hci_bcm4377; controller up in

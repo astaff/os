@@ -255,7 +255,8 @@ esac
 
 # Part 4 build-time verification gates (bootloader, kernel config, AI stack, firmware hygiene)
 log "running Part 4 build-time verification gates"
-python3 - "$SYSTEM" "$STAGE1_PATH" "$BOOT_BIN_PATH" <<'VERIFY_PY'
+python3 - "$SYSTEM" "$STAGE1_PATH" "$BOOT_BIN_PATH" \
+  "$SCRIPT_DIR/j616c/kernel/recipe-aurora-j616c-aop-audio.config" <<'VERIFY_PY'
 import gzip, os, struct, subprocess, sys
 from pathlib import Path
 
@@ -301,7 +302,10 @@ if (system_dir / "kernel").exists():
     kraw = gzip.decompress(kbytes) if kbytes[:2] == b"\x1f\x8b" else kbytes
     assert b"71F140DC-F18D-31B3-9772-537A5CC8400D" in kraw, "toplevel kernel Image missing 27.2.1 DCP UUID!"
 if kcfg is not None:
+    audio = Path(sys.argv[4]).read_text().splitlines()
+    settings = set(kcfg.splitlines())
     for req in (
+        *(line for line in audio if line.startswith("CONFIG_")),
         "CONFIG_ARM64_CTXR_EXECMEM=y",
         "CONFIG_BRCMFMAC=m",
         "CONFIG_BT_HCIBCM4377=m",
@@ -319,7 +323,7 @@ if kcfg is not None:
         "CONFIG_ZRAM=m",
         "CONFIG_ZRAM_BACKEND_ZSTD=y",
     ):
-        assert req in kcfg, f"kernel config missing {req}!"
+        assert req in settings, f"kernel config missing {req}!"
 
 # 4. Firmware hygiene assertions (no proprietary Apple blobs in NixOS firmware tree; firmware_class.path intact)
 fw_conf = system_dir / "etc/modprobe.d/firmware.conf"
@@ -327,7 +331,8 @@ if fw_conf.exists():
     assert "path=/var/lib/os/firmware" in fw_conf.read_text(), "modprobe.d/firmware.conf clobbers /var/lib/os/firmware!"
 fw_dir = system_dir / "firmware"
 if fw_dir.exists():
-    for root, _, files in os.walk(fw_dir):
+    for root, dirs, files in os.walk(fw_dir):
+        assert "audio-tuning" not in dirs, f"Per-unit speaker tuning in store firmware: {root}"
         for fn in files:
             assert not fn.startswith(("brcmfmac4388", "brcmbt4388", "isp_2224", "mesacal-", "msrk-")), f"Proprietary Apple blob in store firmware: {fn}"
 
@@ -370,6 +375,7 @@ tar -C "$SCRIPT_DIR" \
   --exclude='./j616c/firmware' \
   --exclude='./j616c/sep-firmware' \
   --exclude='./j616c/isp_2224_01XX.dat' \
+  --exclude='audio-tuning' \
   --exclude='./oobe/target' \
   --exclude='*/__pycache__' \
   -cf - . | tar -C "$ST/etc/nixos" -xf -
