@@ -30,6 +30,13 @@ def headset(name):
     return None
 
 
+def hex_monitor(name):
+    # Hex numbers its per-target monitors. Other clients may share a prefix.
+    name = name.lower()
+    suffix = name.removeprefix(MONITOR + "-")
+    return name == MONITOR or (suffix != name and suffix.isascii() and suffix.isdigit())
+
+
 class Graph:
     def __init__(self, objects):
         self.nodes = {}
@@ -114,7 +121,7 @@ class Graph:
         field = "app" if kind == "app" else "name"
         for src, dst in self.links:
             if (src in self.nodes and dst in self.nodes
-                    and self.nodes[dst]["name"].startswith(MONITOR)
+                    and hex_monitor(self.nodes[dst]["name"])
                     and self.nodes[src][field] != target):
                 result["issues"].append(f"Hex system track differs from selected {kind}")
                 break
@@ -126,7 +133,7 @@ class Graph:
         links = sorted({(self.nodes[a]["name"], self.nodes[b]["name"])
                         for a, b in self.links if a in self.nodes and b in self.nodes})
         physical = [a for a, b in links if b == CAPTURE]
-        monitors = [a for a, b in links if b.startswith(MONITOR)]
+        monitors = [a for a, b in links if hex_monitor(b)]
         issues = []
         recording = []
         for key, stream in self.nodes.items():
@@ -135,7 +142,7 @@ class Graph:
                 continue
             peers = sorted({self.nodes[a]["name"] for a, b in self.links
                             if b == key and a in self.nodes})
-            if name.startswith(MONITOR):
+            if hex_monitor(name):
                 if not peers or stream["state"] != "running":
                     issues.append(f"{name} has no running feed")
                 continue
@@ -278,9 +285,28 @@ def show(result):
             print(" !", issue)
     else:
         print("Hex meeting", result["status"])
+        offset = result.get("microphone_start_offset_us")
+        if offset is not None:
+            print(f"First microphone packet relative to system audio  {offset / 1000:+.1f} ms")
         for track in ("microphone", "system"):
             row = result[track]
-            print(track, json.dumps(row, ensure_ascii=False))
+            print(track.capitalize())
+            if "frames" in row:
+                print(f"  {row['duration_ms'] / 1000:.3f} s at {row['rate']} Hz"
+                      f"   {row['dropped_packets']} dropped packets"
+                      f"   {row['invalid_samples']} invalid samples")
+                if row["all_zero"]:
+                    print(f" ! All {row['scanned_ms']} ms scanned are silent")
+                if row["longest_zero_ms"]:
+                    print(f"  Longest digital silence  {row['longest_zero_ms']} ms"
+                          f" at {row['longest_zero_start_ms'] / 1000:.3f} s")
+            if row.get("reported_gaps"):
+                print(" ! Reported gaps", json.dumps(row["reported_gaps"]))
+            if row.get("stalled_ms"):
+                print(f" ! No new frames for {row['stalled_ms']} ms")
+            for key in ("warning", "error"):
+                if row.get(key):
+                    print(" !", row[key])
 
 
 def main():

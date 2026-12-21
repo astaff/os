@@ -118,6 +118,16 @@ def expect_sound(path, *, muted=False):
                          f"offset={offset}, muted={muted}, graph={graph}")
 
 
+def headset_mic(start):
+    # Mirror WirePlumber's public loopback. Only the internal SCO
+    # transport comes and goes when switching between profiles.
+    return start("pw-loopback", "-c", "1", "-m", "[ MONO ]", "-C", INTERNAL,
+                 "-i", f'node.name="{BT_CAPTURE}" media.class=Stream/Input/Audio/Internal '
+                 "bluez5.loopback=true node.passive=true node.dont-fallback=true node.linger=true",
+                 "-o", f'node.name="{SCO}" media.class=Audio/Source node.virtual=false '
+                 "device.id=424242 bluez5.loopback=true priority.session=2010")
+
+
 def exercise(start, tmp, session):
     tone = tmp / "tone.raw"
     tone.write_bytes(b"".join(struct.pack("<h", int(1000 * math.sin(i / 9)))
@@ -132,15 +142,6 @@ def exercise(start, tmp, session):
                   "-P", f'{{ node.name="{name}" media.class={media} {extra} }}', str(tone))
         else:
             sink(name, extra)
-
-    def headset_mic():
-        # Mirror WirePlumber's public loopback. Only the internal SCO
-        # transport comes and goes when switching between profiles.
-        return start("pw-loopback", "-c", "1", "-m", "[ MONO ]", "-C", INTERNAL,
-                     "-i", f'node.name="{BT_CAPTURE}" media.class=Stream/Input/Audio/Internal '
-                     "bluez5.loopback=true node.passive=true node.dont-fallback=true node.linger=true",
-                     "-o", f'node.name="{SCO}" media.class=Audio/Source node.virtual=false '
-                     "device.id=424242 bluez5.loopback=true priority.session=2010")
 
     def transport():
         device(INTERNAL, True, "bluez5.loopback=false api.bluez5.internal=true")
@@ -230,7 +231,7 @@ def exercise(start, tmp, session):
         f'{{ factory.name=audiotestsrc node.name="{USB}" media.class=Audio/Source '
         "audio.position=[ MONO ] object.linger=true device.api=alsa device.bus=usb }")
     device(BT + ".1", extra="priority.session=1010")
-    headset = headset_mic()
+    headset = headset_mic(start)
     device(OTHER + ".1")
     device("bluez_input.00:00:00:00:00:02", True, "bluez5.loopback=true priority.session=2210")
     run(*CLI, "output", BT + ".1")
@@ -299,7 +300,7 @@ def exercise(start, tmp, session):
         assert Graph().outputs("pulse-call") == {"os.private"}
         assert run("pactl", "get-default-sink").strip() == "os.private"
         device(BT + ".1")
-        headset = headset_mic()
+        headset = headset_mic(start)
         wait(lambda g: g.outputs() == g.outputs("pulse-call") == {BT + ".1"} and SCO in g.nodes,
              "same headset returns during a recording")
         expect_sound(tmp / "system.raw")

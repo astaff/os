@@ -99,6 +99,12 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("wrong-microphone is not linked to the default microphone", summary["issues"])
         self.assertIn(audio.MONITOR + "-2 has no running feed", summary["issues"])
 
+    def test_exact_monitor_names(self):
+        for suffix in ("", "-12"):
+            self.assertTrue(audio.hex_monitor(audio.MONITOR + suffix))
+        for suffix in ("-", "-1wrong", "-another-app", "x", "-٣"):
+            self.assertFalse(audio.hex_monitor(audio.MONITOR + suffix))
+
     def test_bluetooth_loopback_is_not_proof_of_transport(self):
         self.nodes[3]["info"]["props"].update({"node.link-group": "bluetooth", "device.id": "8"})
         self.nodes.extend([

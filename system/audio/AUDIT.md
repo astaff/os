@@ -70,11 +70,13 @@ on a cold cache. Run it in the normal Nix build sandbox.
 nix build --no-link -L "path:$PWD/system#audio-hex-recording-test"
 ```
 
-This starts the pinned Hex on Xvfb with Parakeet v3 and Silero. Three
-synthesized phrases distinguish USB, internal and remote audio. The test
-dictates, checks mic release, records a meeting, disconnects USB and the
-headset, restores playback, follows both WAV tracks live and transcribes
-each separately. Only a success marker enters the test output.
+This starts the pinned Hex on Xvfb with Parakeet v3 and Silero. Four
+synthesized phrases distinguish Bluetooth, USB, internal and remote audio.
+The test dictates on USB, verifies idle release, and starts a headset
+meeting. It checks the duplex request, removes the headset transport,
+then USB, and restores the headset during internal capture. It follows
+both WAV tracks live and transcribes each separately. Only a success
+marker enters the test output.
 
 To verify a complete system after building the kernel, use an absolute
 `path:` reference so Nix can see the local `host.json` and

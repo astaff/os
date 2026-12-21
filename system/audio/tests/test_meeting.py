@@ -35,6 +35,7 @@ class MeetingTest(unittest.TestCase):
         (self.directory / "manifest.json").write_text(json.dumps(self.doc))
 
     def test_independent_tracks(self):
+        self.doc["system"] = {"first_arrival_us": 31000}
         self.doc["microphone"] = {"gaps": [{"start_ms": 4000, "duration_ms": 2000}],
                                   "dropped_packets": 2, "warning": "digital_silence",
                                   "first_arrival_us": 63000}
@@ -49,12 +50,23 @@ class MeetingTest(unittest.TestCase):
         self.assertEqual(mic["zero_ms"], 2500)
         self.assertEqual(mic["reported_gaps"], self.doc["microphone"]["gaps"])
         self.assertEqual(mic["first_arrival_us"], 63000)
+        self.assertEqual(result["microphone_start_offset_us"], 32000)
         self.assertEqual(mic["dropped_packets"], 2)
         self.assertEqual(mic["warning"], "digital_silence")
         self.assertEqual(system["invalid_samples"], 2)
         self.assertEqual(system["reported_gaps"], [])
         self.assertIsNone(system["longest_zero_start_ms"])
         self.assertNotIn("private meeting", str(result))
+
+    def test_first_packet_offset_without_packet_loss(self):
+        for mic, remote, expected in ((12000, 18000, -6000), (0, 0, 0),
+                                      (None, 2, None), ("missing", 10, None)):
+            with self.subTest(mic=mic, remote=remote):
+                self.doc["microphone"]["first_arrival_us"] = mic
+                self.doc["system"]["first_arrival_us"] = remote
+                self.save()
+                result = meeting.report(self.directory)
+                self.assertEqual(result.get("microphone_start_offset_us"), expected)
 
     def test_live_header_lag_bounded_tail_and_stall(self):
         self.doc["status"] = "recording"

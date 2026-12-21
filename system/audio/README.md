@@ -111,8 +111,10 @@ os-audio --json --meeting /path/to/meeting-directory
 - With `--meeting` the tool reads the local Hex manifest, `microphone.wav`
   and `system.wav`. It reports each track independently, including first
   arrival, dropped packets, reported gaps, invalid samples, and the longest
-  exact-zero interval and its offset. An intentional mute or pause can
-  also produce zeros. Silence never triggers a device change.
+  exact-zero interval and its offset. A positive first-packet offset means
+  the microphone started later than system audio. This can happen with
+  zero reported gaps. An intentional mute or pause can also produce zeros.
+  Silence never triggers a device change.
 - While recording, the scanner examines the last three seconds and reports
   a stalled track if its frame count stops increasing for three seconds.
   Watch follows one meeting through capture. Without `--watch`, `latest`

@@ -129,4 +129,9 @@ def report(directory, progress=None):
                     row["stalled_ms"] = int((now - since) * 1000)
         except (OSError, ValueError) as exc:
             row["error"] = str(exc)
+    # Both arrivals use Hex's meeting clock. A relative start delay can be
+    # visible even when the gap counter (between successive packets) is zero.
+    mic, remote = (result[t].get("first_arrival_us") for t in ("microphone", "system"))
+    if all(type(t) is int and 0 <= t < 2**64 for t in (mic, remote)):
+        result["microphone_start_offset_us"] = mic - remote
     return result
