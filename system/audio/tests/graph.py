@@ -21,6 +21,7 @@ INTERNAL = "bluez_input.00_00_00_00_00_01.0"
 BT_CAPTURE = "bluez_capture_internal.00:00:00:00:00:01"
 OTHER = "bluez_output.00_00_00_00_00_02"
 SPEAKER = "sgv2.voicing.j616"
+JACK = "alsa_output.platform-sound-jack.HiFi__Headphones__sink"
 CLI = ([os.environ["OS_AUDIO"]] if "OS_AUDIO" in os.environ else
        [sys.executable, "-B", str(HERE / "tools/os_audio.py")])
 
@@ -339,6 +340,20 @@ def exercise(start, tmp, session):
              "reopened call held after clearing defaults and restarting WirePlumber")
         extra.terminate()
         extra.wait(timeout=2)
+        device(JACK, extra="priority.session=1100")
+        wait(lambda g: JACK in g.nodes and g.outputs() == {"os.private"},
+             "jack arrival alone keeps playback private")
+        select(JACK)
+        wait(lambda g: g.outputs() == g.outputs("pulse-call") == {JACK} and g.inputs() == {USB},
+             "explicit wired output keeps the working mic")
+        remove(JACK)
+        wait(lambda g: g.outputs() == g.outputs("pulse-call") == {"os.private"},
+             "wired headset unplugged")
+        device(JACK, extra="priority.session=1100")
+        wait(lambda g: g.outputs() == g.outputs("pulse-call") == {JACK},
+             "wired headset returned")
+        remove(JACK)
+        wait(lambda g: g.outputs() == {"os.private"}, "wired hold before selecting speakers")
         trace.terminate()
         trace.wait(timeout=2)
         links = (tmp / "links").read_text()

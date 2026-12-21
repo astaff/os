@@ -18,7 +18,7 @@ All 4 upstream components are pinned by exact commit SHA and NAR hash via pure `
 | **Local LLM** | `astaff/llama.cpp` PR #3 (`agx/qwen4-m4-max`, bare-metal AGX3 compute) | `system/llama-cpp-source.nix` |
 
 - **Desktop** runs `niri` (Wayland), `DankMaterialShell` (`llmQuota`, `ramUsage`, `sysTemp`, battery indicator) and `ghostty`.
-- **[Audio and dictation](system/audio/README.md)** use PipeWire and WirePlumber. `os-audio` selects a desk or headset mic and keeps playback private on Bluetooth loss. Hex is optional. Aurora's `speakerguardd v2` protects the six speakers.
+- **[Audio and dictation](system/audio/README.md)** use PipeWire and WirePlumber. `os-audio` selects a desk or headset mic and keeps playback private on Bluetooth or headphone jack loss. Hex is optional. Aurora's `speakerguardd v2` protects the six speakers.
 - **M4 Max AGX3 Tunings** (`system/j616c/daily.nix`): `85%` GPU memory ceiling (`~52.9 GiB` on 64 GiB M4 Max), SMC `performance` platform profile, and P-core (`0,5-9`) affinity for the `28a600000.mailbox-recv` GPU completion IRQ.
 - **Local AI**: `qwen4-server.service` serving **Qwen4-35B-A3B Q8_0** (`128K` ctx, `Q8_0` KV cache, `MTP-Q8_0` `dmax=1`, AGX0-offloaded `mmproj-Q8_0` vision, lazy-mmap CPU tensors, `--cache-ram 0`) at `http://127.0.0.1:8080/v1` (peaking at **108.1 tok/s** on SpecBench), with automatic fallback to `qwen-server.service` (Inkling-2-Mini) when Qwen4 weights are absent.
 - **Apple firmware stays outside git.** Installation stages firmware under `/var/lib/os/firmware`. Speaker tuning combines this Mac's calibration with data from a pinned Apple restore image. See the [collection and first-boot notes](system/audio/README.md#protected-speakers).

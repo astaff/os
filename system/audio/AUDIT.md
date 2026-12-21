@@ -53,7 +53,7 @@ nix build --no-link -L "path:$PWD/system#checks.aarch64-linux.audio"
   devices and wired jack with WirePlumber's matcher. It exercises native,
   Pulse and ALSA capture, mute at the sample level, hotplug, two consecutive
   headset profile requests, transport loss, real per-app capture, desktop
-  and app-specific playback holds, and manager restarts. It traces link
+  and app-specific playback holds, wired jack loss, and manager restarts. It traces link
   events to catch transient speaker routes that snapshots would miss.
 - `audio-hex` uses the release CLI in a temporary profile. It verifies
   initial settings and Ask policy, preserves an edited file byte for byte,

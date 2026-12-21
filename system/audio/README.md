@@ -30,7 +30,7 @@ opened in advance and there is no rolling audio buffer.
 | No recorder | One preferred input can be linked but remains idle | Normal desktop selection |
 | USB mic lost | Use the processed array if present | Unchanged |
 | Headset mic lost in headset mode | Try USB, then the array | Unchanged while the output exists |
-| Bluetooth output lost | Continue on the current working input | Hold on **Private Playback (silent)** |
+| Bluetooth or built-in headphone output lost | Continue on the current working input | Hold on **Private Playback (silent)** |
 | Same headset returns | Keep a working mic until capture ends | Resume on that headset |
 | No eligible input | Keep the virtual source, with no physical feed | Independent of input |
 
@@ -44,8 +44,11 @@ Select the wired mic or headphones explicitly in the desktop and check the
 active output before playing audio. Use `os-audio desk` to return to
 automatic input.
 
-Bluetooth loss holds all playback following that output, including music.
-Other headsets, HDMI and speakers cannot take over just because they appear.
+Loss of Bluetooth or the Mac's wired headphone output holds all playback
+following that output, including music. Bluetooth resumes by device address.
+Analog headphones resume by port because the jack cannot identify which
+pair was plugged in. USB sound cards and display outputs keep their normal
+fallback behavior. Other outputs cannot take over a hold by appearing.
 Choose another output in the desktop or use `os-audio output SINK`. Use the
 command to release a held app even when that sink is already the desktop
 default. The silent sink keeps the app clock moving. **An authorized meeting

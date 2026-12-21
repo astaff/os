@@ -33,6 +33,11 @@ end
 -- the sink and codec-specific nodes use underscores and a profile suffix.
 local function headset (name)
   if type (name) ~= "string" then return end
+  -- The J616 has a dedicated AppleJack card. Its UCM headphone sink has
+  -- no speaker route and identifies the port across removal and re-plug.
+  if name:match ("^alsa_output%.platform%-sound.*HiFi__Headphones__sink$") then
+    return name
+  end
   local address = name:match ("^bluez_output%.([^%.]+)") or name:match ("^bluez_input%.([^%.]+)")
   if address then return address:gsub (":", "_"):upper () end
 end
@@ -319,7 +324,8 @@ SimpleEventHook {
     for item in om:iterate { type = "SiLinkable", Constraint { "media.class", "=", "Audio/Sink" } } do
       local name = item.properties ["node.name"]
       if name == hold then fallback = item end
-      if headset (name) == wanted and linking.canLink (props, item) then
+      if headset (name) == wanted and linking.canLink (props, item)
+          and linking.haveAvailableRoutes (item:get_associated_proxy ("node").properties) then
         fallback = item
         break
       end
