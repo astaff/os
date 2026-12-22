@@ -56,8 +56,9 @@ nix build --no-link -L "path:$PWD/system#checks.aarch64-linux.audio"
   and app-specific playback holds, wired jack loss, and manager restarts. It traces link
   events to catch transient speaker routes that snapshots would miss.
 - `audio-hex` uses the release CLI in a temporary profile. It verifies
-  initial settings and Ask policy, preserves an edited file byte for byte,
-  and exercises explicit settings changes.
+  the initial Ask policy and automatic-stop default, preserves an edited
+  file byte for byte and checks that changing capture sources preserves
+  the user's recording decisions.
 - `speaker-upgrade` runs the pinned upstream suite and tests the macOS
   staging and Linux acquisition paths with synthetic hardware, DSP and
   restore-image data. A damaged file, identity mismatch or malformed
@@ -74,9 +75,12 @@ This starts the pinned Hex on Xvfb with Parakeet v3 and Silero. Four
 synthesized phrases distinguish Bluetooth, USB, internal and remote audio.
 The test dictates on USB, verifies idle release, and starts a headset
 meeting. It checks the duplex request, removes the headset transport,
-then USB, and restores the headset during internal capture. It follows
-both WAV tracks live and transcribes each separately. Only a success
-marker enters the test output.
+then USB, and restores the headset during internal capture. It checks the
+same recording ID after each change, stops only that ID and verifies a
+single manifest. It follows both WAV tracks live and transcribes each
+separately. Only a success marker enters the test output. This test starts
+the meeting explicitly. A stable ID cannot establish gapless audio or
+correct automatic call detection.
 
 To verify a complete system after building the kernel, use an absolute
 `path:` reference so Nix can see the local `host.json` and

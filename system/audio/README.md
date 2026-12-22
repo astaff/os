@@ -69,12 +69,15 @@ files inherit missing keys from [the flake](../flake.nix).
 | `audioRouting` | `true` | Install the automatic microphone and private output policy with AOP. |
 | `hex` | `false` | Install [Hex 3.9.1](https://github.com/anomalyco/hex/releases/tag/v3.9.1) for the configured Home Manager user. |
 
-With `hex` enabled, the graphical session starts Hex and its model service
-downloads the selected model if missing. A **new** profile starts with
+The routing and privacy features work independently of Hex. Turn on `hex`
+for local dictation and meeting capture. It shares the OS package set.
+The graphical session starts Hex and its model service downloads the
+selected model if missing. A **new** profile starts with
 Parakeet v3, automatic language selection, Shift paste, system-default input,
 release while idle, Bluetooth mics allowed, meetings enabled with Hex's
-**Ask** policy, and [Choose meeting audio](https://anoma.ly/hex/labs/)
-enabled. **Ctrl+Shift+Space** toggles dictation and **Alt+Shift+V** pastes
+**Ask** policy, automatic stopping off, and
+[Choose meeting audio](https://anoma.ly/hex/labs/) enabled.
+**Ctrl+Shift+Space** toggles dictation and **Alt+Shift+V** pastes
 the last dictation.
 
 Activation leaves an existing settings file alone. To opt an existing
@@ -91,6 +94,14 @@ produces. A browser can mix several tabs under one identifier.
 `os-audio hex all` explicitly selects all output monitors, including
 unrelated sounds. This is also Hex's initial choice until you pick an app.
 None of these commands starts a recording.
+
+Hex decides when a meeting starts and stops. Its Linux
+[call detector](https://github.com/anomalyco/hex/blob/v3.9.1/src/meeting/detection/detector.rs#L431-L485)
+can recognize an app from microphone activity alone. Even with the global
+**Always record** setting, an unidentified browser page can still prompt.
+Check the recording indicator when joining and leaving. If you mute inside
+the call app, Hex can still hear its own mic input. Use the system input
+mute when both should be silent and check for app-specific mic overrides.
 
 ## Inspecting a problem
 

@@ -55,7 +55,17 @@ def exercise(start, tmp, session):
     run(*CLI, "headset")
     wait(lambda g: g.inputs() == {SCO} and not g.running(SCO) and not g.running(USB),
          "idle Bluetooth selection keeps mics closed")
-    print(run("hex", "meetings", "record", timeout=15))
+    # A successful CLI exit can also mean the request is still pending.
+    # Require a confirmed ID and only ever stop this test's meeting.
+    reply = json.loads(run("hex", "meetings", "record", "--json", timeout=15))
+    meeting_id = reply.get("id")
+    assert meeting_id, "Hex did not confirm the recording"
+
+    def same_meeting():
+        current = json.loads(run("hex", "status", "--json"))["meeting"]
+        assert current["state"] == "recording" and current.get("id") == meeting_id, current
+
+    same_meeting()
     wait(lambda g: g.meta.get("test.profile") == "autoswitch-bluez-headset-profile" and
          g.running(SCO) and not g.running(USB) and not g.running(BUILTIN),
          "Hex capture requests duplex only on the selected headset")
@@ -76,12 +86,14 @@ def exercise(start, tmp, session):
     remove(INTERNAL)
     wait(lambda g: g.outputs() == {"os.private"} and g.inputs() == {USB} and g.running(USB)
          and not g.running(SCO) and not g.running(BUILTIN), "cold fallback to USB, playback held")
+    same_meeting()
     headset.terminate()
     headset.wait(timeout=2)
     time.sleep(5)
     remove(USB)
     wait(lambda g: g.outputs() == {"os.private"} and g.running(BUILTIN),
          "second loss switches to internal mic")
+    same_meeting()
     time.sleep(2)
     sink(BT + ".2")
     headset_mic(start)
@@ -89,7 +101,9 @@ def exercise(start, tmp, session):
          SCO in g.nodes and not g.running(SCO), "only playback returns to the headset")
     time.sleep(3)
     assert player.poll() is None
-    print(run("hex", "meetings", "stop", timeout=15))
+    same_meeting()
+    print("ok same Hex meeting through both losses and playback recovery", flush=True)
+    print(run("hex", "meetings", "stop", "--id", meeting_id, timeout=15))
     assert watcher.wait(timeout=10) == 0
     observations = [json.loads(line) for line in (tmp / "watch").read_text().splitlines()]
     active = [r for r in observations if r["status"] == "recording"]
@@ -115,7 +129,8 @@ def exercise(start, tmp, session):
     run("hex", "quit", timeout=15)
     service.wait(timeout=15)
     root = Path(os.environ["HEX_APPLICATION_SUPPORT_DIR"]) / "meetings"
-    directory = next(root.glob("*/manifest.json")).parent
+    directory = root / meeting_id
+    assert list(root.glob("*/manifest.json")) == [directory / "manifest.json"]
     mic = run("hex", "transcribe", directory / "microphone.wav", timeout=60).lower()
     call = run("hex", "transcribe", directory / "system.wav", timeout=60).lower()
     print("microphone:", mic)

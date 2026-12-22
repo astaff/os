@@ -11,7 +11,11 @@
       url = "github:numtide/llm-agents.nix/ca2e9d5f14679c3fce79fa812c1cbd3a6d2ba745";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    hex.url = "github:anomalyco/hex/26e54a836bad1398b825bccd436b67eb573004b5";
+    hex = {
+      url = "github:anomalyco/hex/26e54a836bad1398b825bccd436b67eb573004b5";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
+    };
     nixos-aurora.url = "github:aurora-silicon/nixos-aurora";
   };
 
