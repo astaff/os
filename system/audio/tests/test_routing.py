@@ -105,6 +105,27 @@ class RoutingTest(unittest.TestCase):
         for suffix in ("-", "-1wrong", "-another-app", "x", "-٣"):
             self.assertFalse(audio.hex_monitor(audio.MONITOR + suffix))
 
+    def test_active_mics_resolve_the_automatic_route(self):
+        streams = self.nodes + [
+            node(6, audio.CAPTURE, "Stream/Input/Audio"), link(4, 6),
+            node(7, "hex", "Stream/Input/Audio"), link(1, 7),
+            node(8, "browser", "Stream/Input/Audio"),
+            node(9, "sgv2.mic.j616", "Audio/Source"),
+            node(10, "monitor", "Stream/Input/Audio", **{"stream.capture.sink": True}),
+            link(9, 10),
+        ]
+
+        def multiple(*extra):
+            result = audio.Graph(streams + list(extra)).summary()
+            return any("multiple microphone paths" in issue for issue in result["issues"])
+
+        paused = link(9, 8)
+        paused["info"]["state"] = "paused"
+        self.assertFalse(multiple(paused))
+        self.assertFalse(multiple(link(1, 8)))
+        self.assertFalse(multiple(link(4, 8)))  # Same mic, direct path.
+        self.assertTrue(multiple(link(9, 8)))
+
     def test_bluetooth_loopback_is_not_proof_of_transport(self):
         self.nodes[3]["info"]["props"].update({"node.link-group": "bluetooth", "device.id": "8"})
         self.nodes.extend([

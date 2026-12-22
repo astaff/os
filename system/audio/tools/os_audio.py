@@ -42,6 +42,7 @@ class Graph:
         self.nodes = {}
         self.meta = {}
         self.links = []
+        self.active_links = set()
         # Match Hex's Linux app identifier, including client properties
         # omitted from the stream. One application can own several streams.
         clients = {str(item["id"]): (item.get("info") or {}).get("props", {})
@@ -75,7 +76,10 @@ class Graph:
                 self.meta.update({p["key"]: p.get("value") for p in item.get("metadata", [])
                                   if p.get("subject") == 0})
             elif kind == "Link" and info and info.get("state") != "error":
-                self.links.append((info["output-node-id"], info["input-node-id"]))
+                edge = info["output-node-id"], info["input-node-id"]
+                self.links.append(edge)
+                if info.get("state") == "active":
+                    self.active_links.add(edge)
 
     def default(self, role, configured=False):
         key = "default.configured.audio." if configured else "default.audio."
@@ -126,6 +130,20 @@ class Graph:
                 result["issues"].append(f"Hex system track differs from selected {kind}")
                 break
 
+    def active_sources(self, consumers):
+        # An app override and a recorder following the default can open two
+        # inputs. Resolve the passive loopback before comparing active links.
+        # A device can remain running on a shared clock with no consumer.
+        def feeds(targets):
+            return {a for a, b in self.active_links if b in targets and a in self.nodes
+                    and self.nodes[a]["class"] == "Audio/Source"}
+
+        inputs = feeds(consumers)
+        direct = {a for a in inputs if self.nodes[a]["name"] != MIC}
+        if inputs != direct:
+            direct.update(feeds({i for i, n in self.nodes.items() if n["name"] == CAPTURE}))
+        return direct
+
     def summary(self):
         source, sink = self.default("source"), self.default("sink")
         selection = self.meta.get("os.audio.mode")
@@ -136,6 +154,7 @@ class Graph:
         monitors = [a for a, b in links if hex_monitor(b)]
         issues = []
         recording = []
+        consumers = set()
         for key, stream in self.nodes.items():
             name = stream["name"]
             if stream["class"] != "Stream/Input/Audio" or stream["internal"] or name == CAPTURE:
@@ -150,8 +169,12 @@ class Graph:
                 continue
             app = stream["app"] or name
             recording.append({"app": app, "sources": peers, "state": stream["state"]})
+            if stream["state"] == "running":
+                consumers.add(key)
             if not peers or (stream["state"] == "running" and peers != [source]):
                 issues.append(f"{app} is not linked to the default microphone")
+        if len(self.active_sources(consumers)) > 1:
+            issues.append("multiple microphone paths are active. Check app input overrides")
         if MIC not in self.devices("Source"):
             issues.append("Automatic Microphone is unavailable")
         elif source != MIC:

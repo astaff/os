@@ -261,6 +261,17 @@ def exercise(start, tmp, session):
         wait(lambda g: g.meta.get("test.profile") == "autoswitch-bluez-headset-profile",
              "WirePlumber requests duplex through the loopback")
         transport()
+        # A client bypassing the shared source can open another microphone.
+        other = start("pw-record", "--raw", "--channels", "1", "--target", USB,
+                      "-P", "{ node.name=pinned-mic }", "-", stdout=subprocess.DEVNULL)
+        wait(lambda g: (USB, "pinned-mic") in g.links and g.running(USB) and
+             any("multiple microphone paths" in issue for issue in status()["issues"]),
+             "warn about an independent mic while the automatic mic is in use")
+        other.terminate()
+        other.wait(timeout=2)
+        wait(lambda g: "pinned-mic" not in g.nodes and not g.running(USB),
+             "the app released its own microphone")
+        assert not any("multiple microphone paths" in issue for issue in status()["issues"])
         recorder.terminate()
         recorder.wait(timeout=2)
         wait(lambda g: g.meta.get("test.profile") == "autoswitch-bluez-a2dp-profile",

@@ -103,6 +103,12 @@ Check the recording indicator when joining and leaving. If you mute inside
 the call app, Hex can still hear its own mic input. Use the system input
 mute when both should be silent and check for app-specific mic overrides.
 
+**Keep one microphone in use.** The automatic route only opens one input.
+If a call app pins a different device while Hex follows the default, both
+can be open. Choosing an app in Hex selects its playback only. Check
+`os-audio status` for multiple active microphone paths. Set both clients
+to the system default and choose the mic once on the desktop.
+
 ## Inspecting a problem
 
 ```sh
