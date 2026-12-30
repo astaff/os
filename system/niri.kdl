@@ -2,7 +2,7 @@
 //
 // Key scheme (see mac-keys.nix for the app-level Cmd/Opt/Ctrl translation):
 //   Cmd (Super)      macOS system shortcuts: Space, Tab, `, Q, Shift+Q, Ctrl+Q
-//   Ctrl             Spaces: Ctrl+←/→ switch, Ctrl+↑ Mission Control (via xremap)
+//   Ctrl             Spaces: Ctrl+←/→ switch, Ctrl+↑ Mission Control (via xremap), Ctrl+Space layout switch
 //   Ctrl+Opt (Alt)   tiling, Rectangle-style. Ctrl+Opt+/ lists every bind.
 
 input {
@@ -61,6 +61,7 @@ window-rule {
 binds {
     // ── macOS system shortcuts ────────────────────────────────────────────
     Super+Space hotkey-overlay-title="Spotlight: DMS launcher" { spawn "dms" "ipc" "call" "spotlight" "toggle"; }
+    Ctrl+Space repeat=false hotkey-overlay-title="Switch keyboard layout" { switch-layout "next"; }
     Super+Q repeat=false hotkey-overlay-title="Quit (close window)" { close-window; }
     Super+Ctrl+Q hotkey-overlay-title="Lock screen" { spawn "swaylock" "-f"; }
     // m4-max: no "quit" binds: when niri exits the panel is powered down, which

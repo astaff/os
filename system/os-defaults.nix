@@ -36,6 +36,7 @@ let
       mango = { cursorHideTimeout = 0; };
     };
     notificationHistoryEnabled = false;
+    keyboardLayoutNameCompactMode = true;
     osdPowerProfileEnabled = true;
     customPowerActionLock = "${lib.getExe pkgs.swaylock} -f";
     barConfigs = [
@@ -50,6 +51,7 @@ let
         centerWidgets = [ ];
         rightWidgets = [
           "systemTray"
+          "keyboard_layout_name"
           "camOverlay"
           "sysDash"
           "weather"
