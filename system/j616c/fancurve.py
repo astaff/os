@@ -196,9 +196,6 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     last_resync = None
     resync_count = 0
     refresh_s = lease_refresh_interval()
-    for label, fan in fans.items():
-        if (read_attr(fan, 'target') or 0) > 0:
-            write_target(fan, 0)
 
     state.update(
         ok=True,
@@ -242,12 +239,13 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 del state['curve_writes'][:-120]
 
             # Detect silent SMC override / lost manual lock (e.g. after a failed
-            # kernel relock or suspend/resume) and force a clean 0 -> target reset.
+            # kernel relock or suspend/resume) when actual target drops below our
+            # requested target (ignoring upward SMC floor clamps) and force a reset.
             actual_targets = {label: read_attr(f, 'target') for label, f in fans.items()}
             drifted = any(
                 current[label] > 0
                 and actual_targets[label] is not None
-                and abs(actual_targets[label] - current[label]) > TARGET_DRIFT_RPM
+                and actual_targets[label] < current[label] - TARGET_DRIFT_RPM
                 for label in fans
             )
             if drifted:
@@ -282,7 +280,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     finally:
         handback = {}
         for label, fan in fans.items():
-            if current.get(label, 0) > 0 or (read_attr(fan, 'target') or 0) > 0:
+            if current.get(label, 0) > 0:
                 handback[label] = write_target(fan, 0)
                 current[label] = 0
         state.update(

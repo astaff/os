@@ -14,6 +14,10 @@
     "w- /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled - - - - always"
     "w- /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 2047"
     "w- /sys/module/pcie_aspm/parameters/policy - - - - powersupersave"
+    # Seed initial state.ini on fresh installs so power-profiles-daemon starts
+    # directly in High Power (`performance`) on `platform_profile` without dipping to balanced.
+    "d /var/lib/power-profiles-daemon 0755 root root -"
+    "f /var/lib/power-profiles-daemon/state.ini 0644 root root - [State]\\nCpuDriver=placeholder\\nPlatformDriver=platform_profile\\nProfile=performance\\n"
   ];
 
   services.udev.extraRules = ''
@@ -64,10 +68,12 @@
     };
   };
 
-  # Default power-profiles-daemon (Type=dbus, After=multi-user.target) to performance
-  # once it acquires org.freedesktop.UPower.PowerProfiles without creating a target cycle.
+  # Default power-profiles-daemon (Type=dbus, After=multi-user.target, PrivateUsers=yes)
+  # to performance once it acquires org.freedesktop.UPower.PowerProfiles.
+  # `+` runs powerprofilesctl with real host root outside PrivateUsers=yes so polkit
+  # authorizes `org.freedesktop.UPower.PowerProfiles.switch-profile` without a target cycle.
   systemd.services.power-profiles-daemon.serviceConfig.ExecStartPost = [
-    "-${lib.getExe' config.services.power-profiles-daemon.package "powerprofilesctl"} set performance"
+    "-+${lib.getExe' config.services.power-profiles-daemon.package "powerprofilesctl"} set performance"
   ];
 
   systemd.services.m4max-battery-limit = {
@@ -95,7 +101,9 @@
       Type = "simple";
       RuntimeDirectory = "m4max-fancurve";
       ExecStart = "${pkgs.python3}/bin/python3 -I -B /etc/m4max/fancurve.py /run/m4max-fancurve/state.json";
-      ExecStopPost = "-${pkgs.python3}/bin/python3 -I -B /etc/m4max/fancurve.py --handback";
+      # Clean SIGTERM already hands manual fans back in fancurve.py's finally block;
+      # run --handback only as a crash recovery fallback.
+      ExecStopPost = "-${pkgs.runtimeShell} -c '[ \"$$SERVICE_RESULT\" = success ] || exec ${pkgs.python3}/bin/python3 -I -B /etc/m4max/fancurve.py --handback'";
       Restart = "on-failure";
       RestartSec = "5s";
       TimeoutStopSec = "15s";
