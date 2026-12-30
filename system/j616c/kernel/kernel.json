@@ -12,7 +12,8 @@
     "0006-media-apple-isp-h17-macos-26b131-parity.patch",
     "0007-media-apple-ave-qualify-t6041-mctf.patch",
     "0008-drm-asahi-g17-release-failed-work-state-leases.patch",
-    "0009-drm-asahi-g17-vacate-idle-open-compute-pools.patch"
+    "0009-drm-asahi-g17-vacate-idle-open-compute-pools.patch",
+    "0010-mmc-core-clear-single-block-on-new-requests.patch"
   ],
   "configs": [
     "recipe-asahi.config",
