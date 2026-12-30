@@ -3,14 +3,7 @@
   "console=tty0",
   "fbcon=font:TER16x32",
   "loglevel=3",
-  "nokaslr",
   "panic=0",
-  "arm64_sw.hvhe=1",
-  "idle=wfi",
-  "id_aa64isar2.wfxt=0",
-  "clk_ignore_unused",
-  "pd_ignore_unused",
-  "nvme_apple.flush_interval=0",
   "log_buf_len=16M",
   "systemd.unit=graphical.target"
 ]

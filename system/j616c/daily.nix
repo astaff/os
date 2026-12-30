@@ -1,17 +1,19 @@
 # J616c daily hardware integration: SMC thermal fan curve, 80% battery charge limit,
 # Apple ISP 60 Hz setup, zero-copy Vulkan factory lens dewarp, 16K mTHP tuning,
 # and DMA-heap/CEC/accel udev rules.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 {
   services.ispDewarp.enable = true;
 
-  # Apple Silicon 16 KiB page kernel mTHP tuning: keep 32 MiB PMD THP in madvise
-  # mode to avoid sparse-heap bloat, enable 2 MiB contpte mTHP, and use the 16K
-  # COLLAPSE_MAX_PTES_LIMIT (2047) for khugepaged.
+  # Apple Silicon 16 KiB page kernel mTHP tuning + PCIe ASPM L1.1/L1.2 substates:
+  # keep 32 MiB PMD THP in madvise mode to avoid sparse-heap bloat, enable 2 MiB
+  # contpte mTHP, use the 16K COLLAPSE_MAX_PTES_LIMIT (2047) for khugepaged, and
+  # enable per-link PCIe ASPM L1 substates (respecting kernel errata exclusions).
   systemd.tmpfiles.rules = [
     "w- /sys/kernel/mm/transparent_hugepage/hugepages-32768kB/enabled - - - - madvise"
     "w- /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled - - - - always"
     "w- /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 2047"
+    "w- /sys/module/pcie_aspm/parameters/policy - - - - powersupersave"
   ];
 
   services.udev.extraRules = ''
@@ -38,7 +40,7 @@
     description = "M4 Max AGX3 GPU memory limit (85%), High Power profile, and P-core IRQ affinity";
     wantedBy = [ "multi-user.target" ];
     wants = [ "aurora-gpu-ready.service" ];
-    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" ];
+    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" "power-profiles-daemon.service" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -49,11 +51,13 @@
             echo 85 > "$f"
           fi
         done
-        for p in /sys/class/platform-profile/platform-profile-*/profile; do
-          if [ -w "$p" ]; then
-            echo performance > "$p"
-          fi
-        done
+        if ! ${lib.getExe' config.services.power-profiles-daemon.package "powerprofilesctl"} set performance 2>/dev/null; then
+          for p in /sys/class/platform-profile/platform-profile-*/profile; do
+            if [ -w "$p" ]; then
+              echo performance > "$p"
+            fi
+          done
+        fi
         gpu_irq="$(${pkgs.gawk}/bin/awk '/28a600000\.mailbox-recv/{sub(/:/, "", $1); print $1; exit}' /proc/interrupts || true)"
         if [ -n "$gpu_irq" ] && [ -w "/proc/irq/$gpu_irq/smp_affinity_list" ]; then
           echo 0,5-9 > "/proc/irq/$gpu_irq/smp_affinity_list"

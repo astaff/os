@@ -52,6 +52,15 @@ in
     [Manager]
     ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=50
   '';
+  # Eagerly mount binfmt_misc so systemd-binfmt never stalls sysinit.target on automount ratelimit.
+  systemd.services.systemd-binfmt.wants = [ "proc-sys-fs-binfmt_misc.mount" ];
+
+  # Use Aurora's binary-cached daemons for Apple Silicon platform-profile class support
+  # (apple-clpc in power-profiles-daemon) and macsmc-battery charge/time-to-empty fixes (upower),
+  # plus socket-activated boltd for Thunderbolt 5 / USB4 PCIe tunnel authorization.
+  services.power-profiles-daemon.package = auroraPkgs.power-profiles-daemon;
+  services.upower.package = auroraPkgs.upower;
+  services.hardware.bolt.enable = true;
 
   # Defer Apple MTP keyboard/trackpad probe out of stage-1 initrd so it binds in
   # stage-2 once /var/lib/os/firmware (apple/tpmtfw-j616c.bin), hid-magicmouse,
@@ -120,6 +129,8 @@ in
   services.udev.extraRules = ''
     # Host-driven Force Touch trackpad clicks on MTP trackpads with an actuator node.
     ACTION=="add|bind", SUBSYSTEM=="hid", DRIVER=="magicmouse", ENV{HID_NAME}=="Apple MTP multi-touch", TEST=="../of_node/actuator", ATTR{[module/hid_magicmouse]parameters/haptic_press}="Y"
+    # Let external USB HID keyboards/mice wake the Mac from sleep when docked.
+    SUBSYSTEM=="usb", ACTION=="add", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="03", RUN+="${pkgs.runtimeShell} -c 'test -w \"$$1\" && echo enabled > \"$$1\" || true' -- /sys%p/../power/wakeup"
   '';
   environment.etc."modprobe.d/firmware.conf".text = lib.mkForce "options firmware_class path=/var/lib/os/firmware";
   system.activationScripts.udevd = lib.mkForce ''

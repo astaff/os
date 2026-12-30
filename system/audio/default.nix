@@ -18,6 +18,9 @@ in {
   imports = lib.optional aop ./aop-audio.nix;
 
   security.rtkit.enable = true;
+  # Prevent libpulse clients from autospawning pkgs.pulseaudio when pipewire-pulse
+  # is starting/restarting; wait for pipewire-pulse's D-Bus name instead.
+  environment.etc."pulse/client.conf".text = lib.mkDefault "autospawn = no\n";
   services.pipewire = {
     enable = true;
     alsa.enable = true;

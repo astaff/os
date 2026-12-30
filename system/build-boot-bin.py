@@ -107,7 +107,7 @@ def main() -> int:
     ap.add_argument("--image-gz", type=Path)
     ap.add_argument("--initrd", type=Path)
     ap.add_argument("--bootargs-json", type=Path)
-    ap.add_argument("--root", default="PARTLABEL=os")
+    ap.add_argument("--root", default=None)
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
@@ -134,20 +134,14 @@ def main() -> int:
             "console=tty0",
             "fbcon=font:TER16x32",
             "loglevel=3",
-            "nokaslr",
             "panic=0",
-            "arm64_sw.hvhe=1",
-            "idle=wfi",
-            "id_aa64isar2.wfxt=0",
-            "clk_ignore_unused",
-            "pd_ignore_unused",
-            "nvme_apple.flush_interval=0",
             "log_buf_len=16M",
             "systemd.unit=graphical.target",
         ]
 
+    root_target = args.root if args.root is not None else ("fstab" if args.initrd else "PARTLABEL=os")
     extra = [
-        f"root={args.root}",
+        f"root={root_target}",
         "rootwait",
         "rw",
         "init=/nix/var/nix/profiles/system/init",

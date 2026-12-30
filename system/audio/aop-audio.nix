@@ -86,6 +86,10 @@ in {
     wantedBy = [ "pipewire.service" ];
     path = tools;
   };
+  systemd.user.services.speakerguardd-v2-ready = {
+    wantedBy = [ "graphical-session-pre.target" ];
+    path = tools;
+  };
 
   systemd.services.aurora-speaker-upgrade = {
     after = [ "os-firstboot.service" ];

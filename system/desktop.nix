@@ -105,6 +105,12 @@ in
     });
   };
   services.upower.enable = true;
+  # Let systemd-oomd terminate runaway apps in app.slice under unified-memory/swap
+  # pressure while keeping the compositor (session.slice) protected.
+  systemd.user.slices.app.sliceConfig = {
+    ManagedOOMMemoryPressure = "kill";
+    ManagedOOMSwap = "kill";
+  };
   security.polkit.enable = true;
   security.pam.services.swaylock = { };
   programs.dconf = {
