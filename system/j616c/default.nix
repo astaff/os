@@ -161,20 +161,25 @@ in
     "kernel.sched_util_clamp_min_rt_default" = 0;
   };
 
-  # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI.
-  # `blacklistedKernelModules` prevents udev modalias autoloading silently (zero
-  # udev-worker error logs); `install <mod> :` blocks accidental modprobe while
-  # allowing `modprobe --ignore-install spi_apple` in sep.nix.
-  # `softdep apple_isp pre: ane` ensures 484000000.ane is ready before apple_isp
-  # probes 580000000.isp so ANE MLVNR camera denoising attaches on first open.
+  # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI,
+  # plus duplicate `drm_aurora` (`aurora-agx` UAPI) so `aurora.ko` (`drm_asahi`
+  # UAPI, `gpu_mem_limit_pct`, `llama-cpp-agx`, Mesa Honeykrisp) exclusively
+  # binds `288000000.gpu` (`apple,agx-t6041`).
+  # `blacklistedKernelModules` prevents udev/aurora-gpu-ready modalias autoloading
+  # silently; `install <mod> :` blocks accidental modprobe while allowing
+  # `modprobe --ignore-install spi_apple` in sep.nix.
+  # `softdep apple_isp pre: ane_t6021` ensures 484000000.ane (`apple,t6041-ane`,
+  # driven by `ane_t6021.ko` on M2–M5; `ane.ko` is M1-only) is ready before
+  # `apple_isp` probes 580000000.isp so ANE MLVNR denoising attaches on first open.
   boot.blacklistedKernelModules = [
-    "macsmc_reboot" "spi_apple" "tps6598x" "nvmem_apple_efuses" "softdog"
+    "macsmc_reboot" "spi_apple" "tps6598x" "nvmem_apple_efuses" "softdog" "drm_aurora"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd_soc_macaudio" ];
   boot.extraModprobeConfig =
-    "softdep apple_isp pre: ane\n"
+    "softdep apple_isp pre: ane_t6021\n"
     + lib.concatMapStrings (m: "install ${m} :\n") ([
       "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
       "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
+      "drm-aurora" "drm_aurora"
     ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
 
   services.timesyncd.enable = true;

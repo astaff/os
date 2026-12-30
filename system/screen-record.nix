@@ -126,12 +126,12 @@ writeShellApplication {
 
     notify_info() {
       dms ipc call toast info "$1" >/dev/null 2>&1 \
-        || dms notify "$1" --icon video-x-generic --app "Screen Recorder" --timeout 2500 >/dev/null 2>&1 \
+        || dms notify "$1" --icon video-x-generic --app-name "Screen Recorder" --expire-time 2500 >/dev/null 2>&1 \
         || true
     }
 
     notify_error() {
-      dms notify "Screen recording failed" "$1" --icon dialog-error --app "Screen Recorder" --timeout 5000 >/dev/null 2>&1 \
+      dms notify "Screen recording failed" "$1" --icon dialog-error --app-name "Screen Recorder" --expire-time 5000 >/dev/null 2>&1 \
         || dms ipc call toast error "$1" >/dev/null 2>&1 \
         || true
     }
@@ -283,8 +283,8 @@ writeShellApplication {
         dms notify "Screen recording saved" "$body" \
           --file "$outfile" \
           --icon video-x-generic \
-          --app "Screen Recorder" \
-          --timeout 6000 >/dev/null 2>&1 || true
+          --app-name "Screen Recorder" \
+          --expire-time 6000 >/dev/null 2>&1 || true
       else
         rm -f "$outfile" 2>/dev/null || true
         notify_error "Recording produced an empty file"

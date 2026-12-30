@@ -19,6 +19,7 @@ A declarative, pure-flake NixOS system for the **MacBook Pro 16" (M4 Max, J616c 
 
 Zero proprietary Apple blobs live in git or `/nix/store`. Runtime vendor firmware lives in `/var/lib/os/firmware` (`firmware_class.path=/var/lib/os/firmware`), populated automatically by `os-firstboot.service` from `<ESP>/os-firstboot/firmware/` on fresh installs:
 - **Wi-Fi / Bluetooth:** `brcm/brcmfmac4388*`, `brcm/brcmbt4388*`
+- **Built-in Trackpad (MTP):** `apple/tpmtfw-j616c.bin`
 - **Built-in Camera (IMX958 / H16 ANE):** `apple/isp_2224_01XX.dat` and `apple/ispane-j616c.afpp` (per-unit LSC and 8-term radial distortion calibration are read directly from sensor NVM by `apple-isp` at probe)
 - **Six-Speaker Protection:** `apple/audio-tuning/` (acquired/verified by `aurora-speaker-upgrade` + `speakerguardd-v2`)
 
