@@ -50,6 +50,19 @@ in
     plugins.sysDash.src = osDefaults.dmsPlugins.sysDash;
   };
 
+  # Ensure iwd has claimed net.connman.iwd on the system bus before dms runs
+  # DetectNetworkStack() (prevents concurrent nixos-rebuild switch restarts of
+  # iwd.service + dms.service from falling back to pure networkd with wifiEnabled=false).
+  systemd.user.services.dms.serviceConfig.ExecStartPre = [
+    (pkgs.writeShellScript "dms-wait-iwd" ''
+      for _ in $(seq 1 50); do
+        ${pkgs.systemd}/bin/busctl --system status net.connman.iwd >/dev/null 2>&1 && exit 0
+        sleep 0.1
+      done
+      exit 0
+    '')
+  ];
+
   # Dux Shell turns on hardware.i2c for external DDC/CI brightness; Mac I2C buses
   # carry USB-PD controllers (tps6598x is refused) and panel brightness is DCP's.
   hardware.i2c.enable = lib.mkForce false;

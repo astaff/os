@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Common
+import qs.DCommon.Widgets
 import qs.Services
 import qs.Widgets
 import qs.Modules.Plugins
@@ -800,7 +801,7 @@ PluginComponent {
                         radius: 16
                         color: procBtnArea.containsMouse ? Theme.withAlpha(Theme.primary, 0.15) : "transparent"
 
-                        DankIcon {
+                        DIcon {
                             anchors.centerIn: parent
                             name: "memory"
                             size: Theme.iconSize - 4
@@ -822,7 +823,7 @@ PluginComponent {
                         radius: 16
                         color: refreshArea.containsMouse ? Theme.withAlpha(Theme.primary, 0.15) : "transparent"
 
-                        DankIcon {
+                        DIcon {
                             anchors.centerIn: parent
                             name: "refresh"
                             size: Theme.iconSize - 4
