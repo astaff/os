@@ -26,8 +26,8 @@ in
   systemd.services.drm-full-probe = {
     description = "Probe the external display connectors at full width";
     wantedBy = [ "display-manager.service" ];
-    before = [ "display-manager.service" ];
-    after = [ "systemd-udev-settle.service" ];
+    before = [ "display-manager.service" "greetd.service" ];
+    after = [ "systemd-udev-trigger.service" "systemd-udev-settle.service" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = fullProbe;

@@ -13,6 +13,8 @@ let
     RuntimeWatchdogSec = "30s";
     RebootWatchdogSec = "60s";
     KExecWatchdogSec = "60s";
+    DefaultTimeoutStopSec = "15s";
+    DefaultTimeoutAbortSec = "10s";
   };
 in
 {
@@ -38,9 +40,27 @@ in
     platform.enable = false; # omit aurora-stub-finish / loginShellInit / NetworkManager drop-ins
   };
 
-  # Native systemd hardware watchdog handover across initrd and stage 2 (apple_wdt).
+  # Native systemd hardware watchdog handover across initrd and stage 2 (apple_wdt),
+  # plus bounded stop timeouts so shutdown never outlives the 60s RebootWatchdogSec.
   boot.initrd.systemd.settings.Manager = watchdogManager;
   systemd.settings.Manager = watchdogManager;
+  systemd.user.settings.Manager = {
+    DefaultTimeoutStopSec = "10s";
+    DefaultTimeoutAbortSec = "5s";
+  };
+  environment.etc."systemd/system.conf.d/90-mount-ratelimit.conf".text = ''
+    [Manager]
+    ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=50
+  '';
+
+  # Defer Apple MTP keyboard/trackpad probe out of stage-1 initrd so it binds in
+  # stage-2 once /var/lib/os/firmware (apple/tpmtfw-j616c.bin), hid-magicmouse,
+  # and hid-apple-mtp-haptic are mounted (prevents built-in hid_generic from
+  # claiming Apple MTP multi-touch / actuator in initrd without firmware).
+  boot.initrd.systemd.contents."/etc/modprobe.d/90-defer-stage2-fw.conf".text = ''
+    blacklist dockchannel_hid
+    blacklist dockchannel-hid
+  '';
 
   # Ensure SART DMA filter loads alongside apple-mailbox + nvme_apple in stage-1 initrd,
   # and /dev/uhid is ready for Bluetooth LE HID in stage 2.
@@ -94,6 +114,13 @@ in
   hardware.firmware = [ auroraPkgs.avd-fw pkgs.wireless-regdb ];
   hardware.firmwareCompression = "none";
   hardware.enableRedistributableFirmware = false;
+  systemd.tmpfiles.rules = [
+    "L+ /lib/firmware - - - - /run/current-system/firmware"
+  ];
+  services.udev.extraRules = ''
+    # Host-driven Force Touch trackpad clicks on MTP trackpads with an actuator node.
+    ACTION=="add|bind", SUBSYSTEM=="hid", DRIVER=="magicmouse", ENV{HID_NAME}=="Apple MTP multi-touch", TEST=="../of_node/actuator", ATTR{[module/hid_magicmouse]parameters/haptic_press}="Y"
+  '';
   environment.etc."modprobe.d/firmware.conf".text = lib.mkForce "options firmware_class path=/var/lib/os/firmware";
   system.activationScripts.udevd = lib.mkForce ''
     if [ -e /proc/sys/kernel/hotplug ]; then
@@ -129,19 +156,26 @@ in
   boot.kernel.sysctl = {
     "kernel.panic" = 0; # a panic hangs and WD1 resets the Mac (never PSCI)
     "kernel.sysrq" = 1;
+    # Remove the 100% frequency floor on realtime threads (PipeWire, speakerguardd-v2,
+    # threaded IRQs) so schedutil clocks cores proportionally to actual work.
+    "kernel.sched_util_clamp_min_rt_default" = 0;
   };
 
   # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI.
   # `blacklistedKernelModules` prevents udev modalias autoloading silently (zero
   # udev-worker error logs); `install <mod> :` blocks accidental modprobe while
   # allowing `modprobe --ignore-install spi_apple` in sep.nix.
+  # `softdep apple_isp pre: ane` ensures 484000000.ane is ready before apple_isp
+  # probes 580000000.isp so ANE MLVNR camera denoising attaches on first open.
   boot.blacklistedKernelModules = [
     "macsmc_reboot" "spi_apple" "tps6598x" "nvmem_apple_efuses" "softdog"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd_soc_macaudio" ];
-  boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} :\n") ([
-    "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
-    "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
-  ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
+  boot.extraModprobeConfig =
+    "softdep apple_isp pre: ane\n"
+    + lib.concatMapStrings (m: "install ${m} :\n") ([
+      "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
+      "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
+    ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
 
   services.timesyncd.enable = true;
 

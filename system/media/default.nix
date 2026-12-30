@@ -4,8 +4,14 @@
 { lib, pkgs, host, ... }:
 lib.mkIf ((host.graphics or "aurora") == "aurora") {
   environment.systemPackages = [ pkgs.v4l-utils pkgs.libva-utils ];
-  environment.sessionVariables.LIBVA_DRIVER_NAME = "v4l2_request";
-  systemd.user.services.niri.environment.LIBVA_DRIVER_NAME = "v4l2_request";
+  environment.sessionVariables = {
+    LIBVA_DRIVER_NAME = "v4l2_request";
+    GST_VA_ALL_DRIVERS = "1";
+  };
+  systemd.user.services.niri.environment = {
+    LIBVA_DRIVER_NAME = "v4l2_request";
+    GST_VA_ALL_DRIVERS = "1";
+  };
   services.udev.extraRules = ''
     SUBSYSTEM=="video4linux", ATTR{name}=="avd", GROUP="video", MODE="0660"
     SUBSYSTEM=="media", ATTR{model}=="avd", GROUP="video", MODE="0660"
