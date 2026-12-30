@@ -3,6 +3,39 @@ let
   aop = host.audioAop or false;
   routing = aop && (host.audioRouting or true);
   pw = config.services.pipewire;
+
+  # Fix WirePlumber autoswitch-bluetooth-profile.lua treating the initial "off"
+  # profile (index 0) as a valid non-headset playback profile to restore to when
+  # leaving HSP/HFP (e.g. after default-profile restores headset-head-unit).
+  wireplumberBluezFix = pkgs.runCommand "wireplumber-bluez-autoswitch-fix" {
+    src = "${pw.wireplumber.package}/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua";
+    nativeBuildInputs = [ pkgs.python3 ];
+  } ''
+    install -d "$out/share/wireplumber/scripts/device"
+    python3 - "$src" "$out/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua" <<'PY'
+    import sys
+
+    src_path, dst_path = sys.argv[1], sys.argv[2]
+    text = open(src_path, "r", encoding="utf-8").read()
+
+    replacements = [
+      (
+        '    if profile ~= nil and isHeadsetProfile (device, profile) then',
+        '    if profile ~= nil and (isHeadsetProfile (device, profile) or profile.index == 0 or profile.name == "off") then',
+      ),
+      (
+        '      else\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
+        '      elseif cur_profile.index ~= 0 and cur_profile.name ~= "off" then\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
+      ),
+    ]
+    for old, new in replacements:
+      assert old in text, f"Expected snippet not found in {src_path}:\n{old}"
+      assert text.count(old) == 1, f"Snippet matched multiple times in {src_path}:\n{old}"
+      text = text.replace(old, new, 1)
+
+    open(dst_path, "w", encoding="utf-8").write(text)
+    PY
+  '';
 in {
   imports = lib.optional aop ./aop-audio.nix;
 
@@ -37,9 +70,16 @@ in {
           actions.update-props."node.disabled" = true;
         }
       ];
-      configPackages = lib.optional routing (pkgs.writeTextDir
-        "share/wireplumber/wireplumber.conf.d/99-os-audio.conf"
-        (builtins.readFile ./routing/wireplumber.conf));
+      extraConfig."51-bluez-dont-restore-off"."monitor.bluez.rules" = [
+        {
+          matches = [ { "device.name" = "~bluez_card\\..*"; } ];
+          actions.update-props."session.dont-restore-off-profile" = true;
+        }
+      ];
+      configPackages = [ wireplumberBluezFix ]
+        ++ lib.optional routing (pkgs.writeTextDir
+          "share/wireplumber/wireplumber.conf.d/99-os-audio.conf"
+          (builtins.readFile ./routing/wireplumber.conf));
       extraScripts = lib.optionalAttrs routing {
         "os-audio.lua" = builtins.readFile ./routing/os-audio.lua;
       };
