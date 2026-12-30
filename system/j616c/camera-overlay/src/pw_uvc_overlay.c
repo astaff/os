@@ -325,7 +325,8 @@ static void *uvc_slot_worker(void *arg) {
     UvcSlot *slot = (UvcSlot *)arg;
     const OverlayShared *sh = slot->shared;
 
-    uint32_t *work_fb = (uint32_t *)malloc((size_t)sh->req_w * (size_t)sh->req_h * sizeof(uint32_t));
+    size_t work_fb_cap = (size_t)sh->req_w * (size_t)sh->req_h;
+    uint32_t *work_fb = (uint32_t *)malloc(work_fb_cap * sizeof(uint32_t));
     if (!work_fb) return NULL;
 
     V4l2Cam cam;
@@ -339,6 +340,7 @@ static void *uvc_slot_worker(void *arg) {
     head_tracker_init(&tracker, 0.7f, 0.012f, 1.0f, 5);
 
     uint64_t last_seq = 0;
+    int idle_timeouts = 0;
     int win_frames = 0;
     double win_start = mono_sec();
     CamOverlayKind cur_mode = CAM_OVERLAY_NONE;
@@ -353,6 +355,7 @@ static void *uvc_slot_worker(void *arg) {
                 v4l2_cam_close(&cam);
                 cam_open = false;
                 last_seq = 0;
+                idle_timeouts = 0;
                 head_tracker_init(&tracker, 0.7f, 0.012f, 1.0f, 5);
                 atomic_store_explicit(&slot->streaming, 0, memory_order_relaxed);
                 atomic_store_explicit(&slot->fps_x10, 0, memory_order_relaxed);
@@ -377,6 +380,7 @@ static void *uvc_slot_worker(void *arg) {
             }
             cam_open = true;
             last_seq = 0;
+            idle_timeouts = 0;
             win_frames = 0;
             win_start = mono_sec();
             atomic_store_explicit(&slot->streaming, 1, memory_order_relaxed);
@@ -399,24 +403,33 @@ static void *uvc_slot_worker(void *arg) {
         uint64_t seq = 0;
         double frame_ts = 0.0;
         const uint32_t *src = v4l2_cam_wait_frame(&cam, last_seq, 200, &seq, &frame_ts);
-        if (!src) {
-            if (atomic_load_explicit(&cam.thread_error, memory_order_relaxed)) {
-                fprintf(stderr, "pw-uvc-overlay: capture error on %s — reopening\n",
-                        slot->dev_path);
+        if (!src || seq <= last_seq) {
+            int err = atomic_load_explicit(&cam.thread_error, memory_order_acquire);
+            if (err != 0 || ++idle_timeouts >= 15) {
+                fprintf(stderr, "pw-uvc-overlay: capture %s on %s (err=%d: %s) — reopening\n",
+                        err ? "error" : "stall", slot->dev_path, err,
+                        err ? strerror(err) : "frame timeout");
                 v4l2_cam_close(&cam);
                 cam_open = false;
+                last_seq = 0;
+                idle_timeouts = 0;
                 atomic_store_explicit(&slot->streaming, 0, memory_order_relaxed);
+                atomic_store_explicit(&slot->fps_x10, 0, memory_order_relaxed);
+                usleep(250000);
             }
             continue;
         }
+        idle_timeouts = 0;
         last_seq = seq;
 
         int fw = cam.width;
         int fh = cam.height;
-        if (fw > sh->req_w || fh > sh->req_h) {
-            /* Clamp copy if device negotiated larger resolution than staging buffer. */
-            fw = sh->req_w;
-            fh = sh->req_h;
+        size_t need = (size_t)fw * (size_t)fh;
+        if (need > work_fb_cap) {
+            uint32_t *grown = (uint32_t *)realloc(work_fb, need * sizeof(uint32_t));
+            if (!grown) continue;
+            work_fb = grown;
+            work_fb_cap = need;
         }
 
         if (cur_mode == CAM_OVERLAY_NONE || !mode_has_sprite(sh, cur_mode)) {

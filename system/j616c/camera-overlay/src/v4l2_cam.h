@@ -50,6 +50,7 @@ typedef struct {
     void        *tj_handle;
     int        (*tj_decompress2)(void *, const unsigned char *, unsigned long,
                                  unsigned char *, int, int, int, int, int);
+    int        (*tj_get_error_code)(void *);
     int        (*tj_destroy)(void *);
 } V4l2Cam;
 

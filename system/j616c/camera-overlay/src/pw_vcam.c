@@ -344,6 +344,9 @@ static void on_state_changed(void *userdata, int old_state, int new_state, const
     int active = (new_state == PW_STREAM_STATE_STREAMING) ? 1 : 0;
     pthread_mutex_lock(&v->mu);
     atomic_store_explicit(&v->streaming, active, memory_order_release);
+    if (!active) {
+        v->has_frame = 0;
+    }
     pthread_cond_broadcast(&v->state_cv);
     pthread_mutex_unlock(&v->mu);
 }
@@ -553,12 +556,55 @@ int pw_vcam_wait_streaming(PwVcam *v, int timeout_ms) {
     return active;
 }
 
+static void blit_letterbox_xrgb(uint32_t *dst, int dw, int dh,
+                                const uint32_t *src, int sw, int sh) {
+    /* Compute aspect-preserving destination rectangle centered in dst. */
+    int out_w, out_h;
+    if ((int64_t)sw * dh >= (int64_t)dw * sh) {
+        out_w = dw;
+        out_h = (int)(((int64_t)sh * dw + sw / 2) / sw);
+        if (out_h < 1) out_h = 1;
+        if (out_h > dh) out_h = dh;
+    } else {
+        out_h = dh;
+        out_w = (int)(((int64_t)sw * dh + sh / 2) / sh);
+        if (out_w < 1) out_w = 1;
+        if (out_w > dw) out_w = dw;
+    }
+    int off_x = (dw - out_w) / 2;
+    int off_y = (dh - out_h) / 2;
+
+    /* Fill opaque black background for any letterbox/pillarbox margins. */
+    if (out_w != dw || out_h != dh) {
+        size_t n = (size_t)dw * (size_t)dh;
+        for (size_t i = 0; i < n; i++) dst[i] = 0xFF000000u;
+    }
+
+    for (int y = 0; y < out_h; y++) {
+        int sy = (int)(((int64_t)y * sh) / out_h);
+        const uint32_t *srow = src + (size_t)sy * (size_t)sw;
+        uint32_t *drow = dst + (size_t)(off_y + y) * (size_t)dw + (size_t)off_x;
+        for (int x = 0; x < out_w; x++) {
+            int sx = (int)(((int64_t)x * sw) / out_w);
+            drow[x] = srow[sx];
+        }
+    }
+}
+
 int pw_vcam_push_frame(PwVcam *v, const uint32_t *xrgb_pixels, int width, int height) {
-    if (!v || !xrgb_pixels || width != v->width || height != v->height) return -1;
+    if (!v || !xrgb_pixels || width <= 0 || height <= 0) return -1;
     if (!atomic_load_explicit(&v->streaming, memory_order_acquire)) return 0;
 
     pthread_mutex_lock(&v->mu);
-    memcpy(v->stage_fb, xrgb_pixels, (size_t)v->stride * (size_t)v->height);
+    if (!atomic_load_explicit(&v->streaming, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->mu);
+        return 0;
+    }
+    if (width == v->width && height == v->height) {
+        memcpy(v->stage_fb, xrgb_pixels, (size_t)v->stride * (size_t)v->height);
+    } else {
+        blit_letterbox_xrgb(v->stage_fb, v->width, v->height, xrgb_pixels, width, height);
+    }
     v->has_frame = 1;
     pthread_mutex_unlock(&v->mu);
 

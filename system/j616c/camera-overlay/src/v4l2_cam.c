@@ -409,10 +409,12 @@ void xrgb8888_to_letterbox_f16_nchw(const uint32_t *src_xrgb, int src_w, int src
 #define TJPF_BGRX_VAL           3
 #define TJFLAG_FASTUPSAMPLE_VAL 256
 #define TJFLAG_FASTDCT_VAL      2048
+#define TJERR_WARNING_VAL       0
 
 typedef void *(*TjInitDecompressFn)(void);
 typedef int   (*TjDecompress2Fn)(void *, const unsigned char *, unsigned long,
                                  unsigned char *, int, int, int, int, int);
+typedef int   (*TjGetErrorCodeFn)(void *);
 typedef int   (*TjDestroyFn)(void *);
 
 static int load_turbojpeg(V4l2Cam *cam) {
@@ -434,6 +436,7 @@ static int load_turbojpeg(V4l2Cam *cam) {
 
     TjInitDecompressFn init_fn = (TjInitDecompressFn)dlsym(dl, "tjInitDecompress");
     TjDecompress2Fn    dec_fn  = (TjDecompress2Fn)dlsym(dl, "tjDecompress2");
+    TjGetErrorCodeFn   err_fn  = (TjGetErrorCodeFn)dlsym(dl, "tjGetErrorCode");
     TjDestroyFn        des_fn  = (TjDestroyFn)dlsym(dl, "tjDestroy");
     if (!init_fn || !dec_fn || !des_fn) {
         dlclose(dl);
@@ -446,10 +449,11 @@ static int load_turbojpeg(V4l2Cam *cam) {
         return -1;
     }
 
-    cam->tj_dl          = dl;
-    cam->tj_handle      = h;
-    cam->tj_decompress2 = dec_fn;
-    cam->tj_destroy     = des_fn;
+    cam->tj_dl             = dl;
+    cam->tj_handle         = h;
+    cam->tj_decompress2    = dec_fn;
+    cam->tj_get_error_code = err_fn;
+    cam->tj_destroy        = des_fn;
     return 0;
 }
 
@@ -463,6 +467,7 @@ static void unload_turbojpeg(V4l2Cam *cam) {
         cam->tj_dl = NULL;
     }
     cam->tj_decompress2 = NULL;
+    cam->tj_get_error_code = NULL;
     cam->tj_destroy = NULL;
 }
 
@@ -497,8 +502,17 @@ static void mirror_xrgb8888_inplace_neon(uint32_t *fb, int width, int height) {
 /* =========================================================================
  * V4L2 Capture Thread (Lock-Free Triple-Buffer Producer)
  * ========================================================================= */
+static void signal_capture_error(V4l2Cam *cam, int err) {
+    atomic_store_explicit(&cam->thread_error, err ? err : EIO, memory_order_release);
+    atomic_fetch_add_explicit(&cam->frame_futex, 1u, memory_order_release);
+    syscall(SYS_futex, (uint32_t *)&cam->frame_futex, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
 static void *v4l2_capture_thread(void *arg) {
     V4l2Cam *cam = (V4l2Cam *)arg;
+    const double stall_timeout_sec = 2.5;
+    double last_good_ts = monotonic_sec();
+    int consecutive_bad_frames = 0;
 
     while (atomic_load_explicit(&cam->running, memory_order_relaxed)) {
         struct pollfd pfd;
@@ -509,12 +523,21 @@ static void *v4l2_capture_thread(void *arg) {
         int pr = poll(&pfd, 1, 50);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            atomic_store(&cam->thread_error, errno);
+            signal_capture_error(cam, errno);
             break;
         }
-        if (pr == 0) continue;
+        if (pr == 0) {
+            double stalled = monotonic_sec() - last_good_ts;
+            if (stalled >= stall_timeout_sec) {
+                fprintf(stderr, "v4l2_cam: %s stalled (no valid frame for %.1fs) — aborting capture\n",
+                        cam->dev_path, stalled);
+                signal_capture_error(cam, ETIMEDOUT);
+                break;
+            }
+            continue;
+        }
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            atomic_store(&cam->thread_error, EIO);
+            signal_capture_error(cam, EIO);
             break;
         }
 
@@ -525,10 +548,11 @@ static void *v4l2_capture_thread(void *arg) {
 
         if (xioctl(cam->fd, VIDIOC_DQBUF, &buf) < 0) {
             if (errno == EAGAIN) continue;
-            atomic_store(&cam->thread_error, errno);
+            signal_capture_error(cam, errno);
             break;
         }
 
+        int fatal_bad_stream = 0;
         if (buf.index < (uint32_t)cam->num_mmap_bufs) {
             const uint8_t *raw = (const uint8_t *)cam->mmap_bufs[buf.index].start;
             uint32_t *dst = cam->slots[cam->write_idx];
@@ -549,8 +573,13 @@ static void *v4l2_capture_thread(void *arg) {
                     (unsigned char *)dst, cam->width, cam->width * 4, cam->height,
                     TJPF_BGRX_VAL, TJFLAG_FASTDCT_VAL | TJFLAG_FASTUPSAMPLE_VAL);
                 if (rc != 0) {
-                    frame_ok = 0;
-                } else if (mir) {
+                    /* Accept non-fatal JPEG warnings (common in USB webcam MJPEG streams). */
+                    if (!cam->tj_get_error_code ||
+                        cam->tj_get_error_code(cam->tj_handle) != TJERR_WARNING_VAL) {
+                        frame_ok = 0;
+                    }
+                }
+                if (frame_ok && mir) {
                     mirror_xrgb8888_inplace_neon(dst, cam->width, cam->height);
                 }
             } else {
@@ -558,9 +587,12 @@ static void *v4l2_capture_thread(void *arg) {
             }
 
             if (frame_ok) {
+                double now = monotonic_sec();
+                last_good_ts = now;
+                consecutive_bad_frames = 0;
                 uint64_t seq = atomic_fetch_add_explicit(&cam->frames_captured, 1, memory_order_relaxed) + 1;
                 cam->slot_seq[cam->write_idx] = seq;
-                cam->slot_ts[cam->write_idx]  = monotonic_sec();
+                cam->slot_ts[cam->write_idx]  = now;
 
                 /* Publish fresh slot atomically and receive recycled slot */
                 uint32_t pub = (1u << 31) | cam->write_idx;
@@ -568,11 +600,23 @@ static void *v4l2_capture_thread(void *arg) {
                 cam->write_idx = prev & 0x3u;
                 atomic_store_explicit(&cam->frame_futex, (uint32_t)seq, memory_order_release);
                 syscall(SYS_futex, (uint32_t *)&cam->frame_futex, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+            } else {
+                consecutive_bad_frames++;
+                double stalled = monotonic_sec() - last_good_ts;
+                if (consecutive_bad_frames >= 30 || stalled >= stall_timeout_sec) {
+                    fprintf(stderr, "v4l2_cam: %s produced %d bad frames over %.1fs — aborting capture\n",
+                            cam->dev_path, consecutive_bad_frames, stalled);
+                    fatal_bad_stream = 1;
+                }
             }
         }
 
         if (xioctl(cam->fd, VIDIOC_QBUF, &buf) < 0) {
-            atomic_store(&cam->thread_error, errno);
+            signal_capture_error(cam, errno);
+            break;
+        }
+        if (fatal_bad_stream) {
+            signal_capture_error(cam, EIO);
             break;
         }
     }
@@ -584,6 +628,7 @@ static void *v4l2_capture_thread(void *arg) {
  * V4L2 Open / Format Negotiation / Close
  * ========================================================================= */
 static int try_set_format(int fd, uint32_t pixfmt, int w, int h,
+                          int require_exact_size,
                           struct v4l2_format *out_fmt) {
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
@@ -595,6 +640,10 @@ static int try_set_format(int fd, uint32_t pixfmt, int w, int h,
 
     if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) return -1;
     if (fmt.fmt.pix.pixelformat != pixfmt) return -1;
+    if (require_exact_size &&
+        ((int)fmt.fmt.pix.width != w || (int)fmt.fmt.pix.height != h)) {
+        return -1;
+    }
     *out_fmt = fmt;
     return 0;
 }
@@ -616,18 +665,25 @@ static int open_single_device(V4l2Cam *cam, const char *path, int req_w, int req
     }
 
     /* Format preference list:
-     * 1) Native uncompressed NV12 (Apple ISP, zero decode, 30fps at 720p/1080p)
-     * 2) MJPG for high-res USB webcams (e.g. Logitech C920: 1280x720@30fps vs 10fps YUYV!)
-     * 3) Native uncompressed YUYV (req size, 800x448@30fps, 640x480@30fps)
+     * 1) Native uncompressed NV12 at requested size (Apple ISP / USB3 cameras)
+     * 2) MJPG for high-res USB2 webcams (e.g. MX Brio / C920: 1280x720@30-60fps
+     *    whereas USB2 NV12/YUYV is bandwidth-capped to 640x480!)
+     * 3) Native uncompressed YUYV / smaller MJPG / smaller NV12 fallbacks
+     *
+     * Pass 1 requires exact requested dimensions so a USB2 camera whose NV12 is
+     * clamped to 640x480 falls through to 1280x720 MJPEG. Pass 2 relaxes the
+     * size check for devices with non-standard native resolutions.
      */
     typedef struct { uint32_t fmt; int w; int h; } FmtTry;
     int has_tj = (load_turbojpeg(cam) == 0);
-    FmtTry tries[7];
+    FmtTry tries[8];
     int n_tries = 0;
     tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_NV12, req_w, req_h };
     if (has_tj && (req_w * req_h > 800 * 448)) {
         tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_MJPEG, req_w, req_h };
-        tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_MJPEG, 1280,  720   };
+        if (req_w != 1280 || req_h != 720) {
+            tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_MJPEG, 1280,  720   };
+        }
     }
     tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_YUYV, req_w, req_h };
     tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_YUYV, 800,   448   };
@@ -635,13 +691,16 @@ static int open_single_device(V4l2Cam *cam, const char *path, int req_w, int req
     if (has_tj) {
         tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_MJPEG, 640, 480 };
     }
+    tries[n_tries++] = (FmtTry){ V4L2_PIX_FMT_NV12, 640, 480 };
 
     struct v4l2_format fmt;
     int negotiated = 0;
-    for (int i = 0; i < n_tries; i++) {
-        if (try_set_format(fd, tries[i].fmt, tries[i].w, tries[i].h, &fmt) == 0) {
-            negotiated = 1;
-            break;
+    for (int exact = 1; exact >= 0 && !negotiated; exact--) {
+        for (int i = 0; i < n_tries; i++) {
+            if (try_set_format(fd, tries[i].fmt, tries[i].w, tries[i].h, exact, &fmt) == 0) {
+                negotiated = 1;
+                break;
+            }
         }
     }
     if (!negotiated) {
@@ -896,12 +955,12 @@ const uint32_t *v4l2_cam_wait_frame(V4l2Cam *cam, uint64_t last_seq, int timeout
             if (out_ts)  *out_ts  = ts;
             return fb;
         }
-        if (atomic_load_explicit(&cam->thread_error, memory_order_relaxed) != 0) {
+        if (atomic_load_explicit(&cam->thread_error, memory_order_acquire) != 0) {
             return NULL;
         }
         double rem = deadline - monotonic_sec();
         if (rem <= 0.0) {
-            return fb; /* may be NULL or stale if timed out */
+            return NULL; /* timed out waiting for a newer frame */
         }
         struct timespec tv;
         tv.tv_sec  = (time_t)rem;
