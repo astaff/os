@@ -1,0 +1,68 @@
+From 25da30db02d722f9d048ed8a8bfd97766f4bd5b3 Mon Sep 17 00:00:00 2001
+From: faithleysath <120073078+faithleysath@users.noreply.github.com>
+Date: Sun, 17 May 2026 21:02:29 +0800
+Subject: [PATCH] pipewire: write route volumes without volume step
+
+Backport of upstream quickshell commit 25da30db02d7 for v0.3.1
+(changelog/next.md hunk omitted).
+---
+ src/services/pipewire/node.cpp | 36 +++++++++++++++++-----------------
+ 1 file changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/src/services/pipewire/node.cpp b/src/services/pipewire/node.cpp
+index 73e4da59a..28118338b 100644
+--- a/src/services/pipewire/node.cpp
++++ b/src/services/pipewire/node.cpp
+@@ -486,8 +486,8 @@ void PwNodeBoundAudio::setVolumes(const QVector<float>& volumes) {
+ 			                << "via device";
+ 			this->waitingVolumes = realVolumes;
+ 		} else {
++			auto significantChange = this->mServerVolumes.isEmpty() || this->volumeStep == -1;
+ 			if (this->volumeStep != -1) {
+-				auto significantChange = this->mServerVolumes.isEmpty();
+ 				for (auto i = 0; i < this->mServerVolumes.length(); i++) {
+ 					auto serverVolume = this->mServerVolumes.value(i);
+ 					auto targetVolume = realVolumes.value(i);
+@@ -496,25 +496,25 @@ void PwNodeBoundAudio::setVolumes(const QVector<float>& volumes) {
+ 						break;
+ 					}
+ 				}
++			}
+ 
+-				if (significantChange) {
+-					qCInfo(logNode) << "Changing volumes of" << this->node << "to" << realVolumes
+-					                << "via device";
+-					if (!this->node->device->setVolumes(this->node->routeDevice, realVolumes)) {
+-						return;
+-					}
+-
+-					this->mDeviceVolumes = realVolumes;
+-					this->node->device->waitForDevice();
+-				} else {
+-					// Insignificant changes won't cause an info event on the device, leaving qs hung in the
+-					// "waiting for acknowledgement" state forever.
+-					qCInfo(logNode).nospace()
+-					    << "Ignoring volume change for " << this->node << " to " << realVolumes << " from "
+-					    << this->mServerVolumes
+-					    << " as it is a device node and the change is too small (min step: "
+-					    << this->volumeStep << ").";
++			if (significantChange) {
++				qCInfo(logNode) << "Changing volumes of" << this->node << "to" << realVolumes
++				                << "via device";
++				if (!this->node->device->setVolumes(this->node->routeDevice, realVolumes)) {
++					return;
+ 				}
++
++				this->mDeviceVolumes = realVolumes;
++				this->node->device->waitForDevice();
++			} else {
++				// Insignificant changes won't cause an info event on the device, leaving qs hung in the
++				// "waiting for acknowledgement" state forever.
++				qCInfo(logNode).nospace()
++				    << "Ignoring volume change for " << this->node << " to " << realVolumes << " from "
++				    << this->mServerVolumes
++				    << " as it is a device node and the change is too small (min step: " << this->volumeStep
++				    << ").";
+ 			}
+ 		}
+ 	} else {

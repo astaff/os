@@ -12,10 +12,20 @@
 #
 # m4-max: DMS comes from the flake's nixpkgs (7a0f122: dms-shell 1.6.2, quickshell
 # 0.3.1); the Host's nixpkgs (55bfb4d) has 1.6.3 / 0.3.2, the same module.
-{ lib, host, ... }:
+{ lib, pkgs, host, ... }:
 {
   # dms.service, started by niri-session through graphical-session.target.
-  programs.dms-shell.enable = true;
+  programs.dms-shell = {
+    enable = true;
+    # Fix Quickshell 0.3.1 dropping PipeWire route volume writes when a device
+    # route doesn't report volumeStep (e.g. Bluetooth speakers without AVRCP
+    # absolute volume; upstream commit 25da30db02d7, included in 0.3.2).
+    quickshell.package = pkgs.quickshell.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ lib.optionals (old.version == "0.3.1") [
+        ./patches/quickshell-pipewire-route-volume-without-step.patch
+      ];
+    });
+  };
 
   # m4-max: the module turns on hardware.i2c (i2c-dev + group i2c) for DDC/CI
   # brightness of external monitors. The Mac's I2C buses carry the USB-PD

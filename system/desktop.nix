@@ -20,6 +20,39 @@ let
     dms-shell = config.programs.dms-shell.package;
   };
   osDefaults = import ./os-defaults.nix { inherit lib pkgs host; };
+
+  # Fix WirePlumber autoswitch-bluetooth-profile.lua treating the initial "off"
+  # profile (index 0) as a valid non-headset playback profile to restore to when
+  # leaving HSP/HFP (e.g. after default-profile restores headset-head-unit).
+  wireplumberBluezFix = pkgs.runCommand "wireplumber-bluez-autoswitch-fix" {
+    src = "${config.services.pipewire.wireplumber.package}/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua";
+    nativeBuildInputs = [ pkgs.python3 ];
+  } ''
+    install -d "$out/share/wireplumber/scripts/device"
+    python3 - "$src" "$out/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua" <<'PY'
+    import sys
+
+    src_path, dst_path = sys.argv[1], sys.argv[2]
+    text = open(src_path, "r", encoding="utf-8").read()
+
+    replacements = [
+      (
+        '    if profile ~= nil and isHeadsetProfile (device, profile) then',
+        '    if profile ~= nil and (isHeadsetProfile (device, profile) or profile.index == 0 or profile.name == "off") then',
+      ),
+      (
+        '      else\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
+        '      elseif cur_profile.index ~= 0 and cur_profile.name ~= "off" then\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
+      ),
+    ]
+    for old, new in replacements:
+      assert old in text, f"Expected snippet not found in {src_path}:\n{old}"
+      assert text.count(old) == 1, f"Snippet matched multiple times in {src_path}:\n{old}"
+      text = text.replace(old, new, 1)
+
+    open(dst_path, "w", encoding="utf-8").write(text)
+    PY
+  '';
 in
 {
   imports = [ ./media ./audio ];
@@ -68,10 +101,30 @@ in
     enable = true;
     alsa.enable = true;
     pulse.enable = true;
+    wireplumber = {
+      configPackages = [ wireplumberBluezFix ];
+      extraConfig."51-bluez-dont-restore-off" = {
+        "monitor.bluez.rules" = [
+          {
+            matches = [ { "device.name" = "~bluez_card\\..*"; } ];
+            actions.update-props."session.dont-restore-off-profile" = true;
+          }
+        ];
+      };
+    };
   };
   # m4-max: Bluetooth is BCM4388 over PCIe (hci_bcm4377; controller up in
   # lkg-bt-03); driver and firmware come from the NixOS bundle (stage.sh).
-  hardware.bluetooth.enable = true;
+  hardware.bluetooth = {
+    enable = true;
+    # Fix BlueZ 5.87 regression (bluez#2285 / upstream b7d71e506785) where
+    # load_remote_sep() discards cached remote A2DP SEPs on reconnect.
+    package = pkgs.bluez.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ lib.optionals (old.version == "5.87") [
+        ./patches/bluez-a2dp-load-remote-sep.patch
+      ];
+    });
+  };
   services.upower.enable = true;
   security.polkit.enable = true;
   security.pam.services.swaylock = { };
@@ -145,6 +198,8 @@ in
 
   systemd.user.services.tailscale-systray = {
     description = "Tailscale tray icon";
+    # Connect opens the login URL through xdg-open and the desktop browser.
+    path = [ "/run/current-system/sw" ];
     partOf = [ "graphical-session.target" ];
     after = [ "graphical-session.target" ];
     wantedBy = [ "graphical-session.target" ];
@@ -243,6 +298,7 @@ in
     iw # m4-max: brcmfmac diagnostics (the loop's wifi stage uses it)
     xwayland-satellite # X11 apps under niri; niri starts it on demand
     wl-clipboard
+    pulseaudio # pactl client for PipeWire source routing (e.g. Hex mic picker / Bluetooth avoidance)
     brightnessctl
     playerctl
   ];
