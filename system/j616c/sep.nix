@@ -3,37 +3,29 @@
 #   "sepTouchId": true,
 #   "sepXartStartSector": <your Mac's gigalocker start sector>
 # Factory Touch ID sensor firmware stays outside git in /var/lib/os/firmware/apple/.
-{ lib, pkgs, host, ... }:
+{ lib, pkgs, inputs, host, ... }:
 let
   enabled = host.sepTouchId or false;
   xartSector = host.sepXartStartSector or null;
-  sepBio = pkgs.stdenv.mkDerivation {
-    pname = "sep-bio";
-    version = "1";
-    src = ./sep-src;
-    buildPhase = "$CC -O2 -Wall -Wextra -I. -o sep-bio sep-bio.c";
-    installPhase = "install -Dm755 sep-bio $out/bin/sep-bio";
-  };
+  auroraSep = inputs.nixos-aurora.packages.${pkgs.stdenv.hostPlatform.system}.sep;
 in
 {
-  # Always prevent automatic early loading of apple_sep when Touch ID is enabled
+  # Prevent automatic early loading of apple_sep when Touch ID is enabled
   # (j616c-sep.service loads it explicitly with xart_start_sector). When Touch ID
-  # is disabled, load apple_sep in read-only keystore_only=1 mode so t6041-sleep
-  # has the SEP enclave registered for deep sleep without any xART writes.
+  # is disabled, load apple_sep in read-only keystore_only=1 mode so T6041 deep
+  # sleep has the SEP enclave registered without any xART writes.
   boot.blacklistedKernelModules = lib.optionals enabled [ "apple_sep" ];
   boot.extraModprobeConfig = lib.mkIf (!enabled) ''
     options apple_sep keystore_only=1
   '';
 
-  environment.systemPackages = lib.optionals enabled [ sepBio pkgs.keyutils ];
+  environment.systemPackages = lib.optionals enabled [ auroraSep pkgs.keyutils ];
 
   systemd.services.j616c-sep-sleep = lib.mkIf (!enabled) {
     description = "Apple SEP: read-only attach for T6041 deep sleep (apple_sep)";
     wantedBy = [ "multi-user.target" ];
     after = [ "local-fs.target" "systemd-udev-settle.service" ];
-    unitConfig = {
-      ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
-    };
+    unitConfig.ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;

@@ -1,22 +1,22 @@
-# J616c hardware and boot chain. Replaces the Host's detected-hardware.nix,
-# target.nix and gpu.nix/nixos-hardware (x86_64: AMD microcode, amdgpu, GRUB/EFI).
+# J616c (MacBook Pro 16" M4 Max / T6041) hardware and boot chain.
 #
-# Boot chain (unchanged up to the switch_root; DESIGN.md §2):
-#   iBoot -> stage-1 m1n1 (stub "Alpine-M4-Development") -> ESP m1n1/boot.bin
-#   (m1n1 + this kernel's Image.gz + t6041-j616c.dtb + the loop initramfs)
-#   -> loop init: WD1 takeover, partitions read-only except the ESP and p4,
-#   marker check -> switch_root /data /nix/var/nix/profiles/system/init
-#   -> NixOS stage 2 (activation) -> systemd.
-# So: no NixOS initrd, no bootloader. /sbin/init is kept pointing at the current
-# generation (boot.loader.initScript) for the loop's existing handoff.
-{ config, lib, pkgs, host, m4max, inputs, ... }:
+# Boot chain:
+#   iBoot -> enrolled Stage 1 Aura -> ESP m1n1/boot.bin
+#   (Aura Stage 2 + chosen.bootargs + t6041-j616c.dtb + Linux Image.gz + aura_initramfs)
+#   -> NixOS systemd stage-1 initrd (apple-mailbox, apple-sart, nvme_apple, WD1 watchdog)
+#   -> switch-root /sysroot (/nix/var/nix/profiles/system/init) -> systemd stage 2.
+{ config, lib, pkgs, host, inputs, ... }:
 let
-  false' = "${pkgs.coreutils}/bin/false";
-  avdFw = pkgs.buildPackages.callPackage ../media/avd-fw.nix { };
+  auroraPkgs = inputs.nixos-aurora.packages.aarch64-linux;
+  watchdogManager = {
+    WatchdogDevice = "/dev/watchdog0";
+    RuntimeWatchdogSec = "30s";
+    RebootWatchdogSec = "60s";
+  };
 in
 {
   imports = [
-    ./loop.nix
+    inputs.nixos-aurora.nixosModules.hardware
     ./safety.nix
     ./access.nix
     ./firstboot.nix
@@ -26,31 +26,61 @@ in
 
   nixpkgs.hostPlatform = "aarch64-linux";
 
-  # ── Kernel: GravityLinux 3b85d81f656a (profile "system") or aurora-silicon
-  #    9cbdd0734d9e (profile "aurora") + the recipe's patches/configs + nixos.config ─
-  boot.kernelPackages = pkgs.linuxPackagesFor m4max.kernel;
-  # BlueZ needs /dev/uhid before connecting Bluetooth LE mice and keyboards.
+  # Pull binary-cached kernel, Mesa/RustiCL/Lavapipe, AVD VA-API bridge, and
+  # substituter configuration from nixos-aurora without global nixpkgs overlays.
+  aurora.hardware = {
+    substituter.enable = true;
+    kernel.enable = true;
+    graphics.enable = (host.graphics or "aurora") == "aurora";
+    audio.enable = false;    # system/audio/ configures os-audio + speakerguardd-v2 + patched speaker-upgrade
+    firmware.enable = false; # /var/lib/os/firmware + avd-fw + wireless-regdb managed below
+    platform.enable = false; # omit aurora-stub-finish / loginShellInit / NetworkManager drop-ins
+  };
+
+  # Native systemd hardware watchdog handover across initrd and stage 2 (apple_wdt).
+  boot.initrd.systemd.settings.Manager = watchdogManager;
+  systemd.settings.Manager = watchdogManager;
+
+  # Ensure SART DMA filter loads alongside apple-mailbox + nvme_apple in stage-1 initrd,
+  # and /dev/uhid is ready for Bluetooth LE HID in stage 2.
+  boot.initrd.kernelModules = [ "apple-sart" ];
   boot.kernelModules = [ "uhid" ];
-  # The m1n1 bundle carries the bootargs; firmware_class.path lets the kernel load
-  # Mac-extracted vendor firmware at runtime from /var/lib/os/firmware (no Apple blobs in git).
   boot.kernelParams = [ "firmware_class.path=/var/lib/os/firmware" ];
-  # The merged kernel config is read at evaluation time (import from derivation); keep
-  # it in the closure so the Mac can re-evaluate without an x86_64 builder.
-  # (Only the Nix-built kernel reads its config through a derivation; the loop-built
-  # one reads the staged file, which is part of /etc/nixos anyway.)
+
   # Keep flake input sources in the system closure so `os-oobe` can run
   # `nixos-rebuild switch --offline --flake /etc/nixos#j616c` with zero network.
-  system.extraDependencies =
-    [ inputs.nixpkgs.outPath inputs.home-manager.outPath inputs.llm-agents.outPath inputs.hex.outPath inputs.nixos-aurora.outPath ]
-    ++ lib.optional (m4max.kernel.passthru.configIsDerivation or false) m4max.kernel.configfile;
+  system.extraDependencies = [
+    inputs.nixpkgs.outPath
+    inputs.home-manager.outPath
+    inputs.llm-agents.outPath
+    inputs.hex.outPath
+    inputs.nixos-aurora.outPath
+  ];
 
-  # ── No initrd, no bootloader ─────────────────────────────────────────────
-  boot.initrd.enable = false;
+  # ── Stage-1 systemd initrd + direct Aura Stage 2 boot.bin (no GRUB/EFE vars) ──
+  boot.initrd.enable = true;
   boot.loader.grub.enable = false;
   boot.loader.systemd-boot.enable = false;
   boot.loader.efi.canTouchEfiVariables = false;
-  # switch-to-configuration boot/switch writes /sbin/init -> the new generation.
   boot.loader.initScript.enable = true;
+
+  # Reproducible Stage 2 ESP payload (`nix build ~/os/system#boot-bin`).
+  system.build.bootBin =
+    let
+      aura = auroraPkgs.aura;
+      kernel = config.boot.kernelPackages.kernel;
+      initrd = "${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}";
+    in
+    pkgs.runCommand "j616c-boot.bin" { nativeBuildInputs = [ pkgs.gzip pkgs.python3 ]; } ''
+      gzip -nc ${kernel}/Image > Image.gz
+      python3 ${../build-boot-bin.py} \
+        --aura ${aura}/lib/m1n1/m1n1.bin \
+        --dtb ${kernel}/dtbs/apple/t6041-j616c.dtb \
+        --image-gz Image.gz \
+        --initrd ${initrd} \
+        --bootargs-json ${./kernel-bootargs.json} \
+        --out $out
+    '';
 
   # ── Storage: LABEL=os on fresh installs (overridable via host.rootDevice) ──
   fileSystems."/" = {
@@ -58,18 +88,11 @@ in
     fsType = "ext4";
     options = [ "noatime" ];
   };
-  # No swap partition (every other partition is off limits); zram: host-target.nix.
 
-  # ── Firmware: runtime /var/lib/os/firmware + wireless-regdb (zero Apple blobs in store/git) ──
-  hardware.firmware = [ pkgs.wireless-regdb ];
-  # The loop kernel has no FW_LOADER_COMPRESS (gravity and aurora alike): NixOS's
-  # default zstd-compressed firmware tree (*.zst) would be invisible to brcmfmac and
-  # hci_bcm4377. (The GPU and DCP firmware come from iBoot, not /lib/firmware.)
+  # ── Firmware: runtime /var/lib/os/firmware + aurora-avd-fw + wireless-regdb ──
+  hardware.firmware = [ auroraPkgs.avd-fw pkgs.wireless-regdb ];
   hardware.firmwareCompression = "none";
-  # linux-firmware has nothing for this machine (the Host's
-  # enableRedistributableFirmware is an x86 laptop setting).
   hardware.enableRedistributableFirmware = false;
-  # Never clobber firmware_class.path=/var/lib/os/firmware in modprobe.d or stage-2 activate.
   environment.etc."modprobe.d/firmware.conf".text = lib.mkForce "options firmware_class path=/var/lib/os/firmware";
   system.activationScripts.udevd = lib.mkForce ''
     if [ -e /proc/sys/kernel/hotplug ]; then
@@ -82,21 +105,16 @@ in
         ln -sf "$f" "/var/lib/os/firmware/$base"
       fi
     done
-    if [ -e "${avdFw}/lib/firmware/apple/avd-fw-v5-t1.bin" ] && [ ! -e "/var/lib/os/firmware/apple/avd-fw-v5-t1.bin" ]; then
-      ln -sf "${avdFw}/lib/firmware/apple/avd-fw-v5-t1.bin" "/var/lib/os/firmware/apple/avd-fw-v5-t1.bin"
-    fi
+    for f in ${auroraPkgs.avd-fw}/lib/firmware/apple/avd-fw-*.bin; do
+      [ -e "$f" ] || continue
+      base="''${f##*/}"
+      ln -sf "$f" "/var/lib/os/firmware/apple/$base"
+    done
     if [ -e /sys/module/firmware_class/parameters/path ]; then
       echo -n "/var/lib/os/firmware" > /sys/module/firmware_class/parameters/path
     fi
   '';
 
-  # cfg80211 is built-in, so its faux regulatory driver probes at initcall time --
-  # before the kernel mounts the ext4 root -- and the regulatory.db firmware load
-  # always ENOENTs at boot, leaving the regdomain at "00" (world). The db is linked
-  # into /var/lib/os/firmware by the udevd activation script above; reload it once
-  # userspace is up. NL80211_CMD_RELOAD_REGDB re-reads it from firmware_class.path
-  # and re-processes the pending reg hints; brcmfmac then applies the AP's country
-  # IE on association as usual.
   systemd.services.regdb-reload = {
     description = "Reload the kernel regulatory database after the rootfs is mounted";
     wantedBy = [ "sysinit.target" ];
@@ -107,48 +125,27 @@ in
     };
   };
 
-  # ── Kernel behaviour the loop relies on (rootfs/overlay/etc/sysctl.d) ──────
   boot.kernel.sysctl = {
     "kernel.panic" = 0; # a panic hangs and WD1 resets the Mac (never PSCI)
     "kernel.sysrq" = 1;
   };
 
-  # Drivers that would touch Mac hardware the loop keeps away from
-  # (rootfs/overlay/etc/modprobe.d/m4max.conf, CONTRACT: no extra reset paths).
-  # apple_wdt is built in, so its line is documentation only (so is nvmem-apple-spmi
-  # on aurora). Aurora adds modules gravity never built (its asahi.config is mostly
-  # =m): of those, the SMC power button/lid (macsmc-input: logind would act on a
-  # lid close, and there is no suspend) stays refused. With AOP off, also
-  # refuse modular macaudio. For built-in drivers the audio module excludes
-  # the speaker card in WirePlumber. The SMC battery/charger (macsmc-power)
-  # is enabled (reviewed 2026-12-01): it only reads SMC keys at probe (B0AV/CHCE/
-  # CHCC/CH0R/BSFC, features CHTE/CH0C/CH0I/CH0J/CHLS/CHWA, BCF0 size) and
-  # registers macsmc-battery (capacity, voltage, current, health, charge
-  # thresholds) and macsmc-ac (online, limits) — no SMC writes at probe. It
-  # writes SMC charge keys (CHLS/CHWA/CH0C/CHTE/CH0I/CH0J) only when userspace
-  # writes them. Its designed emergency paths are kept: battery voltage below
-  # the design minimum (B0AV < BITV) triggers a forced shutdown after 1500 ms,
-  # and the BCF0 empty flag triggers an orderly poweroff — an exhausted battery
-  # ends in the same WD1/apple_wdt path back to macOS as a normal poweroff.
-  boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} ${false'}\n") ([
-    "apple_wdt" "macsmc-reboot" "macsmc_reboot" "rtc-macsmc" "rtc_macsmc" "spi-apple" "spi_apple"
-    "spmi-apple-controller" "spmi_apple_controller" "tps6598x" "nvmem-apple-efuses"
-    "nvmem_apple_efuses" "nvmem-apple-spmi" "nvmem_apple_spmi" "softdog"
+  # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI
+  # (sep.nix loads spi_apple explicitly with --ignore-install when sepTouchId = true).
+  boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} false\n") ([
+    "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
+    "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
 
-  # No RTC driver (rtc-macsmc is refused above): systemd starts from its build-time
-  # epoch / the last saved clock, timesyncd corrects it once Wi-Fi is up.
   services.timesyncd.enable = true;
 
-  # The HV's virtual UART (ttySAC0), as Alpine's inittab; harmless when absent.
   systemd.services."serial-getty@ttySAC0" = {
     enable = true;
     wantedBy = [ "getty.target" ];
     unitConfig.ConditionPathExists = "/dev/ttySAC0";
   };
 
-  # fwupd (LVFS/UEFI capsules) does not apply to a Mac and must not touch the ESP.
   services.fwupd.enable = lib.mkForce false;
 
-  system.stateVersion = "26.11"; # first NixOS on this disk: the nixpkgs release it starts on
+  system.stateVersion = "26.11";
 }

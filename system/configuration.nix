@@ -1,14 +1,15 @@
-# Mirrored from the Host's /etc/nixos/configuration.nix (forge, 2026-09-29). Changes
-# are marked "m4-max:"; everything else is the Host's text.
+# Core NixOS system configuration for J616c (MacBook Pro 16" M4 Max).
 { lib, pkgs, host, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
 in
 {
   imports = [ ./waydroid.nix ];
-  # ── Nix ─────────────────────────────────────────────────────────────────
-  nixpkgs.config.allowUnfree = true; # chrome, claude-code, nvidia, cuda
 
+  # ── Nix ─────────────────────────────────────────────────────────────────
+  nixpkgs.config.allowUnfree = true; # google-chrome, claude-code
+
+  # Aurora's binary cache is added by `aurora.hardware.substituter` in j616c/default.nix.
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
     trusted-users = [ "root" "@wheel" ];
@@ -26,27 +27,45 @@ in
   };
   services.fstrim.enable = lib.mkDefault false;
 
-  # ── Base system ─────────────────────────────────────────────────────────
-  # m4-max: no bootloader (systemd-boot/GRUB on the Host). m1n1 and the loop
-  # initramfs boot this root; see j616c/default.nix.
-
+  # ── Base system, shell & power ──────────────────────────────────────────
   # Leave /etc/localtime writable on the default OEM image ("UTC"/"") so os-firstboot
   # can apply the harvested macOS timezone immediately; once host.json sets a custom
   # timeZone, NixOS manages it declaratively on later nixos-rebuild switch.
   time.timeZone = if host.timeZone == "" || host.timeZone == "UTC" then null else host.timeZone;
   i18n.defaultLocale = host.locale;
   i18n.extraLocaleSettings.LC_MESSAGES = host.language;
-  # Include every locale in the prebuilt archive; changing locale stays cheap.
   i18n.supportedLocales = [ "all" ];
   console.useXkbConfig = true;
   services.xserver.xkb.layout = host.keyboard;
 
+  zramSwap.enable = true;
+  services.power-profiles-daemon.enable = true;
+
+  # System-wide zsh + oh-my-zsh + direnv defaults so OOBE-created users get them
+  # immediately without waiting for Home Manager activation.
+  programs.zsh = {
+    enable = true;
+    ohMyZsh = {
+      enable = true;
+      theme = "robbyrussell";
+      plugins = [ "git" ];
+    };
+    shellAliases.ls = "lsd";
+    interactiveShellInit = ''
+      export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+    '';
+  };
+  programs.direnv = {
+    enable = true;
+    nix-direnv.enable = true;
+  };
+  users.defaultUserShell = pkgs.zsh;
+
   users.users = lib.optionalAttrs (!isOem) {
     ${host.user} = {
       isNormalUser = true;
-      # video/render: GPU compute for llama.cpp (ROCm needs /dev/kfd)
+      shell = pkgs.zsh;
       extraGroups = [ "wheel" ] ++ lib.optionals (!host.installMedia) [ "video" "render" "input" ];
-      # The installer writes the hash outside the world-readable Nix store.
       hashedPasswordFile = lib.mkIf (!host.installMedia) "/etc/forge/user-password.hash";
     };
   };
@@ -59,36 +78,30 @@ in
     if host.hostname == "j616c" || host.hostname == "os" then "" else host.hostname
   );
   networking.useNetworkd = true;
-  networking.useDHCP = true; # networkd DHCP on every ethernet + wifi link
+  networking.useDHCP = true;
   networking.wireless.iwd = {
     enable = true;
     settings.Settings.AutoConnect = true;
   };
-  systemd.network.wait-online.enable = false; # don't stall boot on wifi
-  services.resolved.enable = true; # also gives Tailscale MagicDNS split DNS
+  systemd.network.wait-online.enable = false;
+  services.resolved.enable = true;
 
-  # m4-max: T6041 S2R deep sleep drops the PCIe link, so the BCM4388 reprobes
+  # T6041 S2R deep sleep drops the PCIe link, so the BCM4388 reprobes
   # asynchronously (~1.7s after wake) as a new wiphy/ifindex (phy0 -> phy1 -> ...).
-  # iwd handles the new wiphy and auto-connects on its own, but DMS 1.6.2 caches
-  # the pre-sleep iwd D-Bus object path and fails Wi-Fi operations with
-  # "No matching method found" until restarted. Run after suspend.target (once
-  # user.slice is thawed), wait for brcmfmac + iwd to register the new Station
-  # object, and restart DMS only when the iwd object path actually changed.
+  # iwd handles the new wiphy and auto-connects on its own, while DMS caches the
+  # pre-sleep iwd D-Bus object path until restarted. Wait for brcmfmac + iwd to
+  # register the new Station object and restart DMS only when the path changed.
   systemd.services.m4max-dms-wifi-resume = lib.mkIf (!isOem) {
     description = "m4-max: refresh DMS after S2R Wi-Fi wiphy reprobe";
     wantedBy = [ "suspend.target" ];
     after = [ "suspend.target" ];
-    serviceConfig = {
-      Type = "simple";
-    };
+    serviceConfig.Type = "simple";
     path = [ pkgs.coreutils pkgs.systemd pkgs.util-linux ];
     script = ''
       set -u
       state_file=/run/m4max-dms-wifi-path
       prev=$(cat "$state_file" 2>/dev/null || true)
 
-      # Wait for brcmfmac's async firmware reprobe (~1.7s) and iwd's D-Bus
-      # registration of the new wiphy/device object (up to 15s).
       cur=""
       phy_idx=""
       i=0
@@ -112,8 +125,6 @@ in
       [ -n "$cur" ] || exit 0
       printf '%s\n' "$cur" > "$state_file"
 
-      # Skip restart if the wiphy/ifindex did not change (e.g. aborted suspend
-      # or hot resume where phy0 stayed intact).
       if [ "$cur" = "$prev" ] || { [ -z "$prev" ] && [ "$phy_idx" = "0" ]; }; then
         exit 0
       fi
@@ -132,13 +143,9 @@ in
     '';
   };
 
-  # Also trigger the refresh on net/wlan0 add so raw rtcwake -m mem /
-  # /sys/power/state sleeps (which bypass suspend.target) refresh DMS too.
   services.udev.extraRules = lib.mkIf (!isOem) ''
     ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="m4max-dms-wifi-resume.service"
   '';
 
-  environment.systemPackages = with pkgs; [ git curl vim ];
-
-  # m4-max: system.stateVersion is set in j616c/default.nix (a new install: 26.11).
+  environment.systemPackages = with pkgs; [ git curl vim python3 ];
 }

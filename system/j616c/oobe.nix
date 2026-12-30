@@ -25,7 +25,6 @@ in
     environment.TERM = "xterm-256color";
     serviceConfig = {
       Type = "oneshot";
-      ExecCondition = "${pkgs.bash}/bin/bash -c 'case $(cat /run/m4max/wdt-mode 2>/dev/null) in loop|product) exit 1;; esac; exit 0'";
       # Switch to tty8, silence kernel printk (dmesg -n 1), AND send SIGRTMIN+21 to PID 1
       # (the official systemd/Plymouth signal that suppresses all `[  OK  ]` console status lines).
       ExecStartPre = [

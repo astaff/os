@@ -1,15 +1,8 @@
-# Apple AVD decode on the Aurora desktop: native H.264, HEVC, VP9 and AV1.
-# HEVC promotion in the kernel is restricted to the qualified T6041 layout.
+# Apple AVD hardware video decode on the Aurora desktop (H.264, HEVC, VP9, AV1).
+# Firmware (`aurora-avd-fw`) and VA-API bridge (`libva-v4l2-request-avd`) come
+# from `nixos-aurora` via `j616c/default.nix` and `aurora.hardware.graphics`.
 { lib, pkgs, host, ... }:
-let
-  firmware = pkgs.buildPackages.callPackage ./avd-fw.nix {};
-  bridge = pkgs.callPackage ./libva-v4l2-request.nix {
-    av1Support = true;
-    hevcSupport = true;
-  };
-in lib.mkIf ((host.graphics or "apple9") == "aurora") {
-  hardware.firmware = [ firmware ];
-  hardware.graphics.extraPackages = [ bridge ];
+lib.mkIf ((host.graphics or "aurora") == "aurora") {
   environment.systemPackages = [ pkgs.v4l-utils pkgs.libva-utils ];
   environment.sessionVariables.LIBVA_DRIVER_NAME = "v4l2_request";
   systemd.user.services.niri.environment.LIBVA_DRIVER_NAME = "v4l2_request";

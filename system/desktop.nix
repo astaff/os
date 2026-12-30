@@ -1,11 +1,12 @@
-# Mirrored from the Host's /etc/nixos/desktop.nix. Changes are marked "m4-max:".
+# Desktop session, Wayland shell (niri + Dux Shell), apps, toolchains, and services.
 { config, lib, pkgs, inputs, host, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
+  rustupBin = lib.getExe' pkgs.rustup "rustup";
 
-  # m4-max: retain Chrome's launcher/flags, with a process-local SME dispatch fix.
-  browser = if (host.graphics or "apple9") == "aurora" then
+  # Retain Chrome's Wayland/GL flags with a process-local SME dispatch fix on M4.
+  browser = if (host.graphics or "aurora") == "aurora" then
     pkgs.callPackage ./media/google-chrome-sme.nix {
       chrome = pkgs.google-chrome.override {
         commandLineArgs = "--ozone-platform=wayland --use-gl=angle --use-angle=gl --enable-features=AcceleratedVideoDecodeLinuxGL";
@@ -22,30 +23,47 @@ in
   services.tailscale = {
     enable = true;
     openFirewall = true;
-    useRoutingFeatures = "client"; # exit nodes + subnet routes
-    extraSetFlags = lib.optionals (!isOem) [ "--operator=${host.user}" ]; # `tailscale up` + tray without sudo
+    useRoutingFeatures = "client";
+    extraSetFlags = lib.optionals (!isOem) [ "--operator=${host.user}" ];
   };
   networking.firewall.trustedInterfaces = [ "tailscale0" ];
 
-  # ── Text login → niri ───────────────────────────────────────────────────
+  # ── Text login → niri + Dux Shell ───────────────────────────────────────
   services.greetd = {
     enable = !host.installMedia;
-    useTextGreeter = true; # keeps boot messages off the TUI
+    useTextGreeter = true;
     settings.default_session = {
       user = "greeter";
       command = "${lib.getExe pkgs.tuigreet} --time --remember --asterisks --cmd niri-session-guarded";
     };
   };
 
-  # Keep kernel printk (e.g. Broadcom brcmfmac init) and systemd status lines off tuigreet's VT;
-  # full logs still go to dmesg / journalctl.
   boot.kernel.sysctl."kernel.printk" = "1 4 1 7";
   systemd.services.greetd.serviceConfig.ExecStartPre = lib.mkBefore [
     "-${pkgs.util-linux}/bin/dmesg -n 1"
     "-${pkgs.coreutils}/bin/kill -RTMIN+21 1"
   ];
 
-  programs.niri.enable = true; # session, portals, gnome-keyring
+  programs.niri.enable = true;
+  programs.dux-shell = {
+    enable = true;
+    plugins.sysDash.src = osDefaults.dmsPlugins.sysDash;
+  };
+
+  # Dux Shell turns on hardware.i2c for external DDC/CI brightness; Mac I2C buses
+  # carry USB-PD controllers (tps6598x is refused) and panel brightness is DCP's.
+  hardware.i2c.enable = lib.mkForce false;
+
+  # T6041 deep sleep (s2idle [deep] via t6041-sleep + Aura S2R mailbox);
+  # hibernation stays disabled (coprocessor firmware state is not restored from an image).
+  systemd.sleep.settings.Sleep = {
+    AllowSuspend = "yes";
+    AllowHibernation = "no";
+    AllowHybridSleep = "no";
+    AllowSuspendThenHibernate = "no";
+    MemorySleepMode = "deep";
+  };
+
   # Fix GNOME/gnome-keyring#206: OpenSession race crashing gnome-keyring-daemon
   # mid-session and respawning it locked (upstream MR !119 + !112 guard).
   nixpkgs.overlays = [
@@ -56,15 +74,13 @@ in
       llama-cpp-agx = final.callPackage ./llm/llama-agx.nix { };
       screen-record = final.callPackage ./screen-record.nix {
         niri = config.programs.niri.package;
-        dms-shell = config.programs.dms-shell.package;
+        dms-shell = config.programs.dux-shell.package;
       };
     })
   ];
-  environment.sessionVariables.NIXOS_OZONE_WL = "1"; # native Wayland Chrome/Electron
+  environment.sessionVariables.NIXOS_OZONE_WL = "1";
 
   # ── Desktop plumbing ────────────────────────────────────────────────────
-  # m4-max: Bluetooth is BCM4388 over PCIe (hci_bcm4377; controller up in
-  # lkg-bt-03); driver and firmware come from the NixOS bundle (stage.sh).
   hardware.bluetooth = {
     enable = true;
     # Fix BlueZ 5.87 regression (bluez#2285 / upstream b7d71e506785) where
@@ -79,7 +95,7 @@ in
   security.polkit.enable = true;
   security.pam.services.swaylock = { };
   programs.dconf = {
-    enable = true; # dark mode preference for GTK/Chrome
+    enable = true;
     profiles.user.databases = [
       {
         settings."org/gnome/desktop/interface".color-scheme = "prefer-dark";
@@ -92,7 +108,7 @@ in
   environment.etc."os".source = osDefaults.osTemplateTree;
 
   # System-wide user units (/etc/systemd/user/) so every user (including OOBE-created
-  # accounts before any nixos-rebuild) gets night-light and Tailscale tray.
+  # accounts before any nixos-rebuild) gets night-light, Tailscale tray, and Rust stable.
   systemd.user.services.night-light = {
     description = "Warm screen at night (4500 K, 19:00-07:00)";
     after = [ "graphical-session.target" ];
@@ -108,7 +124,6 @@ in
 
   systemd.user.services.tailscale-systray = {
     description = "Tailscale tray icon";
-    # Connect opens the login URL through xdg-open and the desktop browser.
     path = [ "/run/current-system/sw" ];
     partOf = [ "graphical-session.target" ];
     after = [ "graphical-session.target" ];
@@ -117,6 +132,21 @@ in
       ExecStart = "${lib.getExe pkgs.tailscale} systray";
       Restart = "on-failure";
       RestartSec = 3;
+    };
+  };
+
+  systemd.user.services.rustup-default-stable = {
+    description = "Default rustup to the latest stable Rust";
+    wantedBy = [ "default.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = toString (pkgs.writeShellScript "rustup-default-stable" ''
+        set -eu
+        ${rustupBin} default >/dev/null 2>&1 || ${rustupBin} default stable
+        ${rustupBin} update stable --no-self-update
+      '');
+      Restart = "on-failure";
+      RestartSec = "5min";
     };
   };
 
@@ -132,8 +162,6 @@ in
   };
 
   # ── Foreign binaries ────────────────────────────────────────────────────
-  # uv-managed Pythons, pip wheels and npm/bun native addons are generic-Linux
-  # ELF files. nix-ld gives them a dynamic loader and the usual shared libs.
   programs.nix-ld = {
     enable = true;
     libraries = with pkgs; [
@@ -148,8 +176,7 @@ in
   };
 
   environment.systemPackages = with pkgs; [
-    # Desktop apps (installed system-wide so OOBE-created users have them in
-    # /run/current-system/sw/{bin,share/applications} immediately on first boot).
+    # Desktop apps
     browser
     zoomWebApp
     ghostty
@@ -167,7 +194,7 @@ in
 
     # Toolchains & runtimes
     rustup
-    gcc # linker for rustc
+    gcc
     pkg-config
     uv
     bun
@@ -176,14 +203,14 @@ in
     direnv
     nix-direnv
 
-    # TUIs (also on waybar clicks)
-    impala # wifi (iwd)
-    bluetui # bluetooth
-    wiremix # audio (PipeWire)
+    # TUIs
+    impala
+    bluetui
+    wiremix
 
     # Media
-    fastfetch # system and hardware summary
-    ffmpeg-full # codecs and VAAPI filters (Aurora AVD via media/default.nix)
+    fastfetch
+    ffmpeg-full
     yt-dlp
     wf-recorder
     slurp
@@ -202,8 +229,8 @@ in
     jq
     pciutils
     usbutils
-    iw # m4-max: brcmfmac diagnostics (the loop's wifi stage uses it)
-    xwayland-satellite # X11 apps under niri; niri starts it on demand
+    iw
+    xwayland-satellite
     wl-clipboard
     brightnessctl
     playerctl

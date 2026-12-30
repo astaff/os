@@ -1,4 +1,5 @@
 [
+  "user4k=on",
   "console=tty0",
   "fbcon=font:TER16x32",
   "loglevel=3",
@@ -11,8 +12,6 @@
   "pd_ignore_unused",
   "nvme_apple.flush_interval=0",
   "log_buf_len=16M",
-  "m4max.daily=1",
   "systemd.unit=graphical.target",
-  "systemd.mask=j616c-sep.service",
-  "systemd.mask=m4max-report.service"
+  "systemd.mask=j616c-sep.service"
 ]

@@ -8,7 +8,6 @@
   "installMedia": false,
   "swapAltSuper": false,
   "scale": 2.0,
-  "kernelBuild": "native",
   "graphics": "aurora",
   "audioAop": true,
   "audioAopAutoProtect": true,

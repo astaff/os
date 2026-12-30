@@ -47,6 +47,7 @@ screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"
 window-rule {
     exclude app-id="^tui\\."
     exclude app-id="^com\\.danklinux\\.dms$"
+    exclude app-id="^dev\\.duxlabs\\.shell"
     exclude app-id="^anomaly\\.hex$"
     open-maximized true
 }

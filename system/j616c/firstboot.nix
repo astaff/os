@@ -6,7 +6,7 @@
 #   3. Mounts the ESP, extracts <ESP>/os-firstboot/firmware{,.tar} (or all_firmware.tar.gz)
 #      into /var/lib/os/firmware/, moves <ESP>/os-firstboot/install-meta.json to
 #      /var/lib/os/install-meta.json (never clobbering /etc/nixos/host.json), and
-#      moves any bundled <ESP>/os-firstboot/weights/*.gguf into /var/lib/models/inkling/
+#      moves any bundled <ESP>/os-firstboot/weights/*.gguf into /var/lib/models/
 #   4. Applies harvested timezone/locale/keyboard from install-meta.json (preserving all
 #      existing /etc/nixos/host.json keys)
 #   5. Unmounts the ESP
@@ -113,9 +113,9 @@ let
           rm -f "$MNT/os-firstboot/install-meta.json"
         fi
         if [ -d "$MNT/os-firstboot/weights" ]; then
-          log "moving bundled weights from ESP/os-firstboot/weights -> /var/lib/models/inkling"
-          mkdir -p /var/lib/models/inkling
-          cp -a "$MNT/os-firstboot/weights/." /var/lib/models/inkling/
+          log "moving bundled weights from ESP/os-firstboot/weights -> /var/lib/models"
+          mkdir -p /var/lib/models
+          cp -a "$MNT/os-firstboot/weights/." /var/lib/models/
           rm -rf "$MNT/os-firstboot/weights"
         fi
         rmdir "$MNT/os-firstboot" 2>/dev/null || true

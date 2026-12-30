@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""Assemble Stage 2 boot.bin for J616c (27.2.1 / 26B131) with Part 4 assertions.
+"""Assemble and verify Stage 2 boot.bin for J616c (T6041 / 27.2.1).
 
-Layout (zero padding between FDT and Image.gz):
-  aura_stage2.bin | chosen.bootargs=<...><spaces>\n (4-byte aligned) | t6041-j616c.dtb | Image.gz
+Layout (zero padding between FDT, Image.gz, and optional aura_initramfs):
+  aura_stage2.bin
+  | chosen.bootargs=<...><spaces>\n (8-byte aligned)
+  | t6041-j616c.dtb
+  | Image.gz
+  [| b"aura_initramfs" + u32_le(len(initrd)) + initrd]
 """
 import argparse
 import gzip
 import json
 import struct
+import zlib
 from pathlib import Path
 
 DCP_UUID_26B131 = b"71F140DC-F18D-31B3-9772-537A5CC8400D"
 GPU_MARKERS = (b"apple,agx-t6041", b"FDT: GPU: T6041")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
+ARM64_KERNEL_MAGIC = b"ARM\x64"
 GZIP_MAGIC = b"\x1f\x8b\x08"
+INITRAMFS_MAGIC = b"aura_initramfs"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 def locate_fdt(data: bytes) -> tuple[int, int]:
@@ -29,48 +37,103 @@ def locate_fdt(data: bytes) -> tuple[int, int]:
         pos = off + 1
 
 
-def verify_boot_bin(boot_bin: bytes) -> None:
+def decompress_initrd(payload: bytes) -> bytes:
+    if payload[:4] == ZSTD_MAGIC:
+        from compression import zstd
+        return zstd.decompress(payload)
+    if payload[:3] == GZIP_MAGIC:
+        return gzip.decompress(payload)
+    raise AssertionError(f"initramfs is neither zstd nor gzip compressed: {payload[:8].hex()}")
+
+
+def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False) -> None:
     fdt_off, fdt_size = locate_fdt(boot_bin)
     aura_part = boot_bin[:fdt_off]
     assert any(m in aura_part for m in GPU_MARKERS), "aura built without ESP_STAGE2=1 (missing T6041 GPU handoff marker)!"
     assert DCP_UUID_26B131 in aura_part, "aura missing 27.2.1 DCP UUID (71F140DC-F18D-31B3-9772-537A5CC8400D)!"
-    assert boot_bin[fdt_off : fdt_off + 4] == FDT_MAGIC, "FDT magic missing!"
+
+    fdt_blob = boot_bin[fdt_off : fdt_off + fdt_size]
+    assert fdt_blob[:4] == FDT_MAGIC, "FDT magic missing!"
+    assert b"apple,j616c" in fdt_blob and b"apple,t6041" in fdt_blob, "FDT is not t6041-j616c.dtb!"
+
     post_fdt = fdt_off + fdt_size
     assert boot_bin[post_fdt : post_fdt + 3] == GZIP_MAGIC, (
         f"Padding or bad magic between FDT and Image.gz at {hex(post_fdt)}: "
         f"{boot_bin[post_fdt : post_fdt + 8].hex()}"
     )
-    kernel_raw = gzip.decompress(boot_bin[post_fdt:])
-    assert DCP_UUID_26B131 in kernel_raw or (
-        b"apple,t6041-dcp" in kernel_raw and b"mBoot-20457.41.3" in kernel_raw
-    ), "kernel missing 27.2.1 DCP/GFX support!"
+
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    kernel_raw = dec.decompress(boot_bin[post_fdt:]) + dec.flush()
+    assert dec.eof, "Truncated Image.gz stream in boot.bin!"
+    assert kernel_raw[0x38:0x3C] == ARM64_KERNEL_MAGIC, "Decompressed Image is not an ARM64 Linux kernel!"
+
+    trailing = dec.unused_data
+    initrd_size = 0
+    if trailing:
+        hdr_len = len(INITRAMFS_MAGIC)
+        assert trailing.startswith(INITRAMFS_MAGIC) and len(trailing) >= hdr_len + 4, (
+            f"Unexpected trailing payload after Image.gz: {trailing[:18]!r}"
+        )
+        (initrd_size,) = struct.unpack_from("<I", trailing, hdr_len)
+        initrd_payload = trailing[hdr_len + 4 :]
+        assert len(initrd_payload) == initrd_size, (
+            f"aura_initramfs length mismatch: header={initrd_size}, actual={len(initrd_payload)}"
+        )
+        cpio = decompress_initrd(initrd_payload)
+        assert b"nvme-apple.ko" in cpio or b"nvme_apple.ko" in cpio, "initrd missing nvme-apple.ko!"
+        assert b"apple-sart.ko" in cpio, "initrd missing apple-sart.ko!"
+        assert (
+            b"apple,t6041-dcp" in cpio or b"apple,t6041-dcp" in kernel_raw
+        ), "neither kernel nor initrd (appledrm.ko) has T6041 DCP support!"
+    else:
+        if require_initrd:
+            raise AssertionError("boot.bin missing required aura_initramfs payload!")
+        assert DCP_UUID_26B131 in kernel_raw or b"apple,t6041-dcp" in kernel_raw, (
+            "monolithic kernel missing T6041 DCP support and no aura_initramfs provided!"
+        )
+
     print(
         f"[verify-boot-bin] PASS: len={len(boot_bin)} fdt_off={hex(fdt_off)} "
-        f"fdt_size={fdt_size} post_fdt={hex(post_fdt)} (0 padding bytes) kernel_raw={len(kernel_raw)}"
+        f"fdt_size={fdt_size} post_fdt={hex(post_fdt)} kernel_raw={len(kernel_raw)} "
+        f"initrd={initrd_size}"
     )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--aura", required=True, type=Path)
-    ap.add_argument("--dtb", required=True, type=Path)
-    ap.add_argument("--image-gz", required=True, type=Path)
+    ap.add_argument("--verify", type=Path, help="Verify an existing boot.bin and exit")
+    ap.add_argument("--aura", type=Path)
+    ap.add_argument("--dtb", type=Path)
+    ap.add_argument("--image-gz", type=Path)
+    ap.add_argument("--initrd", type=Path)
     ap.add_argument("--bootargs-json", type=Path)
     ap.add_argument("--root", default="PARTLABEL=os")
-    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+
+    if args.verify:
+        verify_boot_bin(args.verify.read_bytes())
+        return 0
+
+    if not (args.aura and args.dtb and args.image_gz and args.out):
+        ap.error("--aura, --dtb, --image-gz, and --out are required unless --verify is used")
 
     aura_bytes = args.aura.read_bytes()
     dtb_bytes = args.dtb.read_bytes()
     img_bytes = args.image_gz.read_bytes()
+    initrd_record = b""
+    if args.initrd:
+        initrd_bytes = args.initrd.read_bytes()
+        initrd_record = INITRAMFS_MAGIC + struct.pack("<I", len(initrd_bytes)) + initrd_bytes
 
     if args.bootargs_json:
         params = list(json.loads(args.bootargs_json.read_text()))
     else:
         params = [
+            "user4k=on",
             "console=tty0",
             "fbcon=font:TER16x32",
-            "loglevel=7",
+            "loglevel=3",
             "nokaslr",
             "panic=0",
             "arm64_sw.hvhe=1",
@@ -80,14 +143,10 @@ def main() -> int:
             "pd_ignore_unused",
             "nvme_apple.flush_interval=0",
             "log_buf_len=16M",
-            "m4max.daily=1",
-            "m4max.profile=daily27-trial",
             "systemd.unit=graphical.target",
             "systemd.mask=j616c-sep.service",
-            "systemd.mask=m4max-report.service",
         ]
 
-    # Ensure root=, init=, and firmware_class.path=/var/lib/os/firmware are present
     extra = [
         f"root={args.root}",
         "rootwait",
@@ -101,15 +160,13 @@ def main() -> int:
             params.append(item)
 
     line_prefix = f"chosen.bootargs={' '.join(params)}"
-    # Reserve space so the installer can stamp a 36-char PARTUUID in place, and align to 8 bytes.
-    pad_base = len(aura_bytes) + len(line_prefix.encode("utf-8")) + 1  # +1 for '\n'
+    pad_base = len(aura_bytes) + len(line_prefix.encode("utf-8")) + 1
     pad_spaces = (8 - (pad_base % 8)) % 8
-    # Add extra 32 spaces (multiple of 8) for in-place PARTUUID stamping headroom
     bootargs_bytes = (line_prefix + (" " * (pad_spaces + 32)) + "\n").encode("utf-8")
     assert (len(aura_bytes) + len(bootargs_bytes)) % 8 == 0
 
-    boot_bin = aura_bytes + bootargs_bytes + dtb_bytes + img_bytes
-    verify_boot_bin(boot_bin)
+    boot_bin = aura_bytes + bootargs_bytes + dtb_bytes + img_bytes + initrd_record
+    verify_boot_bin(boot_bin, require_initrd=bool(args.initrd))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(boot_bin)
     print(f"[build-boot-bin] wrote {args.out} ({len(boot_bin)} bytes)")

@@ -2,18 +2,22 @@
   description = "NixOS for MacBook Pro 16\" M4 Max (J616c / T6041) — aurora-silicon + ggml-agx";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f";
+    nixpkgs.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
     home-manager = {
-      url = "github:nix-community/home-manager/7b4c5ec4bedaf1e062bbc1bcaeddbc6bd242aa1b";
+      url = "github:nix-community/home-manager/3c830b3ed879d0919da958ec9f3e30ab54e736bc";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    llm-agents.url = "github:numtide/llm-agents.nix/b59b2c202e20c5a00e6f9a742882567349491fec";
+    nixos-aurora = {
+      url = "github:aurora-silicon/nixos-aurora/549b73126848ec37859c4f313d65aa7910c4085d";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     hex = {
       url = "github:anomalyco/hex/26e54a836bad1398b825bccd436b67eb573004b5";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
-    nixos-aurora.url = "github:aurora-silicon/nixos-aurora";
+    # Kept unfollowed so prebuilt coding-agent binaries substitute from cache.numtide.com.
+    llm-agents.url = "github:numtide/llm-agents.nix/b59b2c202e20c5a00e6f9a742882567349491fec";
   };
 
   outputs =
@@ -34,10 +38,8 @@
         installMedia = false;
         swapAltSuper = false;
         scale = 2.0;
-        kernelBuild = "native";
         graphics = "aurora";
         softwareEgl = false;
-        desktopProbe = false;
         audioAop = true;
         audioAopAutoProtect = true;
         audioRouting = true;
@@ -54,10 +56,10 @@
       isOem = (host.user or "") == "" || (host.user or "") == "user";
 
       nativePkgs = import nixpkgs { system = "aarch64-linux"; };
-      crossPkgs = import nixpkgs { localSystem = "x86_64-linux"; crossSystem = "aarch64-linux"; };
+      auroraSources = lib.importJSON (inputs.nixos-aurora + "/sources.json");
 
       # Exercise the shipped drop-ins together, independent of personal host
-      # options, a prebuilt kernel or an installed NixOS generation.
+      # options or an installed NixOS generation.
       audioTestEnv = let
         cfg = (lib.nixosSystem {
           system = "aarch64-linux";
@@ -69,81 +71,12 @@
         OS_AUDIO_WIREPLUMBER_PATH = cfg.systemd.user.services.wireplumber.environment.XDG_DATA_DIRS;
       };
 
-      # Placeholder kernel used only when evaluating on a fresh git clone before
-      # `./system/build-kernel.sh` has populated `system/j616c/kernel-prebuilt/`.
-      # Allows `nix flake check --no-build` to pass 100% pure with zero IFD, while
-      # failing loudly at build time if the kernel has not been compiled yet.
-      mkKernelPlaceholder = kp:
-        kp.buildPackages.callPackage (
-          { lib, runCommand, ... }:
-          let
-            spec = lib.importJSON ./j616c/kernel/kernel.json;
-            release = "${spec.version}-j616c-nixos";
-            cfg = {
-              isSet = _: true;
-              getValue = _: "y";
-              isYes = _: true;
-              isNo = _: false;
-              isModule = _: false;
-              isEnabled = _: true;
-              isDisabled = _: false;
-            };
-          in
-          runCommand "linux-j616c-unbuilt-${release}"
-            {
-              passthru = {
-                inherit (spec) version;
-                config = cfg;
-                configfile = ./j616c/kernel/recipe-nixos.config;
-                modDirVersion = release;
-                features = { };
-                buildDTBs = false;
-                target = "Image";
-                isHardened = false;
-                isLibre = false;
-                isZen = false;
-                dtbName = "apple/t6041-j616c.dtb";
-                kernelOlder = lib.versionOlder spec.version;
-                kernelAtLeast = lib.versionAtLeast spec.version;
-              };
-            }
-            ''
-              echo "ERROR: system/j616c/kernel-prebuilt/ is missing." >&2
-              echo "Run ./system/build-kernel.sh first to compile aurora-silicon/linux." >&2
-              exit 1
-            ''
-        ) { };
-
-      m4maxFor = host:
-        let
-          kp = if host.kernelBuild == "native" then nativePkgs else crossPkgs;
-        in
-        {
-          kernel =
-            if builtins.pathExists ./j616c/kernel-prebuilt/kernel.release then
-              kp.buildPackages.callPackage ./j616c/kernel-prebuilt.nix {
-                prebuiltDir = builtins.path {
-                  path = ./j616c/kernel-prebuilt;
-                  name = "j616c-kernel-prebuilt";
-                };
-              }
-            else
-              mkKernelPlaceholder kp;
-          loop-wdt = kp.callPackage ./j616c/loop-wdt.nix {
-            src = builtins.path { path = ./j616c/loop-wdt.c; name = "loop-wdt.c"; };
-          };
-          flakeSource = self.outPath;
-        };
-
       desktopSystem = lib.nixosSystem {
-        specialArgs = { inherit inputs host; m4max = m4maxFor host; };
+        specialArgs = { inherit inputs host; };
         modules = [
           ./j616c
           ./configuration.nix
-          ./host-target.nix
           ./desktop.nix
-          ./quick-settings.nix
-          ./rust-default.nix
           ./graphics.nix
           ./mac-keys.nix
           ./j616c/sep.nix
@@ -176,6 +109,7 @@
       devShells.aarch64-linux.default = import ./devshell.nix { pkgs = nativePkgs; };
 
       packages.aarch64-linux = {
+        boot-bin = desktopSystem.config.system.build.bootBin;
         os-audio = nativePkgs.callPackage ./audio/package.nix {
           inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
         };
@@ -189,20 +123,19 @@
         os-oobe = nativePkgs.callPackage ./oobe { };
         isp-dewarp = nativePkgs.callPackage ./j616c/isp-dewarp/package.nix { };
         llama-cpp-agx = nativePkgs.callPackage ./llm/llama-agx.nix { };
-        mesa-rust-cache = nativePkgs.callPackage ./mesa-aurora/rust-cache.nix { };
         offline-sources =
           let
-            kSpec = lib.importJSON ./j616c/kernel/kernel.json;
-            mesaPin = import ./mesa-aurora/source.nix;
-            auraPin = import ./aura-source.nix;
+            fetchAurora = key: nativePkgs.fetchurl {
+              url = auroraSources.${key}.source_url;
+              hash = auroraSources.${key}.nix_hash;
+            };
             llamaPin = import ./llama-cpp-source.nix;
           in
           nativePkgs.linkFarm "os-offline-sources" [
-            { name = "linux"; path = nativePkgs.fetchFromGitHub { owner = kSpec.owner; repo = kSpec.repo; rev = kSpec.base; hash = kSpec.srcHash; }; }
-            { name = "mesa"; path = nativePkgs.fetchFromGitHub { inherit (mesaPin) owner repo rev hash; }; }
-            { name = "aura"; path = nativePkgs.fetchFromGitHub { inherit (auraPin) owner repo rev hash; }; }
+            { name = "linux.tar.gz"; path = fetchAurora "kernel-aurora"; }
+            { name = "mesa.tar.gz"; path = fetchAurora "mesa-aurora"; }
+            { name = "aura.tar.gz"; path = fetchAurora "aura"; }
             { name = "llama.cpp"; path = nativePkgs.fetchFromGitHub { inherit (llamaPin) owner repo rev hash; }; }
-            { name = "mesa-rust-cache"; path = nativePkgs.callPackage ./mesa-aurora/rust-cache.nix { }; }
           ];
       };
 
@@ -213,21 +146,11 @@
         };
         speaker-upgrade = import ./audio/speaker-upgrade.nix inputs.nixos-aurora.packages.aarch64-linux;
         audio = nativePkgs.callPackage ./audio/checks.nix {
-          inherit audioTestEnv;
-          auroraSources = lib.importJSON (inputs.nixos-aurora + "/sources.json");
+          inherit audioTestEnv auroraSources;
           inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
           inherit (self.packages.aarch64-linux) os-audio;
         };
         isp-dewarp = self.packages.aarch64-linux.isp-dewarp;
       };
-
-      packages.x86_64-linux =
-        let
-          m4max = m4maxFor host;
-        in
-        {
-          kernel = m4max.kernel;
-          loop-wdt = m4max.loop-wdt;
-        };
     };
 }

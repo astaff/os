@@ -6,7 +6,7 @@
 #   - /nix/store (full closure + optional offline devShell & sources)
 #   - /nix/var/nix/profiles/system + m4max-registration DB
 #   - /sbin/init -> /nix/var/nix/profiles/system/init
-#   - /var/lib/m4max/commit (native NixOS boot, no Alpine trial tmpfs)
+#   - /var/lib/m4max/commit
 #   - /var/lib/os/firmware (populated on target Mac by the macOS installer)
 #   - /etc/nixos (clean scrubbed flake copy for local self-improvement)
 #
@@ -18,7 +18,7 @@
 #   --out <dir>              Output directory (default: ./build/os-image)
 #   --with-sources           Stage ~/os workspace (AGENTS.md, README.md, real upstream git clones: linux/mesa/aura/llama.cpp)
 #   --sources-cache <dir>    Cache dir for upstream git clones (default: ./build/src-cache)
-#   --with-offline-sources   Pin devShell + Mesa Rust cache in /nix/store (implies --with-sources)
+#   --with-offline-sources   Pin devShell + offline-sources in /nix/store (implies --with-sources)
 #   --keep-raw               Keep uncompressed os-rootfs.img alongside os-rootfs.img.zst
 #   --stage1 <path>          Verify stage-1 bootloader (aura.bin / m1n1.macho)
 #   --boot-bin <path>        Verify stage-2 boot.bin
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
     --boot-bin) BOOT_BIN_PATH="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,22p' "$0"
+      sed -n '2,25p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -97,16 +97,18 @@ case "$SYSTEM" in
   *) die "$SYSTEM is not a NixOS system toplevel" ;;
 esac
 
-# Part 4 build-time verification gates (bootloader, kernel config, AI stack, firmware hygiene)
-log "running Part 4 build-time verification gates"
-python3 - "$SYSTEM" "$STAGE1_PATH" "$BOOT_BIN_PATH" \
-  "$SCRIPT_DIR/j616c/kernel/recipe-aurora-j616c-aop-audio.config" <<'VERIFY_PY'
-import gzip, os, struct, subprocess, sys
+# Build-time verification gates (bootloader, kernel, initrd, AI stack, firmware hygiene)
+log "running build-time verification gates"
+if [[ -n "$BOOT_BIN_PATH" ]]; then
+  python3 "$SCRIPT_DIR/build-boot-bin.py" --verify "$BOOT_BIN_PATH"
+fi
+
+python3 - "$SYSTEM" "$STAGE1_PATH" <<'VERIFY_PY'
+import gzip, os, sys
 from pathlib import Path
 
 system_dir = Path(sys.argv[1])
 stage1_path = Path(sys.argv[2]) if sys.argv[2] else None
-boot_bin_path = Path(sys.argv[3]) if sys.argv[3] else None
 
 # 1. Stage 1 m1n1.macho assertions (when supplied)
 if stage1_path:
@@ -114,62 +116,25 @@ if stage1_path:
     assert b"chosen.aurora,stage1-flavour=dev" in s1, "stage1 missing chosen.aurora,stage1-flavour=dev!"
     assert b"STACKBOT" in s1, "stage1 missing STACKBOT sentinel!"
 
-# 2. Stage 2 boot.bin assertions (when supplied)
-if boot_bin_path:
-    bb = boot_bin_path.read_bytes()
-    fdt_off = -1
-    fdt_size = 0
-    pos = 0
-    while True:
-        off = bb.find(b"\xd0\x0d\xfe\xed", pos)
-        assert off >= 0, "FDT magic missing in boot.bin!"
-        if off % 4 == 0 and off + 40 <= len(bb):
-            ts, od, _, _, ver = struct.unpack_from(">IIIII", bb, off + 4)
-            if 40 <= od < ts and 16 <= ver <= 17 and off + ts <= len(bb):
-                fdt_off, fdt_size = off, ts
-                break
-        pos = off + 1
-    assert b"apple,agx-t6041" in bb[:fdt_off] or b"FDT: GPU: T6041" in bb[:fdt_off], "aura built without ESP_STAGE2=1!"
-    assert b"71F140DC-F18D-31B3-9772-537A5CC8400D" in bb[:fdt_off], "aura missing 27.2.1 DCP UUID!"
-    assert bb[fdt_off + fdt_size : fdt_off + fdt_size + 3] == b"\x1f\x8b\x08", "Padding between FDT and Image.gz!"
-    kraw = gzip.decompress(bb[fdt_off + fdt_size :])
-    assert b"71F140DC-F18D-31B3-9772-537A5CC8400D" in kraw or (b"apple,t6041-dcp" in kraw and b"mBoot-20457.41.3" in kraw), "kernel in boot.bin missing T6041 DCP/GFX support!"
+# 2. Toplevel kernel & initrd assertions
+assert (system_dir / "kernel").exists(), f"missing {system_dir / 'kernel'}!"
+assert (system_dir / "initrd").exists(), f"missing {system_dir / 'initrd'}!"
+kpath = (system_dir / "kernel").resolve()
+kbytes = kpath.read_bytes()
+kraw = gzip.decompress(kbytes) if kbytes[:2] == b"\x1f\x8b" else kbytes
+assert kraw[0x38:0x3C] == b"ARM\x64", "toplevel kernel Image is not an ARM64 Linux kernel!"
+ibytes = (system_dir / "initrd").resolve().read_bytes()
+if ibytes[:4] == b"\x28\xb5\x2f\xfd":
+    from compression import zstd
+    icpio = zstd.decompress(ibytes)
+elif ibytes[:2] == b"\x1f\x8b":
+    icpio = gzip.decompress(ibytes)
+else:
+    raise AssertionError("toplevel initrd is neither zstd nor gzip compressed!")
+assert b"nvme-apple.ko" in icpio or b"nvme_apple.ko" in icpio, "toplevel initrd missing nvme-apple.ko!"
+assert b"apple,t6041-dcp" in icpio or b"apple,t6041-dcp" in kraw, "missing T6041 DCP support in kernel/initrd!"
 
-# 3. Kernel config & T6041 DCP/GFX assertions (from toplevel kernel)
-kcfg = None
-if (system_dir / "kernel").exists():
-    kpath = (system_dir / "kernel").resolve()
-    kdir = kpath.parent
-    if (kdir / "config").is_file():
-        kcfg = (kdir / "config").read_text(errors="ignore")
-    kbytes = kpath.read_bytes()
-    kraw = gzip.decompress(kbytes) if kbytes[:2] == b"\x1f\x8b" else kbytes
-    assert b"71F140DC-F18D-31B3-9772-537A5CC8400D" in kraw or (b"apple,t6041-dcp" in kraw and b"mBoot-20457.41.3" in kraw), "toplevel kernel Image missing T6041 DCP/GFX support!"
-if kcfg is not None:
-    audio = Path(sys.argv[4]).read_text().splitlines()
-    settings = set(kcfg.splitlines())
-    for req in (
-        *(line for line in audio if line.startswith("CONFIG_")),
-        "CONFIG_ARM64_CTXR_EXECMEM=y",
-        "CONFIG_BRCMFMAC=m",
-        "CONFIG_BT_HCIBCM4377=m",
-        "CONFIG_BT_RFCOMM=y",
-        "CONFIG_BT_RFCOMM_TTY=y",
-        "CONFIG_EXFAT_FS=m",
-        "CONFIG_APPLE_CLPC=y",
-        "CONFIG_DRM_ASAHI=y",
-        "CONFIG_DRM_ASAHI_G16=y",
-        "CONFIG_DRM_APPLE=y",
-        "CONFIG_DRM_APPLE_AUDIO=y",
-        "CONFIG_TYPEC_DP_ALTMODE=y",
-        "CONFIG_DRM_AUX_HPD_BRIDGE=y",
-        "CONFIG_MUX_APPLE_DPXBAR=y",
-        "CONFIG_ZRAM=m",
-        "CONFIG_ZRAM_BACKEND_ZSTD=y",
-    ):
-        assert req in settings, f"kernel config missing {req}!"
-
-# 4. Firmware hygiene assertions (no proprietary Apple blobs in NixOS firmware tree; firmware_class.path intact)
+# 3. Firmware hygiene assertions (no proprietary Apple blobs in NixOS firmware tree; firmware_class.path intact)
 fw_conf = system_dir / "etc/modprobe.d/firmware.conf"
 if fw_conf.exists():
     assert "path=/var/lib/os/firmware" in fw_conf.read_text(), "modprobe.d/firmware.conf clobbers /var/lib/os/firmware!"
@@ -180,10 +145,10 @@ if fw_dir.exists():
         for fn in files:
             assert not fn.startswith(("brcmfmac4388", "brcmbt4388", "isp_2224", "mesacal-", "msrk-")), f"Proprietary Apple blob in store firmware: {fn}"
 
-# 5. AI stack assertions
+# 4. AI stack assertions
 llama_srv = system_dir / "sw/bin/llama-server"
 assert llama_srv.exists(), f"missing {llama_srv}!"
-print("[build-image] Part 4 verification gates PASSED")
+print("[build-image] verification gates PASSED")
 VERIFY_PY
 
 rm -rf "$OUT_DIR"
@@ -201,7 +166,7 @@ chmod 1777 "$ST/tmp"
 chmod 1775 "$ST/nix/store"
 chmod 700 "$ST/var/lib/m4max/secrets" "$ST/var/lib/m4max/ssh"
 
-# Profile links, init handoff, NixOS marker, committed mode (no Alpine trial tmpfs)
+# Profile links, init handoff, NixOS marker, committed mode
 ln -s "$SYSTEM" "$ST/nix/var/nix/profiles/system-1-link"
 ln -s system-1-link "$ST/nix/var/nix/profiles/system"
 ln -s /nix/var/nix/profiles "$ST/nix/var/nix/gcroots/profiles"
@@ -215,7 +180,6 @@ tar -C "$SCRIPT_DIR" \
   --exclude='./host.json' \
   --exclude='./j616c/firmware' \
   --exclude='./j616c/sep-firmware' \
-  --exclude='./j616c/isp_2224_01XX.dat' \
   --exclude='audio-tuning' \
   --exclude='./oobe/target' \
   --exclude='*/__pycache__' \
@@ -225,12 +189,12 @@ cp "$SCRIPT_DIR/host.example.json" "$ST/etc/nixos/host.json"
 # Collect Nix closure paths
 EXTRA_ROOTS=()
 if [[ "$WITH_OFFLINE" == "1" ]]; then
-  log "building offline devShell + Mesa Rust cache to include in /nix/store"
+  log "building offline devShell + source archives to include in /nix/store"
   DEV_OUT=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#devShells.aarch64-linux.default")
-  RUST_CACHE_OUT=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#packages.aarch64-linux.mesa-rust-cache")
-  EXTRA_ROOTS+=("$DEV_OUT" "$RUST_CACHE_OUT")
+  SRC_OUT=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#packages.aarch64-linux.offline-sources")
+  EXTRA_ROOTS+=("$DEV_OUT" "$SRC_OUT")
   ln -s "$DEV_OUT" "$ST/nix/var/nix/gcroots/os-devshell"
-  ln -s "$RUST_CACHE_OUT" "$ST/nix/var/nix/gcroots/os-mesa-rust-cache"
+  ln -s "$SRC_OUT" "$ST/nix/var/nix/gcroots/os-offline-sources"
 fi
 
 # Stage ~/os workspace (moved into /home/<user>/os by os-oobe on first boot):
@@ -241,34 +205,33 @@ if [[ "$WITH_SOURCES" == "1" ]]; then
   [[ -f "$OS_ROOT/AGENTS.md" ]] && cp "$OS_ROOT/AGENTS.md" "$ST/var/lib/os/workspace/AGENTS.md"
   [[ -f "$OS_ROOT/README.md" ]] && cp "$OS_ROOT/README.md" "$ST/var/lib/os/workspace/README.md"
 
-  python3 - "$SCRIPT_DIR" "$SOURCES_CACHE" "$ST/var/lib/os/workspace/src" <<'CLONE_PY'
+  AURORA_FLAKE=$(nix flake metadata --json "path:$SCRIPT_DIR" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["locks"]["nodes"]["nixos-aurora"]["locked"]["rev"])')
+  AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.j616c.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
+
+  python3 - "$SCRIPT_DIR" "$AURORA_SOURCES/sources.json" "$SOURCES_CACHE" "$ST/var/lib/os/workspace/src" <<'CLONE_PY'
 import json, pathlib, re, shutil, subprocess, sys
 
 script_dir = pathlib.Path(sys.argv[1])
-cache_dir = pathlib.Path(sys.argv[2])
-dst_root = pathlib.Path(sys.argv[3])
+aurora_sources = json.loads(pathlib.Path(sys.argv[2]).read_text())
+cache_dir = pathlib.Path(sys.argv[3])
+dst_root = pathlib.Path(sys.argv[4])
 
-def parse_nix_pin(path: pathlib.Path):
-    txt = path.read_text()
-    owner = re.search(r'owner\s*=\s*"([^"]+)"', txt).group(1)
-    repo = re.search(r'repo\s*=\s*"([^"]+)"', txt).group(1)
-    rev = re.search(r'rev\s*=\s*"([^"]+)"', txt).group(1)
-    return owner, repo, rev
+txt = (script_dir / "llama-cpp-source.nix").read_text()
+llama_owner = re.search(r'owner\s*=\s*"([^"]+)"', txt).group(1)
+llama_repo = re.search(r'repo\s*=\s*"([^"]+)"', txt).group(1)
+llama_rev = re.search(r'rev\s*=\s*"([^"]+)"', txt).group(1)
 
-k = json.loads((script_dir / "j616c/kernel/kernel.json").read_text())
 specs = [
-    ("linux", k["owner"], k["repo"], k["base"], None),
-    ("mesa", *parse_nix_pin(script_dir / "mesa-aurora/source.nix"), None),
-    ("aura", *parse_nix_pin(script_dir / "aura-source.nix"), None),
-    ("llama.cpp", *parse_nix_pin(script_dir / "llama-cpp-source.nix"), None),
+    ("linux", aurora_sources["kernel-aurora"]["repository"] + ".git", aurora_sources["kernel-aurora"]["commit"]),
+    ("mesa", aurora_sources["mesa-aurora"]["repository"] + ".git", aurora_sources["mesa-aurora"]["commit"]),
+    ("aura", aurora_sources["aura"]["repository"] + ".git", aurora_sources["aura"]["commit"]),
+    ("llama.cpp", f"https://github.com/{llama_owner}/{llama_repo}.git", llama_rev),
 ]
 
-for name, owner, repo, rev, patch in specs:
-    url = f"https://github.com/{owner}/{repo}.git"
+for name, url, rev in specs:
     cpath = cache_dir / name
     marker = cpath / ".pinned-rev"
-    want_marker = f"{rev}:{patch.name if patch else ''}"
-    if not (cpath / ".git").is_dir() or not marker.is_file() or marker.read_text().strip() != want_marker:
+    if not (cpath / ".git").is_dir() or not marker.is_file() or marker.read_text().strip() != rev:
         if cpath.exists():
             shutil.rmtree(cpath)
         cpath.mkdir(parents=True)
@@ -277,12 +240,7 @@ for name, owner, repo, rev, patch in specs:
         subprocess.run(["git", "remote", "add", "origin", url], cwd=cpath, check=True)
         subprocess.run(["git", "fetch", "--depth", "1", "origin", rev], cwd=cpath, check=True)
         subprocess.run(["git", "checkout", "-q", "-B", "main", "FETCH_HEAD"], cwd=cpath, check=True)
-        if patch and patch.is_file():
-            subprocess.run(
-                ["git", "-c", "user.name=os", "-c", "user.email=os@localhost", "am", "-q", str(patch)],
-                cwd=cpath, check=True,
-            )
-        marker.write_text(want_marker + "\n")
+        marker.write_text(rev + "\n")
     else:
         print(f"[build-image] reusing cached git clone {name} @ {rev[:12]}", file=sys.stderr, flush=True)
     dst = dst_root / name

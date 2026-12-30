@@ -170,14 +170,13 @@ let
 
   osTemplateTree = pkgs.runCommand "os-etc-template" { } ''
     mkdir -p \
-      "$out/.config/DankMaterialShell/plugins" \
+      "$out/.config/DankMaterialShell" \
       "$out/.local/state/DankMaterialShell" \
       "$out/.config/niri/dms" \
       "$out/.config/ghostty/themes"
 
     cp ${dmsSettingsJson} "$out/.config/DankMaterialShell/settings.json"
     cp ${dmsPluginSettingsJson} "$out/.config/DankMaterialShell/plugin_settings.json"
-    cp -r ${dmsPlugins.sysDash} "$out/.config/DankMaterialShell/plugins/sysDash"
     : > "$out/.config/DankMaterialShell/.firstlaunch"
     : > "$out/.config/DankMaterialShell/.changelog-1.6"
 
