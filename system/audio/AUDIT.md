@@ -82,10 +82,9 @@ separately. Only a success marker enters the test output. This test starts
 the meeting explicitly. A stable ID cannot establish gapless audio or
 correct automatic call detection.
 
-To verify a complete system after building the kernel, use an absolute
-`path:` reference so Nix can see the local `host.json` and
-`j616c/kernel-prebuilt`. Use separate staging directories for OEM, Hex,
-manual protection, and AOP-off variants.
+To verify a complete system, use an absolute `path:` reference so Nix can see
+the local gitignored `host.json`. Use separate staging directories for OEM,
+Hex, manual protection, and AOP-off variants.
 
 ```sh
 nix build --no-link --print-out-paths \

@@ -40,7 +40,7 @@ in
       install -m 644 ${osDefaults.dmsSessionJson} "$dms_state/session.json"
     fi
     [ -e "$dms_cfg/.firstlaunch" ] || touch "$dms_cfg/.firstlaunch"
-    [ -e "$dms_cfg/.changelog-1.6" ] || touch "$dms_cfg/.changelog-1.6"
+    [ -e "$dms_cfg/.changelog-2.1" ] || printf 'true' > "$dms_cfg/.changelog-2.1"
   '';
 
   # Where rustup/cargo, `bun add -g` and `uv tool install` put binaries.

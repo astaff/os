@@ -87,7 +87,7 @@ in
       llama-cpp-agx = final.callPackage ./llm/llama-agx.nix { };
       screen-record = final.callPackage ./screen-record.nix {
         niri = config.programs.niri.package;
-        dms-shell = config.programs.dux-shell.package;
+        dux-shell = config.programs.dux-shell.package;
       };
     })
   ];
@@ -151,12 +151,16 @@ in
   systemd.user.services.rustup-default-stable = {
     description = "Default rustup to the latest stable Rust";
     wantedBy = [ "default.target" ];
+    after = [ "network-online.target" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = toString (pkgs.writeShellScript "rustup-default-stable" ''
         set -eu
-        ${rustupBin} default >/dev/null 2>&1 || ${rustupBin} default stable
-        ${rustupBin} update stable --no-self-update
+        if ! ${rustupBin} default >/dev/null 2>&1; then
+          ${rustupBin} default stable
+        else
+          ${rustupBin} update stable --no-self-update || true
+        fi
       '');
       Restart = "on-failure";
       RestartSec = "5min";

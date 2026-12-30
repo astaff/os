@@ -139,7 +139,7 @@ pub fn validate_password(password: &str, confirm: &str) -> Result<(), String> {
 }
 
 /// Merge OOBE values and harvested macOS settings into an existing `host.json` object
-/// without dropping any pre-existing hardware/flake keys (`graphics`, `kernelBuild`, `audioAop`, etc.).
+/// without dropping any pre-existing hardware/flake keys (`graphics`, `audioAop`, etc.).
 pub fn merge_host_json(
     existing_raw: Option<&str>,
     hostname: &str,
@@ -233,9 +233,8 @@ fn copy_tree_dereferencing(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Seed `/home/<username>` from `/etc/os` as real writable files (`.pi/agent/`,
-/// DankMaterialShell config/plugins/state, `niri/config.kdl`, Ghostty config/theme,
-/// and `AGENTS.md`).
+/// Seed `/home/<username>` from `/etc/os` as real writable files (Dux Shell
+/// config/state, `niri/config.kdl`, Ghostty config/theme, and `AGENTS.md`).
 pub fn seed_user_home_from_os_template(
     template_dir: &Path,
     target_home: &Path,
@@ -487,7 +486,6 @@ mod tests {
   "keyboard": "us",
   "timeZone": "UTC",
   "scale": 2.0,
-  "kernelBuild": "native",
   "graphics": "aurora",
   "audioAop": true,
   "audioAopAutoProtect": true,
@@ -510,7 +508,6 @@ mod tests {
         assert_eq!(v["keyboard"], "us");
         // All existing hardware keys preserved
         assert_eq!(v["graphics"], "aurora");
-        assert_eq!(v["kernelBuild"], "native");
         assert_eq!(v["audioAop"], true);
         assert_eq!(v["audioAopAutoProtect"], true);
         assert_eq!(v["scale"], 2.0);
@@ -531,7 +528,7 @@ mod tests {
     fn apply_oobe_dry_run_does_not_mutate_disk() {
         let dir = TempDir::new().unwrap();
         let host_json = dir.path().join("host.json");
-        fs::write(&host_json, r#"{"graphics":"aurora","kernelBuild":"native"}"#).unwrap();
+        fs::write(&host_json, r#"{"graphics":"aurora","audioAop":true}"#).unwrap();
         let pw_hash = dir.path().join("user-password.hash");
         let done = dir.path().join(".oobe-done");
         let cfg = ApplyConfig {
@@ -559,21 +556,20 @@ mod tests {
         let target = dir.path().join("home-alice");
 
         fs::create_dir_all(&store).unwrap();
-        fs::create_dir_all(etc_os.join(".pi/agent")).unwrap();
+        fs::create_dir_all(etc_os.join(".config/ghostty")).unwrap();
         fs::create_dir_all(etc_os.join(".config/DankMaterialShell")).unwrap();
         fs::create_dir_all(etc_os.join(".local/state/DankMaterialShell")).unwrap();
 
-        let store_pi = store.join("pi-settings.json");
-        fs::write(&store_pi, r#"{"defaultProvider":"llamacpp","defaultModel":"inkling-2-mini"}"#)
-            .unwrap();
+        let store_cfg = store.join("ghostty-config");
+        fs::write(&store_cfg, "theme = tokyonight-storm\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&store_pi, fs::Permissions::from_mode(0o444)).unwrap();
-            std::os::unix::fs::symlink(&store_pi, etc_os.join(".pi/agent/settings.json")).unwrap();
+            fs::set_permissions(&store_cfg, fs::Permissions::from_mode(0o444)).unwrap();
+            std::os::unix::fs::symlink(&store_cfg, etc_os.join(".config/ghostty/config")).unwrap();
         }
         #[cfg(not(unix))]
-        fs::copy(&store_pi, etc_os.join(".pi/agent/settings.json")).unwrap();
+        fs::copy(&store_cfg, etc_os.join(".config/ghostty/config")).unwrap();
 
         fs::write(
             etc_os.join(".config/DankMaterialShell/settings.json"),
@@ -588,17 +584,17 @@ mod tests {
 
         seed_user_home_from_os_template(&etc_os, &target).unwrap();
 
-        let pi_dst = target.join(".pi/agent/settings.json");
-        let pi_meta = fs::symlink_metadata(&pi_dst).unwrap();
-        assert!(!pi_meta.file_type().is_symlink());
-        assert!(pi_meta.is_file());
+        let cfg_dst = target.join(".config/ghostty/config");
+        let cfg_meta = fs::symlink_metadata(&cfg_dst).unwrap();
+        assert!(!cfg_meta.file_type().is_symlink());
+        assert!(cfg_meta.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(pi_meta.permissions().mode() & 0o777, 0o644);
+            assert_eq!(cfg_meta.permissions().mode() & 0o777, 0o644);
         }
-        // Confirm `pi` can overwrite its own settings freely
-        fs::write(&pi_dst, r#"{"defaultModel":"custom"}"#).unwrap();
+        // Confirm user apps can overwrite seeded config freely
+        fs::write(&cfg_dst, "theme = custom\n").unwrap();
 
         let settings =
             fs::read_to_string(target.join(".config/DankMaterialShell/settings.json")).unwrap();

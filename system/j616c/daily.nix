@@ -6,11 +6,12 @@
   services.ispDewarp.enable = true;
 
   # Apple Silicon 16 KiB page kernel mTHP tuning: keep 32 MiB PMD THP in madvise
-  # mode to avoid sparse-heap bloat, and enable 2 MiB contpte mTHP.
+  # mode to avoid sparse-heap bloat, enable 2 MiB contpte mTHP, and use the 16K
+  # COLLAPSE_MAX_PTES_LIMIT (2047) for khugepaged.
   systemd.tmpfiles.rules = [
     "w- /sys/kernel/mm/transparent_hugepage/hugepages-32768kB/enabled - - - - madvise"
     "w- /sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled - - - - always"
-    "w- /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 256"
+    "w- /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 2047"
   ];
 
   services.udev.extraRules = ''
@@ -30,23 +31,29 @@
     mode = "0755";
   };
 
-  # Unified-memory AGX3 tuning: cap GPU carveout at 85% so 15% (~19 GiB on 128 GiB)
-  # stays reserved for kernel, desktop, and CPU processes under peak local LLM loads.
+  # Unified-memory AGX3 tuning: cap GPU carveout at 85% (~54.4 GiB on 64 GiB M4 Max)
+  # so 15% (~9.6 GiB) stays reserved for kernel, desktop, and CPU processes under
+  # peak local LLM loads. Matches *.gpu across DT revisions (288000000.gpu on 7.4+).
   systemd.services.m4max-gpu-tuning = {
     description = "M4 Max AGX3 GPU memory limit (85%), High Power profile, and P-core IRQ affinity";
     wantedBy = [ "multi-user.target" ];
-    after = [ "systemd-udevd.service" ];
+    wants = [ "aurora-gpu-ready.service" ];
+    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
       ExecStart = pkgs.writeShellScript "m4max-gpu-tuning" ''
         set -euo pipefail
-        if [ -w /sys/devices/platform/28a600000.gpu/gpu_mem_limit_pct ]; then
-          echo 85 > /sys/devices/platform/28a600000.gpu/gpu_mem_limit_pct
-        fi
-        if [ -w /sys/class/platform-profile/platform-profile-0/profile ]; then
-          echo performance > /sys/class/platform-profile/platform-profile-0/profile
-        fi
+        for f in /sys/devices/platform/*.gpu/gpu_mem_limit_pct; do
+          if [ -w "$f" ]; then
+            echo 85 > "$f"
+          fi
+        done
+        for p in /sys/class/platform-profile/platform-profile-*/profile; do
+          if [ -w "$p" ]; then
+            echo performance > "$p"
+          fi
+        done
         gpu_irq="$(${pkgs.gawk}/bin/awk '/28a600000\.mailbox-recv/{sub(/:/, "", $1); print $1; exit}' /proc/interrupts || true)"
         if [ -n "$gpu_irq" ] && [ -w "/proc/irq/$gpu_irq/smp_affinity_list" ]; then
           echo 0,5-9 > "/proc/irq/$gpu_irq/smp_affinity_list"
@@ -58,7 +65,7 @@
   systemd.services.m4max-battery-limit = {
     description = "M4 Max battery longevity charge limit (80% end)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "systemd-udevd.service" ];
+    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -74,7 +81,7 @@
   systemd.services.m4max-fancurve = {
     description = "M4 Max SMC thermal fan curve (silent <55 C, smooth 1350..5777 rpm 60..95 C)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "systemd-udevd.service" ];
+    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" ];
     restartTriggers = [ ./fancurve.py ];
     serviceConfig = {
       Type = "simple";

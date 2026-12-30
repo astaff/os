@@ -19,13 +19,9 @@ let
     currentThemeName = "custom";
     currentThemeCategory = "registry";
     customThemeFile = "${./dms-themes/tokyoNightStorm}/theme.json";
-    cornerRadius = 16;
     displayNameMode = "model";
     mouseNaturalScroll = true;
     touchpadTapToClick = false;
-    touchpadDisableWhileTyping = true;
-    touchpadNaturalScroll = true;
-    controlCenterShowMicPercent = true;
     appIdSubstitutions = [ ];
     networkPreference = "wifi";
     cursorSettings = {
@@ -36,9 +32,9 @@ let
       mango = { cursorHideTimeout = 0; };
     };
     notificationHistoryEnabled = false;
-    keyboardLayoutNameCompactMode = true;
     osdPowerProfileEnabled = true;
     customPowerActionLock = "${lib.getExe pkgs.swaylock} -f";
+    dmsWindowsFloatingSeeded = [ "niri" ];
     barConfigs = [
       {
         id = "default";
@@ -51,12 +47,20 @@ let
         centerWidgets = [ ];
         rightWidgets = [
           "systemTray"
-          "keyboard_layout_name"
+          {
+            id = "keyboard_layout_name";
+            enabled = true;
+            keyboardLayoutNameCompactMode = true;
+          }
           "sysDash"
           "weather"
           "clock"
           "notificationButton"
-          "controlCenterButton"
+          {
+            id = "controlCenterButton";
+            enabled = true;
+            showMicPercent = true;
+          }
         ];
         spacing = 0;
         innerPadding = -4;
@@ -66,11 +70,12 @@ let
         attachToScreenEdge = false;
         transparency = 1;
         widgetTransparency = 1;
+        followInterfaceStyle = true;
+        widgetFollowInterfaceStyle = true;
         squareCorners = false;
         noBackground = false;
         maximizeWidgetIcons = false;
         maximizeWidgetText = false;
-        removeWidgetPadding = false;
         widgetPadding = 8;
         batteryColorMode = "theme";
         gothCornersEnabled = false;
@@ -97,7 +102,7 @@ let
         maximizeDetection = false;
         useOverlayLayer = false;
         scrollEnabled = true;
-        scrollXBehavior = "column";
+        scrollXBehavior = "focusWindow";
         scrollYBehavior = "workspace";
         shadowIntensity = 0;
         shadowOpacity = 60;
@@ -109,7 +114,66 @@ let
         island = false;
       }
     ];
-    configVersion = 18;
+    dockConfigs = [
+      {
+        id = "dock";
+        name = "Dock";
+        enabled = false;
+        screenPreferences = [ "all" ];
+        showOnLastDisplay = true;
+        position = 1;
+        mode = "compact";
+        middleClickAction = "close";
+        taskbarAlign = "center";
+        widgetExpansion = "popout";
+        iconSize = 40;
+        spacing = 4;
+        itemSpacing = 4;
+        margin = 0;
+        bottomGap = 0;
+        transparency = 1;
+        followInterfaceStyle = true;
+        autoHide = false;
+        smartAutoHide = false;
+        useOverlayLayer = false;
+        editOnRightClick = false;
+        showOnFullscreen = false;
+        openOnOverview = false;
+        groupByApp = false;
+        separatePinnedAndRunningApps = false;
+        restoreSpecialWorkspaceOnClick = false;
+        isolateDisplays = false;
+        indicatorStyle = "circle";
+        borderEnabled = false;
+        borderColor = "surfaceText";
+        borderOpacity = 1;
+        borderThickness = 1;
+        launcherEnabled = false;
+        launcherLogoMode = "apps";
+        launcherLogoCustomPath = "";
+        launcherLogoColorOverride = "";
+        launcherLogoSizeOffset = 0;
+        launcherLogoBrightness = 0.5;
+        launcherLogoContrast = 1;
+        maxVisibleApps = 0;
+        maxVisibleRunningApps = 0;
+        showOverflowBadge = true;
+        showTrash = false;
+        trashFileManager = "default";
+        trashCustomCommand = "";
+        magnification = false;
+        magnificationScale = 130;
+        magnificationProfile = "parabolic";
+        magnificationExpand = false;
+        order = [ ];
+        widgets = [
+          { id = "dock_launcher"; widgetId = "dockLauncher"; enabled = true; }
+          { id = "dock_apps"; widgetId = "appsDock"; enabled = true; }
+          { id = "dock_trash"; widgetId = "dockTrash"; enabled = true; }
+        ];
+      }
+    ];
+    configVersion = 42;
   });
 
   dmsPluginSettingsJson = pkgs.writeText "dms-plugin-settings.json" (builtins.toJSON {
@@ -119,7 +183,8 @@ let
   dmsSessionJson = pkgs.writeText "dms-session.json" (builtins.toJSON {
     wallpaperPath = "${./assets/wallpapers/art002e009288orig.jpg}";
     nightModeEnabled = false;
-    configVersion = 4;
+    dockPins = { dock = [ ]; };
+    configVersion = 7;
   });
 
   hexBindings = lib.optionalString (host.hex or false) (lib.concatStringsSep "\n    " [
@@ -143,7 +208,6 @@ let
       include optional=true "dms/input.kdl"
     '';
 
-  # Seed host-specific scaling once; DMS can replace it with the saved layout.
   niriOutputsFile = pkgs.writeText "niri-outputs.kdl" ''
       output "Unknown-1" { scale ${toString host.scale}; }
       output "eDP-1" { scale ${toString host.scale}; }
@@ -178,7 +242,7 @@ let
     cp ${dmsSettingsJson} "$out/.config/DankMaterialShell/settings.json"
     cp ${dmsPluginSettingsJson} "$out/.config/DankMaterialShell/plugin_settings.json"
     : > "$out/.config/DankMaterialShell/.firstlaunch"
-    : > "$out/.config/DankMaterialShell/.changelog-1.6"
+    printf 'true' > "$out/.config/DankMaterialShell/.changelog-2.1"
 
     cp ${dmsSessionJson} "$out/.local/state/DankMaterialShell/session.json"
 

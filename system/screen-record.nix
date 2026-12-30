@@ -23,7 +23,7 @@
 , gawk
 , jq
 , niri
-, dms-shell
+, dux-shell
 }:
 let
   tools = stdenv.mkDerivation {
@@ -68,7 +68,7 @@ writeShellApplication {
     gawk
     jq
     niri
-    dms-shell
+    dux-shell
   ];
   text = ''
     STATE_DIR="''${XDG_RUNTIME_DIR:-/tmp}/screen-record"

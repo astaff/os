@@ -12,6 +12,7 @@ let
     WatchdogDevice = "/dev/watchdog0";
     RuntimeWatchdogSec = "30s";
     RebootWatchdogSec = "60s";
+    KExecWatchdogSec = "60s";
   };
 in
 {
@@ -130,20 +131,19 @@ in
     "kernel.sysrq" = 1;
   };
 
-  # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI
-  # (sep.nix loads spi_apple explicitly with --ignore-install when sepTouchId = true).
-  boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} false\n") ([
+  # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI.
+  # `blacklistedKernelModules` prevents udev modalias autoloading silently (zero
+  # udev-worker error logs); `install <mod> :` blocks accidental modprobe while
+  # allowing `modprobe --ignore-install spi_apple` in sep.nix.
+  boot.blacklistedKernelModules = [
+    "macsmc_reboot" "spi_apple" "tps6598x" "nvmem_apple_efuses" "softdog"
+  ] ++ lib.optionals (!(host.audioAop or false)) [ "snd_soc_macaudio" ];
+  boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} :\n") ([
     "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
     "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd-soc-macaudio" "snd_soc_macaudio" ]);
 
   services.timesyncd.enable = true;
-
-  systemd.services."serial-getty@ttySAC0" = {
-    enable = true;
-    wantedBy = [ "getty.target" ];
-    unitConfig.ConditionPathExists = "/dev/ttySAC0";
-  };
 
   services.fwupd.enable = lib.mkForce false;
 

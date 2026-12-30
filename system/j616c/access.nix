@@ -1,9 +1,5 @@
-# Remote access and the panel/Bluetooth bits of the daily driver
-# (DECISIONS "NixOS daily driver", 2026-10-02).
-{ lib, pkgs, host, config, ... }:
-let
-  isOem = (host.user or "") == "" || (host.user or "") == "user";
-in
+# Remote access, Wi-Fi 5 GHz preference, deep sleep, and backlight defaults for J616c.
+{ lib, pkgs, ... }:
 {
   # ── sshd: key + user password auth, port 22 open on the LAN ──────────────
   services.openssh = {
@@ -17,22 +13,12 @@ in
       PermitRootLogin = "prohibit-password";
     };
   };
-  users.users = lib.optionalAttrs (!isOem) {
-    ${host.user} = {
-      hashedPasswordFile = lib.mkForce "/var/lib/m4max/secrets/user-password.hash";
-    };
-  };
-  # Host keys on the persistent root: in trial mode /etc is a tmpfs (safety.nix).
+  # Host keys on the persistent root.
   services.openssh.hostKeys = [
     { type = "ed25519"; path = "/var/lib/m4max/ssh/ssh_host_ed25519_key"; }
   ];
 
-  # ── Wired USB Ethernet (the j616c link to the Host, or any LAN) ─────────────
-  # Matched by type and driver, not by name. DHCP under the MAC client identifier,
-  # as the loop initramfs's udhcpc asks: the Host's j616c-direct has a single
-  # address and gives it to that identity even while the initramfs's lease is held
-  # (networkd's DUID was refused: mx-nixos-update-native-01). Not required for
-  # "online". Wi-Fi stays with iwd (configuration.nix).
+  # ── Wired USB Ethernet (matched by type and driver, MAC DHCP client ID) ──
   systemd.network.networks."40-usb-ether" = {
     matchConfig = {
       Type = "ether";

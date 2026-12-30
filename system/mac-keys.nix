@@ -150,12 +150,8 @@ let
   };
 in
 {
-  # uinput for the virtual keyboard; input group to read the real ones.
-  # (Anything running as your user can read raw keystrokes via the input group.)
+  # uinput for the virtual keyboard (user group memberships live in configuration.nix).
   hardware.uinput.enable = true;
-  users.users = lib.optionalAttrs ((host.user or "") != "" && (host.user or "") != "user") {
-    ${host.user}.extraGroups = [ "input" "uinput" ];
-  };
 
   # xremap grabs the physical Apple MTP keyboard and re-emits keys via uinput,
   # which libinput treats as an external keyboard and won't pair with the

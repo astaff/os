@@ -251,6 +251,14 @@ static int v4l2_open_dev(struct app_state *app)
 		return -errno;
 	}
 
+	/* Re-try sysfs distortion calibration if pw-isp-dewarp started before
+	 * modular apple_isp finished probing 580000000.isp. */
+	if (!app->calib.from_sysfs) {
+		pthread_mutex_lock(&app->vk_mtx);
+		isp_lens_calib_load(&app->calib, app->dist_path);
+		pthread_mutex_unlock(&app->vk_mtx);
+	}
+
 	uint32_t want_w = app->req_in_w;
 	uint32_t want_h = app->req_in_h;
 	if (want_w == 0 || want_h == 0) {

@@ -1,7 +1,7 @@
 # Optional Apple SEP / Touch ID support (disabled by default).
 # Enable in host.json with:
-#   "sepTouchId": true,
-#   "sepXartStartSector": <your Mac's gigalocker start sector>
+#   "sepTouchId": true
+#   (and optional "sepXartStartSector": <your Mac's gigalocker start sector>)
 # Factory Touch ID sensor firmware stays outside git in /var/lib/os/firmware/apple/.
 { lib, pkgs, inputs, host, ... }:
 let
@@ -11,13 +11,13 @@ let
 in
 {
   # Prevent automatic early loading of apple_sep when Touch ID is enabled
-  # (j616c-sep.service loads it explicitly with xart_start_sector). When Touch ID
-  # is disabled, load apple_sep in read-only keystore_only=1 mode so T6041 deep
-  # sleep has the SEP enclave registered without any xART writes.
+  # (j616c-sep.service loads it explicitly via aurora-sep-load once /var/lib is up).
+  # When Touch ID is disabled, load apple_sep in read-only keystore_only=1 mode so
+  # T6041 deep sleep has the SEP enclave registered without persistent xART state.
   boot.blacklistedKernelModules = lib.optionals enabled [ "apple_sep" ];
-  boot.extraModprobeConfig = lib.mkIf (!enabled) ''
-    options apple_sep keystore_only=1
-  '';
+  boot.extraModprobeConfig =
+    lib.optionalString (!enabled) "options apple_sep keystore_only=1\n"
+    + lib.optionalString (enabled && xartSector != null) "options apple_sep xart_start_sector=${toString xartSector}\n";
 
   environment.systemPackages = lib.optionals enabled [ auroraSep pkgs.keyutils ];
 
@@ -33,10 +33,11 @@ in
     };
   };
 
-  systemd.services.j616c-sep = lib.mkIf (enabled && xartSector != null) {
-    description = "Apple SEP: trusted keys and Touch ID (apple_sep)";
+  systemd.services.j616c-sep = lib.mkIf enabled {
+    description = "Apple SEP: trusted keys and Touch ID (aurora-sep-load)";
     wantedBy = [ "multi-user.target" ];
     after = [ "local-fs.target" "systemd-udev-settle.service" ];
+    path = [ pkgs.kmod pkgs.keyutils pkgs.gnugrep ];
     unitConfig = {
       RequiresMountsFor = "/var/lib";
       ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
@@ -48,7 +49,8 @@ in
         "${pkgs.util-linux}/bin/blockdev --setrw /dev/disk/by-partlabel/iBootSystemContainer"
         "${pkgs.kmod}/bin/modprobe --ignore-install spi_apple"
       ];
-      ExecStart = "${pkgs.kmod}/bin/modprobe apple_sep xart_writes=1 provision_keybag=0 xart_start_sector=${toString xartSector}";
+      ExecStart = "${auroraSep}/libexec/aurora-sep-load";
+      TimeoutStartSec = 180;
     };
   };
 }

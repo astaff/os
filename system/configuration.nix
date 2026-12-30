@@ -65,8 +65,8 @@ in
     ${host.user} = {
       isNormalUser = true;
       shell = pkgs.zsh;
-      extraGroups = [ "wheel" ] ++ lib.optionals (!host.installMedia) [ "video" "render" "input" ];
-      hashedPasswordFile = lib.mkIf (!host.installMedia) "/etc/forge/user-password.hash";
+      extraGroups = [ "wheel" ] ++ lib.optionals (!host.installMedia) [ "video" "audio" "render" "input" "uinput" ];
+      hashedPasswordFile = lib.mkIf (!host.installMedia) "/var/lib/m4max/secrets/user-password.hash";
     };
   };
 

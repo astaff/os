@@ -144,7 +144,6 @@ def main() -> int:
             "nvme_apple.flush_interval=0",
             "log_buf_len=16M",
             "systemd.unit=graphical.target",
-            "systemd.mask=j616c-sep.service",
         ]
 
     extra = [

@@ -52,7 +52,7 @@ window-rule {
     open-maximized true
 }
 
-// Wifi / bluetooth / audio TUIs opened from waybar float like macOS popovers
+// Wifi / bluetooth / audio TUIs float like macOS popovers
 window-rule {
     match app-id="^tui\\."
     open-floating true
