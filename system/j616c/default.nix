@@ -11,8 +11,6 @@
 # generation (boot.loader.initScript) for the loop's existing handoff.
 { config, lib, pkgs, host, m4max, inputs, ... }:
 let
-  hasIds = builtins.pathExists ./ids.nix;
-  ids = if hasIds then import ./ids.nix else null;
   false' = "${pkgs.coreutils}/bin/false";
   avdFw = pkgs.buildPackages.callPackage ../media/avd-fw.nix { };
 in
@@ -23,7 +21,7 @@ in
     ./access.nix
     ./firstboot.nix
     ./oobe.nix
-    ./camera-overlay.nix
+    ./isp-dewarp.nix
   ];
 
   nixpkgs.hostPlatform = "aarch64-linux";
@@ -54,11 +52,11 @@ in
   # switch-to-configuration boot/switch writes /sbin/init -> the new generation.
   boot.loader.initScript.enable = true;
 
-  # ── Storage: LABEL=os on fresh installs; falls back to ids.nix or host.rootDevice ──
+  # ── Storage: LABEL=os on fresh installs (overridable via host.rootDevice) ──
   fileSystems."/" = {
-    device = host.rootDevice or (if hasIds then "/dev/disk/by-partuuid/${ids.rootPartuuid}" else "/dev/disk/by-label/os");
+    device = host.rootDevice or "/dev/disk/by-label/os";
     fsType = "ext4";
-    options = [ "noatime" ]; # as the Host's target.nix
+    options = [ "noatime" ];
   };
   # No swap partition (every other partition is off limits); zram: host-target.nix.
 

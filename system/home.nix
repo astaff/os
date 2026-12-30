@@ -1,28 +1,23 @@
-# Mirrored from the Host's /etc/nixos/home.nix. Changes are marked "m4-max:".
+# Home Manager user environment: dotfiles, themes, DMS writable seeds, niri/Ghostty/mpv
+# config, mimeapps, zsh, and optional Hex dictation.
 # User-facing desktop/CLI packages and system-wide user units live in desktop.nix
-# so OOBE-created users have them immediately; this module manages dotfiles,
-# themes, DMS/pi writable seeds, niri/Ghostty/mpv config, and Home Manager state.
+# so OOBE-created users have them immediately.
 { lib, pkgs, host, ... }:
 let
   osDefaults = import ./os-defaults.nix { inherit lib pkgs host; };
-
-  # Open a TUI in its own floating ghostty window (niri floats app-id tui.*)
-  tui = name: cmd: "${lib.getExe pkgs.ghostty} --class=tui.${name} -e ${cmd}";
+  hasGpu = (host.graphics or "aurora") == "aurora";
 in
 {
-  imports = [ ./inkling ] ++ lib.optional (host.hex or false) ./audio/hex.nix;
+  imports = lib.optional (host.hex or false) ./audio/hex.nix;
 
   home.username = host.user;
   home.homeDirectory = "/home/${host.user}";
   home.stateVersion = "26.05";
 
-  # System-wide agent guide for local/remote coding agents (including pi + Inkling).
+  # System-wide agent guide for local/remote coding agents.
   home.file."AGENTS.md".source = ./AGENTS.md;
 
-  # Dedicated Inkling-2-Mini pi config (qwen-server.service is system-wide in desktop.nix).
-  services.inkling.enable = true;
-
-  # Earthrise default wallpaper + Tokyo Night Storm theme + DankMaterialShell toolbar plugins.
+  # Earthrise default wallpaper + Tokyo Night Storm theme + DankMaterialShell toolbar plugin.
   home.file."Pictures/Wallpapers/art002e009288orig.jpg".source = ./assets/wallpapers/art002e009288orig.jpg;
 
   xdg.configFile."DankMaterialShell/themes/tokyoNightStorm" = {
@@ -31,10 +26,6 @@ in
   };
   xdg.configFile."DankMaterialShell/plugins/sysDash" = {
     source = osDefaults.dmsPlugins.sysDash;
-    recursive = true;
-  };
-  xdg.configFile."DankMaterialShell/plugins/camOverlay" = {
-    source = osDefaults.dmsPlugins.camOverlay;
     recursive = true;
   };
 
@@ -56,17 +47,24 @@ in
     [ -e "$dms_cfg/.changelog-1.6" ] || touch "$dms_cfg/.changelog-1.6"
   '';
 
-  # Desktop & CLI apps are installed system-wide in desktop.nix so OOBE-created users
-  # get them immediately in /run/current-system/sw/{bin,share/applications}.
-
-  # Where rustup/cargo, `bun add -g` and `uv tool install` put binaries
+  # Where rustup/cargo, `bun add -g` and `uv tool install` put binaries.
   home.sessionPath = [
     "$HOME/.cargo/bin"
     "$HOME/.bun/bin"
     "$HOME/.local/bin"
   ];
 
-  programs.bash.enable = true; # needed so sessionPath/variables get sourced
+  programs.bash.enable = true; # sources sessionPath/variables
+  programs.zsh = {
+    enable = true;
+    oh-my-zsh = {
+      enable = true;
+      theme = "robbyrussell";
+      plugins = [ "git" ];
+    };
+    shellAliases.ls = "lsd";
+  };
+
   programs.git = {
     enable = true;
     settings = {
@@ -77,41 +75,40 @@ in
       include.path = "~/.config/git/local.config";
     };
   };
-  programs.direnv = {
-    enable = true;
-    nix-direnv.enable = true; # per-project `use flake` shells for native deps
-  };
 
-  programs.ghostty = {
-    enable = true;
-    settings = {
-      font-family = [ "JetBrains Mono" "JetBrainsMono Nerd Font" "Noto Color Emoji" ];
-      theme = "tokyonight-storm";
-      font-size = 12; # m4-max: niri scales the whole output (host.scale)
-      window-padding-x = 8;
-      window-padding-y = 6;
-      # Cmd+K arrives as Ctrl+Shift+K (see mac-keys.nix)
-      keybind = [ "ctrl+shift+k=clear_screen" ];
-    };
-  };
-
+  # Ghostty config shared from os-defaults.nix (single source of truth for OOBE + HM).
+  xdg.configFile."ghostty/config".text = osDefaults.ghosttyConfigText;
   xdg.configFile."ghostty/themes/tokyonight-storm".source = ./ghostty-storm;
   xdg.configFile."ghostty/LICENSE-tokyonight".source = ./LICENSE-tokyonight;
 
-  # ── Video: mpv on Vulkan (libplacebo) with zero-copy hardware decode ────
+  # Default browser & Zoom URL scheme handlers.
+  xdg.mimeApps = {
+    enable = true;
+    defaultApplications = {
+      "text/html" = "google-chrome.desktop";
+      "x-scheme-handler/http" = "google-chrome.desktop";
+      "x-scheme-handler/https" = "google-chrome.desktop";
+      "x-scheme-handler/about" = "google-chrome.desktop";
+      "x-scheme-handler/unknown" = "google-chrome.desktop";
+      "x-scheme-handler/zoommtg" = "zoom-meetings.desktop";
+      "x-scheme-handler/zoomus" = "zoom-meetings.desktop";
+    };
+  };
+
+  # ── Video: mpv with hardware decode (AVD VAAPI via media/default.nix) ───
   programs.mpv = {
     enable = true;
     scripts = with pkgs.mpvScripts; [
       uosc # modern, mouse-friendly UI
       thumbfast # seekbar thumbnails
-      mpris # media keys / waybar
+      mpris # media keys
     ];
     config = {
       profile = "high-quality";
-      vo = if host.gpu == "none" then "dmabuf-wayland,wlshm" else "gpu-next";
-      hwdec = if host.gpu == "nvidia" then "nvdec,vulkan,auto-safe" else if host.gpu == "none" then "no" else "vulkan,vaapi,auto-safe";
-      video-sync = if host.gpu == "none" then "audio" else "display-resample";
-      interpolation = host.gpu != "none";
+      vo = if hasGpu then "gpu-next" else "dmabuf-wayland,wlshm";
+      hwdec = if hasGpu then "vaapi-copy" else "no";
+      video-sync = if hasGpu then "display-resample" else "audio";
+      interpolation = hasGpu;
       tscale = "oversample";
       osc = false; # uosc replaces it
       osd-bar = false;
@@ -139,45 +136,7 @@ in
     fi
   '';
 
-  programs.fuzzel.enable = true; # Spotlight (Cmd+Space)
   programs.swaylock.enable = true; # lock (Cmd+Ctrl+Q)
-  services.mako.enable = true; # notifications
-
-  programs.waybar = {
-    enable = true;
-    systemd.enable = true; # starts with niri-session's graphical-session.target
-    settings.main = {
-      layer = "top";
-      height = 26;
-      modules-left = [ "niri/workspaces" ];
-      modules-center = [ "clock" ];
-      modules-right = [
-        "cpu"
-        "memory"
-        "pulseaudio"
-        "bluetooth"
-        "network"
-        "battery"
-        "tray"
-      ];
-      clock.format = "{:%a %d %b  %H:%M}";
-      network.on-click = tui "wifi" (lib.getExe pkgs.impala);
-      bluetooth.on-click = tui "bluetooth" (lib.getExe pkgs.bluetui);
-      pulseaudio.on-click = tui "audio" (lib.getExe pkgs.wiremix);
-    };
-  };
-
-  services.swayidle = {
-    enable = false;
-    timeouts = [
-      {
-        timeout = 600;
-        command = "${lib.getExe pkgs.swaylock} -f";
-      }
-      # m4-max: no power-off-monitors (the Host has it at 900 s): powering the panel
-      # down crashes the DCP firmware (black screen until a reboot), see DESIGN.md §9.
-    ];
-  };
 
   home.pointerCursor = {
     enable = true;
@@ -186,6 +145,4 @@ in
     size = 24;
     gtk.enable = true;
   };
-
-  dconf.settings."org/gnome/desktop/interface".color-scheme = "prefer-dark";
 }

@@ -3,9 +3,6 @@
 { lib, pkgs, host, config, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
-  # The Host's public key (~/.ssh/id_ed25519_mac.pub, the key the Host already uses
-  # for this Mac). Public only; stage.sh copies nothing else from ~/.ssh.
-  hostKeys = lib.optional (builtins.pathExists ../authorized_keys.pub) (lib.fileContents ../authorized_keys.pub);
 in
 {
   # ── sshd: key + user password auth, port 22 open on the LAN ──────────────
@@ -20,17 +17,10 @@ in
       PermitRootLogin = "prohibit-password";
     };
   };
-  users.users = (lib.optionalAttrs (!isOem) {
+  users.users = lib.optionalAttrs (!isOem) {
     ${host.user} = {
-      openssh.authorizedKeys.keys = hostKeys;
-      # Per-install secret that survives trial mode: the Host keeps its hash in
-      # /etc/forge; here /etc is a tmpfs until the commit (safety.nix), so the hash
-      # lives on the root's /var (0700 dir, 0600 file, never in the store) and every
-      # trial boot recreates the account from it.
       hashedPasswordFile = lib.mkForce "/var/lib/m4max/secrets/user-password.hash";
     };
-  }) // {
-    root.openssh.authorizedKeys.keys = hostKeys;
   };
   # Host keys on the persistent root: in trial mode /etc is a tmpfs (safety.nix).
   services.openssh.hostKeys = [

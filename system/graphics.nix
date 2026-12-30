@@ -4,7 +4,6 @@
 #   - Optional fallback: set `"softwareEgl": true` in host.json to allow llvmpipe in niri.
 { lib, pkgs, host, ... }:
 let
-  llama-cpp = pkgs.callPackage ./inkling/llama-agx.nix { };
   softwareEgl = host.softwareEgl or false;
   sessionEnv =
     lib.optionalAttrs softwareEgl { NIRI_ALLOW_SOFTWARE_EGL = "1"; }
@@ -56,7 +55,6 @@ in
 
   environment.systemPackages = [
     niriSessionGuarded
-    llama-cpp
     pkgs.vulkan-tools
     pkgs.mesa-demos
     pkgs.glmark2

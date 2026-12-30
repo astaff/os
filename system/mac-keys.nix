@@ -16,10 +16,6 @@ let
   niri = action: {
     launch = [ (lib.getExe config.programs.niri.package) "msg" "action" ] ++ action;
   };
-  screenRecord = pkgs.callPackage ./screen-record.nix {
-    niri = config.programs.niri.package;
-    dms-shell = config.programs.dms-shell.package;
-  };
 
   terminals = [ "/ghostty/" "/^tui[.]/" "/kitty|alacritty|foot|wezterm/" ];
   browsers = [ "/chrom/" "/firefox/" ];
@@ -115,7 +111,7 @@ let
     "Super-Shift-3" = niri [ "screenshot-screen" ];
     "Super-Shift-4" = niri [ "screenshot" ];
     "Super-Shift-5" = niri [ "screenshot-window" ];
-    "Super-Shift-6" = { launch = [ (lib.getExe screenRecord) ]; };
+    "Super-Shift-6" = { launch = [ (lib.getExe pkgs.screen-record) ]; };
     "Super-Ctrl-f" = niri [ "fullscreen-window" ];
     "C-left" = niri [ "focus-workspace-up" ]; # previous Space
     "C-right" = niri [ "focus-workspace-down" ]; # next Space

@@ -42,11 +42,4 @@
     AllowSuspendThenHibernate = "no";
     MemorySleepMode = "deep";
   };
-
-  home-manager.users = lib.optionalAttrs ((host.user or "") != "" && (host.user or "") != "user") {
-    ${host.user} = {
-      programs.waybar.enable = lib.mkForce false;
-      services.mako.enable = lib.mkForce false;
-    };
-  };
 }

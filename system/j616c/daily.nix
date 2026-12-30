@@ -1,5 +1,5 @@
-# J616c daily hardware integration: SMC thermal fan curve, Apple ISP 60 Hz setup,
-# zero-copy Vulkan factory-calibrated PipeWire camera dewarp, DMA-heap/CEC/accel
+# J616c daily hardware integration: SMC thermal fan curve, 80% battery charge limit,
+# Apple ISP 60 Hz setup, zero-copy Vulkan factory lens dewarp, DMA-heap/CEC/accel
 # udev rules, and ANE diagnostics.
 { lib, pkgs, ... }:
 let
@@ -10,31 +10,16 @@ let
   '';
 in
 {
-  # Boot command line + runtime vendor firmware path (/var/lib/os/firmware) +
-  # 85% AGX GPU memory ceiling (~52.9 GiB on 64 GiB M4 Max for 128K Q8_0 + GUI headroom).
-  boot.kernelParams = lib.mkForce ((lib.importJSON ./kernel-bootargs.json) ++ [
-    "firmware_class.path=/var/lib/os/firmware"
-    "aurora.mem_limit_pct=85"
-    "aurora.client_mem_limit_pct=85"
-  ]);
-
-  # Match macOS 27.2.1 (26B131) 0xc11f MLVNR thresholds (14x enter / 11x exit):
-  # daylight uses ISP Band0 TNR + MBNR + RNF + 2x2-SSAA without stacking dark-room
-  # ANE MLVNR (which locks smooth moving skin in daylight); ANE MLVNR auto-engages
-  # in low light at >= 14x gain. Also baked into kernel patch 0006.
-  boot.extraModprobeConfig = ''
-    options apple_isp mlvnr_enter_gain=3584 mlvnr_exit_gain=2816
-  '';
-
-  # H16 ANE (ane_t6021) auto-loads at boot on macOS 27.2 (26B123), exposes
-  # /dev/accel/accel0 (ABI 3), and parks itself via runtime PM when idle.
-  # All live camera denoising (Band0 TNR + MBNR + RNF + ISP<->ANE MLVNR) runs
-  # inside kernel apple-isp + ANE hardware; services.cameraOverlay handles
-  # zero-copy Apple ISP lens dewarp and generalized external USB UVC overlays.
+  # Kernel bootargs are baked into m1n1/boot.bin from ./kernel-bootargs.json by
+  # build-boot-bin.py; m4max-gpu-tuning below applies GPU memory limit & profile at boot.
+  # H16 ANE (ane_t6021) auto-loads at boot, exposes /dev/accel/accel0, and parks via
+  # runtime PM when idle. All live camera denoising (Band0 TNR + MBNR + RNF + ISP<->ANE
+  # MLVNR) runs inside upstream apple-isp + ANE hardware; services.ispDewarp handles
+  # zero-copy Vulkan factory lens dewarp for the built-in camera.
 
   environment.systemPackages = [ diagnostics ];
 
-  services.cameraOverlay.enable = true;
+  services.ispDewarp.enable = true;
 
   services.udev.extraRules = ''
     SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

@@ -14,7 +14,6 @@
  *     -> PipeWire SPA_DATA_DmaBuf (0 CPU copies!) or SPA_DATA_MemFd fallback
  */
 #define _GNU_SOURCE
-#include "nv12_overlay.h"
 #include "vk_dewarp.h"
 
 #include <errno.h>
@@ -107,9 +106,6 @@ struct app_state {
 	size_t v4l2_sizeimage;
 	struct v4l2_dmabuf_slot vbufs[V4L2_BUFS];
 	uint32_t n_vbufs;
-
-	/* Optional lazy H16 ANE SVG overlay (0 ANE programs while idle or mode=none) */
-	Nv12Overlay *overlay;
 };
 
 static struct app_state *g_app = NULL;
@@ -563,18 +559,13 @@ static void *worker_fn(void *arg)
 {
 	struct app_state *app = arg;
 	uint64_t fnum = 0;
-	uint64_t idle_ticks = 0;
 
 	while (!atomic_load(&app->quit)) {
 		if (!atomic_load(&app->streaming)) {
 			if (app->v4l2_fd >= 0) {
 				fprintf(stderr, "pw-isp-dewarp: client disconnected, closing %s\n",
 					app->video_dev);
-				nv12_overlay_unload(app->overlay);
 				v4l2_close_dev(app);
-				nv12_overlay_write_status(app->overlay, false, 0.0);
-			} else if ((idle_ticks++ % 25u) == 0 && nv12_overlay_poll_mode(app->overlay)) {
-				nv12_overlay_write_status(app->overlay, false, 0.0);
 			}
 			usleep(20000);
 			continue;
@@ -582,13 +573,11 @@ static void *worker_fn(void *arg)
 
 		if (app->v4l2_fd < 0) {
 			load_config_file(app->config_path, &app->cfg, &app->cfg_mtime);
-			nv12_overlay_poll_mode(app->overlay);
 			if (v4l2_open_dev(app) < 0) {
 				usleep(250000);
 				continue;
 			}
 			fnum = 0;
-			nv12_overlay_write_status(app->overlay, true, (double)app->fps);
 		}
 
 		if ((fnum % 15u) == 0) {
@@ -601,8 +590,6 @@ static void *worker_fn(void *arg)
 					app->cfg.zoom, app->cfg.pan_x, app->cfg.pan_y,
 					app->cfg.bypass, app->cfg.flip_h);
 			}
-			if (nv12_overlay_poll_mode(app->overlay))
-				nv12_overlay_write_status(app->overlay, true, (double)app->fps);
 		}
 
 		struct pollfd pfd = { .fd = app->v4l2_fd, .events = POLLIN };
@@ -671,21 +658,6 @@ static void *worker_fn(void *arg)
 			}
 			pthread_mutex_unlock(&app->vk_mtx);
 
-			/* Lazy H16 ANE SVG overlay: only runs when mode != none AND fnum >= 1
-			 * (guarantees apple-isp already attached its ANE peer endpoint cleanly). */
-			if (rc == 0 && fnum >= 1 &&
-			    nv12_overlay_mode(app->overlay) != NV12_OVERLAY_NONE) {
-				uint8_t *base = slot->is_dmabuf
-					? (uint8_t *)slot->vk_out.mapped
-					: (uint8_t *)slot->memfd_ptr;
-				if (base) {
-					uint8_t *uv = base + (size_t)slot->stride * (size_t)slot->height;
-					nv12_overlay_apply(app->overlay, base, uv,
-							   (int)slot->width, (int)slot->height,
-							   (int)slot->stride);
-				}
-			}
-
 			if (log_this && rc == 0) {
 				double wall = now_ms() - t0;
 				fprintf(stderr,
@@ -724,9 +696,7 @@ static void *worker_fn(void *arg)
 		fnum++;
 	}
 
-	nv12_overlay_unload(app->overlay);
 	v4l2_close_dev(app);
-	nv12_overlay_write_status(app->overlay, false, 0.0);
 	return NULL;
 }
 
@@ -1091,7 +1061,6 @@ int main(int argc, char **argv)
 
 	/* Load initial live config if already present */
 	load_config_file(app.config_path, &app.cfg, &app.cfg_mtime);
-	app.overlay = nv12_overlay_create(NULL, NULL, NULL, app.node_desc);
 
 	pw_init(&argc, &argv);
 	app.loop = pw_thread_loop_new("pw-isp-dewarp", NULL);
@@ -1200,9 +1169,6 @@ int main(int argc, char **argv)
 
 	if (app.worker_started)
 		pthread_join(app.worker, NULL);
-
-	nv12_overlay_destroy(app.overlay);
-	app.overlay = NULL;
 
 	pw_thread_loop_stop(app.loop);
 	pw_stream_destroy(app.stream);

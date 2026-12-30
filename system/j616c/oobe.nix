@@ -18,7 +18,7 @@ in
     description = "J616c NixOS First-Boot Setup (OOBE TUI)";
     wantedBy = [ "multi-user.target" ];
     after = [ "os-firstboot.service" "systemd-user-sessions.service" "m4max-load-db.service" ];
-    before = [ "m4max-first-boot.service" "greetd.service" "display-manager.service" ];
+    before = [ "greetd.service" "display-manager.service" ];
     conflicts = [ "getty@tty1.service" ];
     unitConfig.ConditionPathExists = "!/var/lib/os/.oobe-done";
     path = with pkgs; [ coreutils openssl shadow nixos-rebuild nix git bash util-linux systemd kbd ];

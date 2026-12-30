@@ -13,16 +13,11 @@ let
     }
   else pkgs.google-chrome;
 
-  inklingServer = pkgs.callPackage ./inkling/server.nix { };
-  qwen4Server = pkgs.callPackage ./inkling/qwen4-server.nix { };
-  screenRecord = pkgs.callPackage ./screen-record.nix {
-    niri = config.programs.niri.package;
-    dms-shell = config.programs.dms-shell.package;
-  };
+  zoomWebApp = pkgs.callPackage ./zoom.nix { };
   osDefaults = import ./os-defaults.nix { inherit lib pkgs host; };
 in
 {
-  imports = [ ./media ./audio ];
+  imports = [ ./media ./audio ./llm ];
 
   services.tailscale = {
     enable = true;
@@ -58,6 +53,11 @@ in
       gnome-keyring = prev.gnome-keyring.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [ ./patches/gnome-keyring-open-session-race.patch ];
       });
+      llama-cpp-agx = final.callPackage ./llm/llama-agx.nix { };
+      screen-record = final.callPackage ./screen-record.nix {
+        niri = config.programs.niri.package;
+        dms-shell = config.programs.dms-shell.package;
+      };
     })
   ];
   environment.sessionVariables.NIXOS_OZONE_WL = "1"; # native Wayland Chrome/Electron
@@ -92,47 +92,7 @@ in
   environment.etc."os".source = osDefaults.osTemplateTree;
 
   # System-wide user units (/etc/systemd/user/) so every user (including OOBE-created
-  # accounts before any nixos-rebuild) gets local LLM :8080, night-light, and Tailscale tray.
-  # Qwen4-35B-A3B Q8_0 takes priority on :8080 when its weights are present; otherwise Inkling-2-Mini runs.
-  systemd.user.services.qwen4-server = {
-    description = "Qwen4-35B-A3B Q8_0 Local LLM Server (:8080, ggml-agx 128K + Q8_0 KV + MTP-Q8_0 + Vision)";
-    after = [ "default.target" ];
-    wantedBy = [ "default.target" ];
-    conflicts = [ "qwen-server.service" ];
-    unitConfig.ConditionPathExists = [
-      "|/var/lib/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
-      "|%h/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
-    ];
-    serviceConfig = {
-      Type = "simple";
-      ExecStart = "${qwen4Server}/bin/qwen4-server";
-      SuccessExitStatus = "0 143";
-      Restart = "on-failure";
-      RestartSec = 5;
-    };
-  };
-
-  systemd.user.services.qwen-server = {
-    description = "Dedicated Inkling-2-Mini Local LLM Server (:8080, ggml-agx -np 2 + Q8_0 KV + Vision + DSpark n=7)";
-    after = [ "default.target" ];
-    wantedBy = [ "default.target" ];
-    conflicts = [ "qwen4-server.service" ];
-    unitConfig.ConditionPathExists = [
-      "!/var/lib/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
-      "!%h/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
-      "|/var/lib/models/inkling/Inkling-2-Mini-NVFP4.gguf"
-      "|/var/lib/models/inkling/Inkling-2-Mini-NVFP4-15G.gguf"
-      "|%h/llama/models/Inkling-2-Mini-NVFP4.gguf"
-    ];
-    serviceConfig = {
-      Type = "simple";
-      ExecStart = "${inklingServer}/bin/inkling-server";
-      SuccessExitStatus = "0 143";
-      Restart = "on-failure";
-      RestartSec = 5;
-    };
-  };
-
+  # accounts before any nixos-rebuild) gets night-light and Tailscale tray.
   systemd.user.services.night-light = {
     description = "Warm screen at night (4500 K, 19:00-07:00)";
     after = [ "graphical-session.target" ];
@@ -191,22 +151,19 @@ in
     # Desktop apps (installed system-wide so OOBE-created users have them in
     # /run/current-system/sw/{bin,share/applications} immediately on first boot).
     browser
+    zoomWebApp
     ghostty
     vscode
     orca-slicer
     (mpv.override {
       scripts = with mpvScripts; [ uosc thumbfast mpris ];
     })
-    fuzzel
     swaylock
-    mako
 
-    # Coding agents & local LLM servers (Qwen4-35B-A3B + Inkling-2-Mini)
+    # Coding agents
     agents.claude-code
     agents.codex
     agents.pi
-    qwen4Server
-    inklingServer
 
     # Toolchains & runtimes
     rustup
@@ -230,7 +187,7 @@ in
     yt-dlp
     wf-recorder
     slurp
-    screenRecord
+    screen-record
 
     # Core CLI utilities
     git

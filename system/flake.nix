@@ -7,10 +7,7 @@
       url = "github:nix-community/home-manager/7b4c5ec4bedaf1e062bbc1bcaeddbc6bd242aa1b";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    llm-agents = {
-      url = "github:numtide/llm-agents.nix/ca2e9d5f14679c3fce79fa812c1cbd3a6d2ba745";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    llm-agents.url = "github:numtide/llm-agents.nix/b59b2c202e20c5a00e6f9a742882567349491fec";
     hex = {
       url = "github:anomalyco/hex/26e54a836bad1398b825bccd436b67eb573004b5";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -37,7 +34,6 @@
         installMedia = false;
         swapAltSuper = false;
         scale = 2.0;
-        gpu = "none";
         kernelBuild = "native";
         graphics = "aurora";
         softwareEgl = false;
@@ -161,7 +157,7 @@
               backupFileExtension = "hm-bak";
               extraSpecialArgs = { inherit inputs host; };
               users = lib.optionalAttrs (!isOem) {
-                ${host.user}.imports = [ ./home.nix ./user.nix ];
+                ${host.user}.imports = [ ./home.nix ];
               };
             };
           }
@@ -191,10 +187,8 @@
           inherit (self.packages.aarch64-linux) os-audio;
         };
         os-oobe = nativePkgs.callPackage ./oobe { };
-        camera-overlay = nativePkgs.callPackage ./j616c/camera-overlay/package.nix { };
-        llama-cpp-agx = nativePkgs.callPackage ./inkling/llama-agx.nix { };
-        inkling-models = nativePkgs.callPackage ./models/inkling.nix { };
-        qwen4-models = nativePkgs.callPackage ./models/qwen4.nix { };
+        isp-dewarp = nativePkgs.callPackage ./j616c/isp-dewarp/package.nix { };
+        llama-cpp-agx = nativePkgs.callPackage ./llm/llama-agx.nix { };
         mesa-rust-cache = nativePkgs.callPackage ./mesa-aurora/rust-cache.nix { };
         offline-sources =
           let
@@ -224,7 +218,7 @@
           inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
           inherit (self.packages.aarch64-linux) os-audio;
         };
-        camera-overlay = self.packages.aarch64-linux.camera-overlay;
+        isp-dewarp = self.packages.aarch64-linux.isp-dewarp;
       };
 
       packages.x86_64-linux =

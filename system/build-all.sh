@@ -3,7 +3,7 @@
 #   1. Compile pinned aurora-silicon/linux into system/j616c/kernel-prebuilt/
 #   2. Assemble Stage 2 boot.bin (when --aura-stage2 is given)
 #   3. Build NixOS system toplevel (pure flake evaluation)
-#   4. Pack lite (and optionally full) os-rootfs.img.zst + os-rootfs.json
+#   4. Pack os-rootfs.img.zst + os-rootfs.json
 #
 # Usage:
 #   ./system/build-all.sh [options]
@@ -11,7 +11,6 @@
 #     --linux-src <dir>      Reuse existing linux git checkout
 #     --aura-stage2 <bin>    Path to aura_stage2.bin to assemble boot.bin
 #     --sources-cache <dir>  Reuse local git clones for ~/os/src/{linux,mesa,aura,llama.cpp}
-#     --weights-dir <dir>    Also build the full image with Inkling weights from <dir>
 #     --skip-kernel          Skip kernel compile if system/j616c/kernel-prebuilt/ already exists
 set -euo pipefail
 
@@ -22,7 +21,6 @@ OUT_ROOT="$ROOT_DIR/build/release"
 LINUX_SRC=""
 AURA_STAGE2=""
 SOURCES_CACHE=""
-WEIGHTS_DIR=""
 SKIP_KERNEL=0
 
 while [ $# -gt 0 ]; do
@@ -31,9 +29,8 @@ while [ $# -gt 0 ]; do
     --linux-src) LINUX_SRC="$2"; shift 2 ;;
     --aura-stage2) AURA_STAGE2="$2"; shift 2 ;;
     --sources-cache) SOURCES_CACHE="$2"; shift 2 ;;
-    --weights-dir) WEIGHTS_DIR="$2"; shift 2 ;;
     --skip-kernel) SKIP_KERNEL=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -43,8 +40,7 @@ T_START="$(date +%s)"
 T_KERNEL=0
 T_BOOTBIN=0
 T_TOPLEVEL=0
-T_LITE=0
-T_FULL=0
+T_ROOTFS=0
 
 # 1. Kernel
 if [ "$SKIP_KERNEL" = "0" ] || [ ! -f "$SCRIPT_DIR/j616c/kernel-prebuilt/kernel.release" ]; then
@@ -75,19 +71,12 @@ nix build --extra-experimental-features "nix-command flakes" \
   path:.#nixosConfigurations.j616c.config.system.build.toplevel
 T_TOPLEVEL=$(( $(date +%s) - t0 ))
 
-# 4. Lite image
+# 4. Rootfs image
 t0="$(date +%s)"
 IMG_ARGS=(--system "$OUT_ROOT/result-toplevel" --with-sources)
 [ -n "$SOURCES_CACHE" ] && IMG_ARGS+=(--sources-cache "$SOURCES_CACHE")
-"$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --out "$OUT_ROOT/lite"
-T_LITE=$(( $(date +%s) - t0 ))
-
-# 5. Full image (optional)
-if [ -n "$WEIGHTS_DIR" ]; then
-  t0="$(date +%s)"
-  "$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --weights-dir "$WEIGHTS_DIR" --out "$OUT_ROOT/full"
-  T_FULL=$(( $(date +%s) - t0 ))
-fi
+"$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --out "$OUT_ROOT/rootfs"
+T_ROOTFS=$(( $(date +%s) - t0 ))
 
 T_TOTAL=$(( $(date +%s) - T_START ))
 cat <<EOF
@@ -96,8 +85,7 @@ cat <<EOF
   Kernel (linux):   ${T_KERNEL}s
   Stage 2 boot.bin: ${T_BOOTBIN}s
   NixOS toplevel:   ${T_TOPLEVEL}s
-  Lite rootfs:      ${T_LITE}s
-  Full rootfs:      ${T_FULL}s
+  Rootfs image:     ${T_ROOTFS}s
   Total wall-clock: ${T_TOTAL}s
   Output:           $OUT_ROOT
 EOF
