@@ -182,6 +182,13 @@
   "sha256": "3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b"
  },
  {
+  "pname": "wayland-protocols",
+  "version": "1.50",
+  "url": "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz",
+  "filename": "wayland-protocols-1.50.tar.xz",
+  "sha256": "4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5"
+ },
+ {
   "pname": "windows-link",
   "version": "0.2.0",
   "url": "https://static.crates.io/crates/windows-link/0.2.0/download",

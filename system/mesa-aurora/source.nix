@@ -4,7 +4,7 @@
 {
   owner = "aurora-silicon";
   repo = "mesa";
-  rev = "49979634364491631f2fe05ce14961cc096193b0";
-  hash = "sha256-lNU919CtGKCYLa1KY7gVHFRCYRr1BVMmWF4/7l/SfqE=";
-  version = "26.3.0-devel-aurora-4997963";
+  rev = "e48bfa882d9bf989143e5284d52fce2e75751cbf";
+  hash = "sha256-GCXU+eDhPz6owN2TS4VP9ilgR2FOGsJxu9lBbDBiqXg=";
+  version = "27.0.0-devel-aurora-e48bfa8";
 }

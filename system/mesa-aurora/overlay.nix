@@ -35,8 +35,8 @@ in
 {
   mesa-aurora =
     (prev.mesa.override {
-      galliumDrivers = [ "asahi" "llvmpipe" "softpipe" "zink" ];
-      vulkanDrivers = [ "swrast" "asahi" ];
+      galliumDrivers = [ "aurora" "llvmpipe" "softpipe" "zink" ];
+      vulkanDrivers = [ "swrast" "aurora" ];
       vulkanLayers = [ "device-select" "overlay" ];
       eglPlatforms = [ "x11" "wayland" ];
     }).overrideAttrs (old: {
@@ -58,16 +58,17 @@ in
         MESON_PACKAGE_CACHE_DIR = final.callPackage ./rust-cache.nix { };
       };
 
-      mesonFlags = dropFlags [ "tools" "intel-rt" "teflon" "gallium-rusticl-enable-drivers" ]
+      mesonFlags = dropFlags [ "tools" "intel-rt" "teflon" "gallium-rusticl-enable-drivers" "amdgpu-virtio" "amd-options" ]
         old.mesonFlags ++ [
-        "-Dgallium-rusticl-enable-drivers=asahi"
+        "-Dgallium-rusticl-enable-drivers=aurora"
         "-Dintel-rt=disabled"
         "-Dteflon=false"
+        "-Damd-options="
         # VA needs r600/radeonsi/nouveau/d3d12/virgl, none of which is built.
         "-Dgallium-va=disabled"
       ] ++ lib.optionals (prev.stdenv.buildPlatform.canExecute prev.stdenv.hostPlatform) [
-        # Native build: build and install asahi_clc/mesa_clc (moved to cross_tools).
-        "-Dtools=asahi"
+        # Native build: build and install aurora_clc/mesa_clc (moved to cross_tools).
+        "-Dtools=aurora"
       ];
 
       passthru = old.passthru // {

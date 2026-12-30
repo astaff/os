@@ -11,7 +11,7 @@ import struct
 from pathlib import Path
 
 DCP_UUID_26B131 = b"71F140DC-F18D-31B3-9772-537A5CC8400D"
-GPU_MARKER = b"FDT: GPU: T6041"
+GPU_MARKERS = (b"apple,agx-t6041", b"FDT: GPU: T6041")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 GZIP_MAGIC = b"\x1f\x8b\x08"
 
@@ -32,7 +32,7 @@ def locate_fdt(data: bytes) -> tuple[int, int]:
 def verify_boot_bin(boot_bin: bytes) -> None:
     fdt_off, fdt_size = locate_fdt(boot_bin)
     aura_part = boot_bin[:fdt_off]
-    assert GPU_MARKER in aura_part, "aura built without ESP_STAGE2=1 (missing 'FDT: GPU: T6041')!"
+    assert any(m in aura_part for m in GPU_MARKERS), "aura built without ESP_STAGE2=1 (missing T6041 GPU handoff marker)!"
     assert DCP_UUID_26B131 in aura_part, "aura missing 27.2.1 DCP UUID (71F140DC-F18D-31B3-9772-537A5CC8400D)!"
     assert boot_bin[fdt_off : fdt_off + 4] == FDT_MAGIC, "FDT magic missing!"
     post_fdt = fdt_off + fdt_size

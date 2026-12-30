@@ -30,8 +30,8 @@ fi
 
 # Must match nixos-aurora's speaker-upgrade pin. Check before executing
 # anything from the archive. A local checkout is an explicit developer override.
-REV=c147e6f6b276911660291bc34ce33c988243da15
-SHA256=c1801b3df6a66d2f86f2dfe8ae7343afa9a87643abc0bafe27a0917952b8eafe
+REV=2be6c1831cd503a1f8ff9d3e816c35935c02aeaa
+SHA256=aa2ff32c7d2dcf9c9289abf7af7db34edf136c06dd4902dac9251396021bd7cf
 TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
 if [[ -z "$SG_DIR" ]]; then

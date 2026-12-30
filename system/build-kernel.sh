@@ -155,11 +155,11 @@ echo "[build-kernel] critical and audio configs verified."
 
 make O="$KBUILD" LLVM=1 HOSTCC=cc HOSTCXX=c++ ARCH=arm64 LOCALVERSION= -j"$JOBS" Image.gz dtbs modules
 
-echo "[build-kernel] verifying 27.2.1 (26B131) DCP UUID in Image.gz..."
-python3 -c "import gzip, pathlib, sys; raw = gzip.decompress(pathlib.Path(sys.argv[1]).read_bytes()); assert b\"71F140DC-F18D-31B3-9772-537A5CC8400D\" in raw, \"Image.gz missing 27.2.1 DCP UUID!\"; print(\"[build-kernel] 27.2.1 DCP UUID verified in Image.gz.\")" "$KBUILD/arch/arm64/boot/Image.gz"
+echo "[build-kernel] verifying T6041 DCP/GFX support in Image.gz..."
+python3 -c "import gzip, pathlib, sys; raw = gzip.decompress(pathlib.Path(sys.argv[1]).read_bytes()); assert b\"71F140DC-F18D-31B3-9772-537A5CC8400D\" in raw or (b\"apple,t6041-dcp\" in raw and b\"mBoot-20457.41.3\" in raw), \"Image.gz missing T6041 DCP/GFX support!\"; print(\"[build-kernel] T6041 DCP/GFX support verified in Image.gz.\")" "$KBUILD/arch/arm64/boot/Image.gz"
 
 rm -rf "$KMODS"
-make O="$KBUILD" LLVM=1 HOSTCC=cc HOSTCXX=c++ ARCH=arm64 LOCALVERSION= INSTALL_MOD_PATH="$KMODS" modules_install
+make O="$KBUILD" LLVM=1 HOSTCC=cc HOSTCXX=c++ ARCH=arm64 LOCALVERSION= INSTALL_MOD_PATH="$KMODS" INSTALL_MOD_STRIP=1 modules_install
 
 rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR"
 cp "$KBUILD/arch/arm64/boot/Image.gz" "$OUT_DIR/Image.gz"

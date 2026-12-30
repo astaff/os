@@ -9,32 +9,10 @@ let
   # leaving HSP/HFP (e.g. after default-profile restores headset-head-unit).
   wireplumberBluezFix = pkgs.runCommand "wireplumber-bluez-autoswitch-fix" {
     src = "${pw.wireplumber.package}/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua";
-    nativeBuildInputs = [ pkgs.python3 ];
+    nativeBuildInputs = [ pkgs.gnupatch ];
   } ''
-    install -d "$out/share/wireplumber/scripts/device"
-    python3 - "$src" "$out/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua" <<'PY'
-    import sys
-
-    src_path, dst_path = sys.argv[1], sys.argv[2]
-    text = open(src_path, "r", encoding="utf-8").read()
-
-    replacements = [
-      (
-        '    if profile ~= nil and isHeadsetProfile (device, profile) then',
-        '    if profile ~= nil and (isHeadsetProfile (device, profile) or profile.index == 0 or profile.name == "off") then',
-      ),
-      (
-        '      else\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
-        '      elseif cur_profile.index ~= 0 and cur_profile.name ~= "off" then\n        log:info (device, "Saving non-headset profile " .. cur_profile.name)\n        saveNonHeadsetProfile (device, cur_profile.name)\n      end',
-      ),
-    ]
-    for old, new in replacements:
-      assert old in text, f"Expected snippet not found in {src_path}:\n{old}"
-      assert text.count(old) == 1, f"Snippet matched multiple times in {src_path}:\n{old}"
-      text = text.replace(old, new, 1)
-
-    open(dst_path, "w", encoding="utf-8").write(text)
-    PY
+    install -Dm644 "$src" "$out/share/wireplumber/scripts/device/autoswitch-bluetooth-profile.lua"
+    patch -p1 -d "$out/share/wireplumber/scripts/device" < ${../patches/wireplumber-bluez-autoswitch-no-off.patch}
   '';
 in {
   imports = lib.optional aop ./aop-audio.nix;
