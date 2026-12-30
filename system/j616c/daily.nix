@@ -40,7 +40,7 @@
     description = "M4 Max AGX3 GPU memory limit (85%), High Power profile, and P-core IRQ affinity";
     wantedBy = [ "multi-user.target" ];
     wants = [ "aurora-gpu-ready.service" ];
-    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" "power-profiles-daemon.service" ];
+    after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -51,13 +51,11 @@
             echo 85 > "$f"
           fi
         done
-        if ! ${lib.getExe' config.services.power-profiles-daemon.package "powerprofilesctl"} set performance 2>/dev/null; then
-          for p in /sys/class/platform-profile/platform-profile-*/profile; do
-            if [ -w "$p" ]; then
-              echo performance > "$p"
-            fi
-          done
-        fi
+        for p in /sys/class/platform-profile/platform-profile-*/profile; do
+          if [ -w "$p" ]; then
+            echo performance > "$p"
+          fi
+        done
         gpu_irq="$(${pkgs.gawk}/bin/awk '/28a600000\.mailbox-recv/{sub(/:/, "", $1); print $1; exit}' /proc/interrupts || true)"
         if [ -n "$gpu_irq" ] && [ -w "/proc/irq/$gpu_irq/smp_affinity_list" ]; then
           echo 0,5-9 > "/proc/irq/$gpu_irq/smp_affinity_list"
@@ -65,6 +63,12 @@
       '';
     };
   };
+
+  # Default power-profiles-daemon (Type=dbus, After=multi-user.target) to performance
+  # once it acquires org.freedesktop.UPower.PowerProfiles without creating a target cycle.
+  systemd.services.power-profiles-daemon.serviceConfig.ExecStartPost = [
+    "-${lib.getExe' config.services.power-profiles-daemon.package "powerprofilesctl"} set performance"
+  ];
 
   systemd.services.m4max-battery-limit = {
     description = "M4 Max battery longevity charge limit (80% end)";
