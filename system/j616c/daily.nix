@@ -41,6 +41,7 @@ in
     SUBSYSTEM=="cec", GROUP="video", MODE="0660"
     SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0660", TAG+="uaccess"
     ACTION=="add|change", SUBSYSTEM=="video4linux", ATTR{name}=="apple-isp", RUN+="${pkgs.python3}/bin/python3 -I -B /etc/m4max/isp-60hz.py $devnode"
+    ACTION=="add", SUBSYSTEM=="power_supply", KERNEL=="macsmc-battery", ATTR{charge_control_end_threshold}="80"
   '';
 
   environment.etc."m4max/isp-60hz.py" = {
@@ -75,10 +76,27 @@ in
     };
   };
 
+  systemd.services.m4max-battery-limit = {
+    description = "M4 Max battery longevity charge limit (75% start / 80% end)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-udevd.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "m4max-battery-limit" ''
+        set -euo pipefail
+        if [ -w /sys/class/power_supply/macsmc-battery/charge_control_end_threshold ]; then
+          echo 80 > /sys/class/power_supply/macsmc-battery/charge_control_end_threshold
+        fi
+      '';
+    };
+  };
+
   systemd.services.m4max-fancurve = {
     description = "M4 Max SMC thermal fan curve (silent <55 C, smooth 1350..5777 rpm 60..95 C)";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-udevd.service" ];
+    restartTriggers = [ ./fancurve.py ];
     serviceConfig = {
       Type = "simple";
       RuntimeDirectory = "m4max-fancurve";

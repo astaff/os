@@ -23,6 +23,21 @@ CURVE_STEP = 200
 CURVE_ENTER_SAMPLES = 3
 CURVE_COOLDOWN_S = 90.0
 ATTR_WAIT = 90.0
+LEASE_REFRESH_MAX_S = 45.0
+LEASE_PARAM_PATH = '/sys/module/macsmc_hwmon/parameters/fan_lease_s'
+TARGET_DRIFT_RPM = 150
+DESYNC_SAMPLES = 3
+RESYNC_COOLDOWN_S = 30.0
+
+
+def lease_refresh_interval(param_path=LEASE_PARAM_PATH):
+    try:
+        lease_s = float(Path(param_path).read_text().strip())
+        if lease_s > 0:
+            return min(LEASE_REFRESH_MAX_S, max(5.0, lease_s / 3.0))
+    except (OSError, ValueError):
+        pass
+    return LEASE_REFRESH_MAX_S
 
 
 def uptime(path='/proc/uptime'):
@@ -176,6 +191,11 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
         return 1
 
     current = {label: 0 for label in fans}
+    last_write = {label: 0.0 for label in fans}
+    desync_streak = 0
+    last_resync = None
+    resync_count = 0
+    refresh_s = lease_refresh_interval()
     for label, fan in fans.items():
         if (read_attr(fan, 'target') or 0) > 0:
             write_target(fan, 0)
@@ -183,6 +203,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     state.update(
         ok=True,
         phase='active',
+        lease_refresh_s=round(refresh_s, 1),
+        resyncs=0,
         fans={label: {'min': minima[label], 'max': maxima[label]} for label in fans},
     )
 
@@ -199,26 +221,61 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 if want == 0 and manual:
                     res = write_target(fan, 0)
                     current[label] = 0
+                    last_write[label] = 0.0
                     state['curve_writes'].append([now, label, 0, res])
-                elif want > 0 and (
-                    not manual
-                    or abs(want - current[label]) >= CURVE_STEP
-                    or (want == minima[label] and current[label] != minima[label] and temp is not None and temp < CURVE_OFF_C)
-                    or (want == maxima[label] and current[label] != maxima[label])
-                ):
-                    res = write_target(fan, want)
-                    if res == 'ok':
-                        current[label] = want
-                    state['curve_writes'].append([now, label, want, res])
+                elif want > 0:
+                    change_due = (
+                        not manual
+                        or abs(want - current[label]) >= CURVE_STEP
+                        or (want == minima[label] and current[label] != minima[label] and temp is not None and temp < CURVE_OFF_C)
+                        or (want == maxima[label] and current[label] != maxima[label])
+                    )
+                    refresh_due = manual and (mono_now - last_write[label]) >= refresh_s
+                    if change_due or refresh_due:
+                        target_val = want if change_due else current[label]
+                        res = write_target(fan, target_val)
+                        if res == 'ok':
+                            current[label] = target_val
+                            last_write[label] = mono_now
+                        if change_due or res != 'ok':
+                            state['curve_writes'].append([now, label, target_val, res])
                 del state['curve_writes'][:-120]
+
+            # Detect silent SMC override / lost manual lock (e.g. after a failed
+            # kernel relock or suspend/resume) and force a clean 0 -> target reset.
+            actual_targets = {label: read_attr(f, 'target') for label, f in fans.items()}
+            drifted = any(
+                current[label] > 0
+                and actual_targets[label] is not None
+                and abs(actual_targets[label] - current[label]) > TARGET_DRIFT_RPM
+                for label in fans
+            )
+            if drifted:
+                desync_streak += 1
+            else:
+                desync_streak = 0
+            if desync_streak >= DESYNC_SAMPLES and (last_resync is None or (mono_now - last_resync) >= RESYNC_COOLDOWN_S):
+                last_resync = mono_now
+                desync_streak = 0
+                resync_count += 1
+                for label, fan in fans.items():
+                    res = write_target(fan, 0)
+                    current[label] = 0
+                    last_write[label] = 0.0
+                    state['curve_writes'].append([now, label, 0, 'resync:' + res])
+                del state['curve_writes'][:-120]
+                ctx['hot_streak'] = CURVE_ENTER_SAMPLES
+
             speeds = {label: read_attr(f, 'input') for label, f in fans.items()}
             any_manual = any(v > 0 for v in current.values())
             state.update(
                 uptime=now,
                 hot_c=round(temp, 2) if temp is not None else None,
                 targets=dict(current),
+                actual_targets=actual_targets,
                 speeds=speeds,
                 manual=any_manual,
+                resyncs=resync_count,
             )
             atomic_json(state_path, state)
             time.sleep(1.0 if (any_manual or (temp is not None and temp >= CURVE_OFF_C)) else 2.0)
