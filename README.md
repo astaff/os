@@ -1,8 +1,6 @@
-# `os` — Self-Improving NixOS for MacBook Pro 16" M4 Max (J616c)
+# `os` — Declarative NixOS for MacBook Pro 16" M4 Max (J616c)
 
-A declarative, pure-flake NixOS distribution for the **MacBook Pro 16" (M4 Max, J616c / T6041)** built on the upstream `aurora-silicon` kernel/Mesa/Aura stack and **bare-metal AGX3 `llama.cpp` (`ggml-agx`)**, shipping with **Qwen4-35B-A3B Q8_0** (and Inkling-2-Mini fallback) running locally on `:8080` (`128K` context + `MTP-Q8_0` + Vision) and **`pi`** pre-configured out of the box.
-
-Boot a fresh Mac, finish the 1-minute first-boot setup (`os-oobe`), open a terminal, run `pi`, and your local Inkling agent already has `~/os/AGENTS.md`, the NixOS flake, and the pinned upstream source trees in `~/os/src/` to customize or improve the system itself.
+A declarative, pure-flake NixOS system for the **MacBook Pro 16" (M4 Max, J616c / T6041)** built on upstream `aurora-silicon` (`linux`, `mesa`, `aura`, `nixos-aurora`) with bare-metal AGX3 `llama.cpp` (`ggml-agx`) plumbing ready for local models.
 
 ---
 
@@ -12,16 +10,17 @@ All 4 upstream components are pinned by exact commit SHA and NAR hash via pure `
 
 | Component | Source | Pin File |
 | --- | --- | --- |
-| **Linux kernel** | `aurora-silicon/linux` (`main`, Rust `DRM_ASAHI_G16` + `APPLE_CLPC` + `DRM_APPLE`) | `system/j616c/kernel/kernel.json` |
+| **Linux kernel** | `aurora-silicon/linux` (`main`, `7.4.0`, Rust `DRM_ASAHI_G16` + `APPLE_CLPC` + `DRM_APPLE`) | `system/j616c/kernel/kernel.json` |
 | **Mesa** | `aurora-silicon/mesa` (`aurora-wip`, AGX3 Gallium/Honeykrisp/Rusticl) | `system/mesa-aurora/source.nix` |
-| **Bootloader** | `aurora-silicon/aura` (PR #662, 27.2.1 `26B131` DCP handoff) | `system/aura-source.nix` |
-| **Local LLM** | `astaff/llama.cpp` PR #3 (`agx/qwen4-m4-max`, bare-metal AGX3 compute) | `system/llama-cpp-source.nix` |
+| **Bootloader** | `aurora-silicon/aura` (`main`, 27.2.1 `26B131` DCP handoff) | `system/aura-source.nix` |
+| **Local LLM engine** | `astaff/llama.cpp` (`agx/qwen4-m4-max`, bare-metal AGX3 `ggml-agx`) | `system/llama-cpp-source.nix` |
 
-- **Desktop** runs `niri` (Wayland), `DankMaterialShell` (`llmQuota`, `ramUsage`, `sysTemp`, battery indicator) and `ghostty`.
-- **[Audio and dictation](system/audio/README.md)** use PipeWire and WirePlumber. `os-audio` selects a desk or headset mic and keeps playback private on Bluetooth or headphone jack loss. Hex is optional. Aurora's `speakerguardd v2` protects the six speakers.
-- **M4 Max AGX3 Tunings** (`system/j616c/daily.nix`): `85%` GPU memory ceiling (`~52.9 GiB` on 64 GiB M4 Max), SMC `performance` platform profile, and P-core (`0,5-9`) affinity for the `28a600000.mailbox-recv` GPU completion IRQ.
-- **Local AI**: `qwen4-server.service` serving **Qwen4-35B-A3B Q8_0** (`128K` ctx, `Q8_0` KV cache, `MTP-Q8_0` `dmax=1`, AGX0-offloaded `mmproj-Q8_0` vision, lazy-mmap CPU tensors, `--cache-ram 0`) at `http://127.0.0.1:8080/v1` (peaking at **108.1 tok/s** on SpecBench), with automatic fallback to `qwen-server.service` (Inkling-2-Mini) when Qwen4 weights are absent.
-- **Apple firmware stays outside git.** Installation stages firmware under `/var/lib/os/firmware`. Speaker tuning combines this Mac's calibration with data from a pinned Apple restore image. See the [collection and first-boot notes](system/audio/README.md#protected-speakers).
+- **Desktop:** `niri` (Wayland) + `DankMaterialShell` (`sysDash`) + `ghostty` + `vscode` + `google-chrome` + `zoom` Web App (`zoommtg://` / `zoomus://`) + `xremap` macOS keybindings + interactive `screen-record`.
+- **[Audio & dictation](system/audio/README.md):** PipeWire + WirePlumber (`os-audio` demand-driven desk/headset mic routing + private playback hold on headset/jack loss), Aurora six-speaker `speakerguardd v2` protection, BlueZ 5.87 A2DP + WirePlumber off-profile fixes, and opt-in Hex voice dictation (`"hex": true` in `host.json`).
+- **Camera:** Upstream `apple-isp` hardware denoising (Band0 TNR + MBNR + RNF + ISP↔ANE MLVNR) + zero-copy Vulkan factory lens dewarp (`pw-isp-dewarp`) exposing `"MacBook Pro Camera"`; external USB webcams pass through natively.
+- **M4 Max AGX3 Tunings** (`system/j616c/daily.nix`): `85%` GPU memory ceiling (`~54.4 GiB` on 64 GiB M4 Max), SMC `performance` platform profile, P-core (`0,5-9`) affinity for `28a600000.mailbox-recv`, 80% battery longevity charge limit, and SMC thermal fan curve.
+- **Local LLM Plumbing** (`system/llm/default.nix`): `llama-cpp-agx` is installed system-wide; declare one or multiple models under `services.localLlm.instances.<name>` whenever you want local `:8080+` serving.
+- **Apple firmware stays outside git:** Wi-Fi/BT/ISP/audio firmware lives in `/var/lib/os/firmware` (`firmware_class.path=/var/lib/os/firmware`).
 
 ---
 
@@ -29,50 +28,21 @@ All 4 upstream components are pinned by exact commit SHA and NAR hash via pure `
 
 ```bash
 # 1. Verify flake evaluation (100% pure, zero IFD)
-nix flake check --no-build "path:$PWD/system"
+nix flake check --no-build "git+file://$PWD?dir=system"
 
-# 2. Full timed rebuild (kernel + NixOS toplevel + lite rootfs image)
-./system/build-all.sh --out ./build/release
+# 2. Rebuild stripped kernel into system/j616c/kernel-prebuilt/
+./system/build-kernel.sh --linux-src ./src/linux
 
-# 3. Also pack boot.bin and the offline full image with Inkling weights
-./system/build-all.sh \
-  --aura-stage2 /path/to/aura_stage2.bin \
-  --weights-dir /var/lib/models/inkling \
-  --out ./build/release
+# 3. Assemble Stage 2 boot.bin
+python3 ./system/build-boot-bin.py \
+  --aura ./build/aura_stage2.bin \
+  --dtb ./system/j616c/kernel-prebuilt/t6041-j616c.dtb \
+  --image-gz ./system/j616c/kernel-prebuilt/Image.gz \
+  --bootargs-json ./system/j616c/kernel-bootargs.json \
+  --out ./build/boot.bin
+
+# 4. Apply NixOS / Home Manager changes locally
+sudo nixos-rebuild switch --flake "path:$HOME/os/system#j616c"
 ```
 
-Individual steps can also be run directly:
-- `./system/build-kernel.sh` compiles `aurora-silicon/linux` from the five kernel fragments, verifies the critical kernel and audio settings, and writes `system/j616c/kernel-prebuilt/`.
-- `./system/build-image.sh --out ./build/os-image` — packs `os-rootfs.img.zst` and `os-rootfs.json` with built-in Part 4 verification gates.
-
----
-
-## Building the macOS Installer & DMG (`installer/`)
-
-`installer/` is a self-contained Rust workspace (`os-core`, `os-install`, `os-recovery`, `os-gui`) that builds the native macOS installer (`Install OS.app`), the 1TR Recovery enrollment app (`Finish OS Install.app`), and distributable `UDRO` disk images (`J616c-OS-lite.dmg` / `J616c-OS-full.dmg`) with zero Homebrew or shell-script runtime dependencies.
-
-On an Apple Silicon Mac (with Rust / `cargo` installed):
-
-```bash
-# Build Install OS.app + Finish OS Install.app + J616c-OS-lite.dmg
-./installer/scripts/make-dmg.sh --bundle-dir /path/to/os-release-bundle
-
-# Build the offline full DMG (includes Inkling weights)
-./installer/scripts/make-dmg.sh --bundle-dir /path/to/os-release-bundle --full
-```
-
-Output `.app` bundles and `.dmg` images are written under `installer/dist/` (gitignored). See `installer/README.md` for CLI flags (`os-install --dry-run` / `--inspect`) and architecture details.
-
----
-
-## Local Hacking & Rebuilding on the Mac
-
-```bash
-# Apply NixOS / Home Manager changes (use `path:` locally when host.json / kernel-prebuilt are untracked)
-sudo nixos-rebuild switch --flake path:$HOME/os/system#j616c
-
-# Enter the offline build shell (linux, mesa, aura, llama.cpp, uv, bun, cargo/rustc)
-nix develop "path:$HOME/os/system" --offline
-```
-
-Per-machine settings live in `~/os/system/host.json` (generated by `os-oobe`, gitignored). Personal git identity stays outside this repo in `~/.config/git/local.config` (included automatically by Home Manager).
+Per-machine settings live in `~/os/system/host.json` (gitignored; template is `system/host.example.json`). Personal git identity stays outside this repo in `~/.config/git/local.config` (included automatically by Home Manager).
