@@ -1,5 +1,6 @@
 mod firmware;
 mod install;
+mod speaker;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -60,6 +61,14 @@ struct Cli {
     /// Extract J616c Wi-Fi, Bluetooth, trackpad, and camera ISP/ANE firmware natively from macOS into `<OUT.tar>` and exit.
     #[arg(long)]
     extract_firmware: Option<PathBuf>,
+
+    /// Collect this Mac's verified `apple/audio-tuning/` speaker protection bundle from Apple's pinned IPSW into `<OUT_DIR>` and exit.
+    #[arg(long)]
+    extract_speaker_tuning: Option<PathBuf>,
+
+    /// Internal helper: unwrap an Apple FCS AEA1 key via HPKE P-256 (reads JSON from stdin, prints 64-hex key).
+    #[arg(long, hide = true)]
+    hpke_unwrap_fcs: bool,
 
     /// Bundle directory containing `SHA512SUMS`, `m1n1.macho`, `boot.bin`, `os-rootfs.img.zst`, `os-rootfs.json`.
     #[arg(long)]
@@ -193,6 +202,32 @@ fn main() -> Result<()> {
             "Manifest OK: {} files verified (sha512 + mldsa87_sig={})",
             ver.files_verified, ver.signature_verified
         );
+        return Ok(());
+    }
+
+    if cli.hpke_unwrap_fcs {
+        use base64::Engine as _;
+        use std::io::Read;
+        #[derive(serde::Deserialize)]
+        struct Req {
+            pem: String,
+            enc_b64: String,
+            wrapped_b64: String,
+        }
+        let mut raw = String::new();
+        std::io::stdin().read_to_string(&mut raw)?;
+        let req: Req = serde_json::from_str(&raw)?;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let enc = b64.decode(req.enc_b64.trim())?;
+        let wrapped = b64.decode(req.wrapped_b64.trim())?;
+        let key = os_core::ipsw::unwrap_aea1_key_hpke(&req.pem, &enc, &wrapped)?;
+        println!("{}", hex::encode(key));
+        return Ok(());
+    }
+
+    if let Some(ref out_dir) = cli.extract_speaker_tuning {
+        let dest = crate::speaker::collect_speaker_tuning_from_ipsw(out_dir, None)?;
+        println!("Staged verified speaker tuning -> {}", dest.display());
         return Ok(());
     }
 

@@ -482,6 +482,19 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
 
     // Stage locally extracted Apple firmware + install-meta.json -> <ESP>/os-firstboot/
     let staged_fw = stage_local_firmware(&opts.firmware_search_roots, esp_root, false)?;
+    // Also collect this Mac's verified speaker protection tuning from Apple's pinned IPSW
+    // into <ESP>/os-firstboot/firmware/apple/audio-tuning/ so NixOS boot 1 works offline
+    // with zero 60-second speaker-provisioning wait. Non-fatal if offline.
+    let esp_fw_dir = esp_root.join("os-firstboot").join("firmware");
+    match crate::speaker::collect_speaker_tuning_from_ipsw(&esp_fw_dir, None) {
+        Ok(dest) => progress!(
+            "      Staged verified IPSW speaker tuning -> {}",
+            dest.display()
+        ),
+        Err(e) => progress!(
+            "      Warning: could not pre-stage IPSW speaker tuning ({e}); NixOS will acquire it online after login"
+        ),
+    }
     let harvested = harvest_macos_settings();
     let host_json = HostJson {
         machine_model: "j616c".to_string(),
