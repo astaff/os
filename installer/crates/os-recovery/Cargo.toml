@@ -1,0 +1,47 @@
+[package]
+name = "os-recovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+os-core.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "objc2-core-foundation",
+    "NSGeometry",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "bitflags",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSColor",
+    "NSControl",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSecureTextField",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+] }

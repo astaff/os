@@ -1,8 +1,14 @@
 # Local upstream source clones and build outputs
 /src/
 /build/
+/installer/target/
+/installer/dist/
 result
 result-*
+
+# Private signing keys (never commit)
+*.key
+*.ed25519
 
 # Per-machine host configuration (template is system/host.example.json)
 /system/host.json
