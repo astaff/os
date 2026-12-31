@@ -39,9 +39,11 @@ ShellRoot {
 
     property var slots: []
     property var enrolledList: []
+    property int maxPrints: 3
     property string selectedFinger: "right-index-finger"
     property bool selectedIsEnrolled: false
     property bool authCached: false
+    readonly property bool capacityFull: enrolledList.length >= maxPrints
 
     // Active enrollment state
     property string enrollFingerId: ""
@@ -168,6 +170,7 @@ ShellRoot {
         case "state":
             root.slots = msg.slots || [];
             root.enrolledList = msg.enrolled || [];
+            root.maxPrints = msg.max_prints || 3;
             root.authCached = !!msg.auth_cached;
             if (!root.selectedFinger || root.viewState === "loading" || root.viewState === "completed")
                 root.selectedFinger = msg.default_finger || "right-index-finger";
@@ -350,7 +353,7 @@ ShellRoot {
             }
 
             Keys.onReturnPressed: {
-                if (root.viewState === "overview" && !root.selectedIsEnrolled)
+                if (root.viewState === "overview" && !root.selectedIsEnrolled && !root.capacityFull)
                     root.startSelectedEnroll(false);
                 else if (root.viewState === "completed" || root.viewState === "unavailable")
                     root.closeApp();
@@ -697,12 +700,21 @@ ShellRoot {
                             }
                         }
 
-                        // Pre-disclosure when Polkit authentication will appear next
+                        // Pre-disclosure when Polkit authentication will appear next (or capacity note)
                         Text {
-                            visible: !root.authCached
+                            visible: root.capacityFull && !root.selectedIsEnrolled
+                            Layout.fillWidth: true
+                            text: "All " + root.maxPrints + " Secure Enclave fingerprint slots are in use. Use Redo or Remove on an enrolled finger above to replace one."
+                            color: root.cAmber
+                            font.pixelSize: 12
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Text {
+                            visible: !root.authCached && !(root.capacityFull && !root.selectedIsEnrolled)
                             Layout.fillWidth: true
                             text: root.enrolledList.length > 0
-                                ? "Adding or removing a fingerprint will briefly ask for authentication first."
+                                ? "Adding, redoing, or removing a fingerprint will ask for Touch ID or password authentication first."
                                 : "Clicking Continue will ask for your password once before activating the Touch ID sensor."
                             color: root.cDim
                             font.pixelSize: 12
@@ -742,7 +754,7 @@ ShellRoot {
                             }
 
                             Rectangle {
-                                visible: !root.selectedIsEnrolled
+                                visible: !root.selectedIsEnrolled && !root.capacityFull
                                 implicitWidth: enrollBtnTxt.implicitWidth + 36
                                 height: 38
                                 radius: 10

@@ -30,9 +30,11 @@ RETRY_MESSAGES = {
     "enroll-remove-and-retry": "Lift your finger completely off the Touch ID ring, then rest it again.",
 }
 
+MAX_SEP_PRINTS = 3
+
 FAIL_MESSAGES = {
     "enroll-duplicate": "That fingerprint is already enrolled on this Mac.",
-    "enroll-data-full": "Touch ID storage is full (maximum 5 fingerprints). Remove a finger first.",
+    "enroll-data-full": "All 3 Apple Secure Enclave fingerprint slots are full. Remove a finger first.",
     "enroll-disconnected": "The Touch ID sensor disconnected during enrollment. Please try again.",
     "enroll-unknown-error": "Touch ID sensor reported an error. Lift your finger and try again.",
 }
@@ -138,6 +140,7 @@ class TouchIdBackend:
         self.total_stages = 37
         self.edge_start = 22
         self.auth_pid: int | None = None
+        self.auth_proc: sp.Popen | None = None
         self._stdin_buf = ""
 
         atexit.register(self.release_all)
@@ -160,8 +163,16 @@ class TouchIdBackend:
         uname = self.bus.get_unique_name()
         if not uname:
             return False
+        # NOTE: pkcheck's hand-rolled argv parser requires space-separated flags
+        # (`--action-id <id>`), and exits 126 on `--action-id=<id>`.
         rc = sp.run(
-            ["pkcheck", "--action-id=net.reactivated.fprint.device.enroll", f"--system-bus-name={uname}"],
+            [
+                "pkcheck",
+                "--action-id",
+                "net.reactivated.fprint.device.enroll",
+                "--system-bus-name",
+                uname,
+            ],
             stdout=sp.DEVNULL,
             stderr=sp.DEVNULL,
             check=False,
@@ -254,6 +265,7 @@ class TouchIdBackend:
                 "welcome": self.welcome,
                 "sudo_enabled": self.sudo_enabled,
                 "auth_cached": self.enroll_auth_cached(),
+                "max_prints": MAX_SEP_PRINTS,
                 "enrolled": enrolled,
                 "default_finger": pick_default_finger(enrolled),
                 "slots": slots,
@@ -306,21 +318,35 @@ class TouchIdBackend:
             proc = sp.Popen(
                 [
                     "pkcheck",
-                    "--action-id=net.reactivated.fprint.device.enroll",
-                    f"--system-bus-name={uname}",
+                    "--action-id",
+                    "net.reactivated.fprint.device.enroll",
+                    "--system-bus-name",
+                    uname,
                     "--allow-user-interaction",
                 ],
                 stdout=sp.DEVNULL,
-                stderr=sp.DEVNULL,
+                stderr=sp.PIPE,
+                text=True,
             )
+            self.auth_proc = proc
             self.auth_pid = proc.pid
 
             def _on_done(_pid: int, wait_status: int) -> None:
+                err_txt = ""
+                if self.auth_proc is not None and self.auth_proc.stderr is not None:
+                    try:
+                        err_txt = self.auth_proc.stderr.read().strip()
+                        self.auth_proc.stderr.close()
+                    except Exception:
+                        pass
+                self.auth_proc = None
                 self.auth_pid = None
-                ok = os.WIFEXITED(wait_status) and os.WEXITSTATUS(wait_status) == 0
-                if ok:
+                code = os.WEXITSTATUS(wait_status) if os.WIFEXITED(wait_status) else -1
+                if code == 0:
                     on_authorized()
                 else:
+                    if code not in (1, 2) and err_txt:
+                        self.emit({"event": "error", "message": f"Authentication error: {err_txt}"})
                     self.emit({"event": "auth_cancelled"})
                     self.send_overview(start_verify=True)
 

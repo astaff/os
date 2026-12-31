@@ -173,7 +173,11 @@ class BackendStateMachineTests(unittest.TestCase):
                 timeout_cb = fake_glib.timeout_add.call_args.args[1]
                 timeout_cb()
                 popen_mock.assert_called_once()
-                self.assertIn("--allow-user-interaction", popen_mock.call_args.args[0])
+                pk_argv = popen_mock.call_args.args[0]
+                self.assertIn("--allow-user-interaction", pk_argv)
+                # pkcheck rejects `--flag=value` with exit code 126; assert space-separated flags
+                for arg in pk_argv:
+                    self.assertNotIn("=", arg)
 
                 # Simulate successful Polkit auth (wait_status = 0)
                 child_cb = fake_glib.child_watch_add.call_args.args[2]
