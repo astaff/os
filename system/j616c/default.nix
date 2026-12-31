@@ -175,7 +175,8 @@ in
   # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI,
   # plus duplicate `drm_aurora` (`aurora-agx` UAPI) so `aurora.ko` (`drm_asahi`
   # UAPI, `gpu_mem_limit_pct`, `llama-cpp-agx`, Mesa Honeykrisp) exclusively
-  # binds `288000000.gpu` (`apple,agx-t6041`).
+  # binds `28a600000.gpu` (`apple,agx-t6041`) via `g15_plus_support=1` (since
+  # `g15_plus_support=-1` yields M3+/M4 when `CONFIG_DRM_AURORA=m` is compiled in).
   # `blacklistedKernelModules` prevents udev/aurora-gpu-ready modalias autoloading
   # silently; `install <mod> :` blocks accidental modprobe while allowing
   # `modprobe --ignore-install spi_apple` in sep.nix.
@@ -186,7 +187,8 @@ in
     "macsmc_reboot" "spi_apple" "tps6598x" "nvmem_apple_efuses" "softdog" "drm_aurora"
   ] ++ lib.optionals (!(host.audioAop or false)) [ "snd_soc_macaudio" ];
   boot.extraModprobeConfig =
-    "softdep apple_isp pre: ane_t6021\n"
+    "options aurora g15_plus_support=1 mem_limit_pct=85\n"
+    + "softdep apple_isp pre: ane_t6021\n"
     + lib.concatMapStrings (m: "install ${m} :\n") ([
       "macsmc-reboot" "macsmc_reboot" "spi-apple" "spi_apple"
       "tps6598x" "nvmem-apple-efuses" "nvmem_apple_efuses" "softdog"
