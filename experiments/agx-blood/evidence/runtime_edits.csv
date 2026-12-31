@@ -1,0 +1,15 @@
+label,trial,step,release,gpu,workspace,event_us,mesa,base_build,digest,elapsed_ms,queue_alloc,queue_free,queue_submit,queue_wait,median_us,p95_us,queue_lock_ms,workspace_alloc,workspace_free,workspace_submit,workspace_wait,workspace_lock_ms,active_ms
+runtime-typing,1,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,4e04d4b2e69b87f66155f18d1725210fe92d7c9a375dbcf0c8f4ed9854dec9cc,636.734,,,,,,,,,,,,,
+runtime-typing,2,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,0d623f98ada8359b745bf6c0d7a97a9af298e78659a7d73cc55653e6b818b543,230.964,,,,,,,,,,,,,
+runtime-typing,3,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,8637136ca4913a6ef22d9782b0528b841e17cb823ad9fecccb5de3b580a7dc87,226.064,,,,,,,,,,,,,
+runtime-typing,4,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,526b881f6f0a06a064c7fba21378dba7850679474fe5ecc483e1b696151696bc,226.205,,,,,,,,,,,,,
+runtime-typing,5,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,3bd4e1f7bf01a2b198cde9aa210315fe3d874d6733e203e70468673633146ffa,232.487,,,,,,,,,,,,,
+runtime-typing,6,build,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,0a435e4b8cd9f9cad9faf40d1373ca523f083a7d832981a13b21d4f994d907a7,22.031,,,,,,,,,,,,,
+runtime-typing,7,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,4785463b70155db3bdd3cbde959c4bf38168829f7b1c5241cc682ddc258965ed,222.276,,,,,,,,,,,,,
+runtime-typing,8,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,c22b97b3f4dc5670a1d2f3e3582d353f5dc05440df96e4cccc497112e5172a72,228.812,,,,,,,,,,,,,
+runtime-typing,9,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,9355338bafe15e216ba42331c1b7b10198dfbb687a08c4a806e9f5bb667eb10e,392.0,,,,,,,,,,,,,
+runtime-typing,10,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,ab3dfcac9eeb3f71ad4933e44ffaedc77d88f804a824cedbfb402f6b54b2b01a,229.003,,,,,,,,,,,,,
+runtime-typing,11,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,022d3473712f13b54cabb929b018236af76f50445d594d607accdef2c7c22a96,226.487,,,,,,,,,,,,,
+runtime-host,1,pass,False,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,4e04d4b2e69b87f66155f18d1725210fe92d7c9a375dbcf0c8f4ed9854dec9cc,973.109,,,,,,,,,,,,,
+runtime-verified,1,pass,True,False,False,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,4e04d4b2e69b87f66155f18d1725210fe92d7c9a375dbcf0c8f4ed9854dec9cc,2468.352,,,,,,,,,,,,,
+runtime-device,1,pass,True,True,True,,26,6be9ed1cb20ac5b46d984c80b26ed6e5f95358a48eff01d4552fe6b3b53fcaf1,4e04d4b2e69b87f66155f18d1725210fe92d7c9a375dbcf0c8f4ed9854dec9cc,729996.986,13,13,807,775,67.62,70.743,410965.222,29,29,3,3,316183.003,2848.761

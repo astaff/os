@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Isolated Qwen UD throughput configuration. Keep the general launcher unchanged.
+set -e
+cd -- "$(dirname -- "$0")"
+export AGX_BUILD_VARIANT=mixed-qa
+export GGML_AGX_PRE_SUMS=3
+if [[ ! -r ../../build/agx-blood/variants/$AGX_BUILD_VARIANT/bin/ready.json ]]; then
+    echo "Build this variant from the experiment directory with" >&2
+    echo "source ./env.sh && python3 -B trial.py minbest sumport --build $AGX_BUILD_VARIANT" >&2
+    exit 1
+fi
+exec ./chat qwen --draft q4 --event-us 30000 --warm-ple "$@"

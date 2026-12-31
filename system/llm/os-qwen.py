@@ -51,6 +51,14 @@ GB = 10**9
 SHARED = Path(os.environ.get("OS_QWEN_SHARED_DIR", f"/var/lib/models/{PROFILE}"))
 DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
 LOCAL = Path(os.environ.get("OS_QWEN_LOCAL_DIR", str(DATA_HOME / "os-qwen" / PROFILE)))
+EXTRA_DIRS: list[Path] = [
+    Path("/var/lib/models/qwen4-35b-a3b-ud"),
+    Path.home() / "models",
+]
+UD_SHARDS = (
+    ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 25096552544),
+    ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240),
+)
 CONSENT = LOCAL / "requested"
 ASKED = LOCAL / "asked"
 DOWNLOAD_UNIT = "os-qwen-download.service"
@@ -73,8 +81,15 @@ def ready(root: Path) -> bool:
     )
 
 
+def ud_ready(root: Path) -> bool:
+    return all((root / f).is_file() and size(root / f) == n for f, n in UD_SHARDS)
+
+
 def installed() -> Path | None:
-    return next((r for r in (SHARED, LOCAL) if ready(r)), None)
+    for r in (SHARED, LOCAL):
+        if ready(r):
+            return r
+    return next((r for r in EXTRA_DIRS if ud_ready(r)), None)
 
 
 def progress(root: Path) -> int:
@@ -255,41 +270,57 @@ def open_webui() -> None:
 
 def launch(root: Path, serve: bool = False) -> None:
     bin_name = "llama-server" if serve else "llama-cli"
+    is_ud = ud_ready(root) and not (root / FILES[0][0]).is_file()
+    model_file = root / (UD_SHARDS[0][0] if is_ud else FILES[0][0])
+    kv_type = "f16" if is_ud else "q8_0"
+    ctx_size = "16384" if is_ud else "32768"
     args = [
         bin_name,
         "--offline",
         "-m",
-        str(root / FILES[0][0]),
-        "--mmproj",
-        str(root / FILES[3][0]),
-        "-md",
-        str(root / FILES[4][0]),
-        "--spec-type",
-        "draft-mtp",
-        "--spec-draft-n-max",
-        "1",
-        "-ngld",
-        "99",
+        str(model_file),
         "-ngl",
         "99",
         "-fa",
         "on",
+        "-b",
+        "2048",
+        "-ub",
+        "2048",
+        "--cpu-mask",
+        "0xffe0",
+        "--cpu-strict",
+        "1",
+        "-t",
+        "11",
         "-c",
-        "32768",
+        ctx_size,
         "-ctk",
-        "q8_0",
+        kv_type,
         "-ctv",
-        "q8_0",
+        kv_type,
         "--cache-ram",
         "0",
         "--load-mode",
         "auto",
         "--lazy-mode",
         "auto",
+        "--reasoning-effort",
+        "low",
         "--jinja",
     ]
+    mmproj = root / FILES[3][0]
+    if mmproj.is_file():
+        args += ["--mmproj", str(mmproj)]
+    draft_q4 = root / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+    draft_q8 = root / FILES[4][0]
+    draft = draft_q4 if draft_q4.is_file() else (draft_q8 if draft_q8.is_file() else None)
+    if draft is not None:
+        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
+    elif is_ud:
+        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
     if serve:
-        args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1", "-t", "11"]
+        args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1"]
     os.execvp(args[0], args)
 
 

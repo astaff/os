@@ -1,0 +1,149 @@
+// Per 8 x 8 tile, each lane owns two columns of a single output row.
+// The 32-lane mapping comes from the AGX helpers in dequant_supertile.glsl.
+// Matrix operands are integers representable exactly in half precision.
+// The bounds below keep each partial product exact in binary32. Combine
+// partial sums in i32 before the same per-block scaling as direct decode.
+priv fn routed_matrix(bits: u32) -> str {
+    let s = """
+    #extension GL_KHR_cooperative_matrix : require
+    #extension GL_KHR_memory_scope_semantics : require
+    #define MA coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+    #define MB coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+    #define MC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+    void main() {
+        uint lane = gl_SubgroupInvocationID;
+        uint r = agx_cmat8_row(lane), c = agx_cmat8_col0(lane);
+        uint row = (gl_WorkGroupID.x * GROUPS + gl_SubgroupID) * 8u + r;
+        // Supported projections have 512 or 2048 rows. Each participating
+        // subgroup owns eight complete rows and all lanes enter the MMA.
+        if (row >= pc.n) return;
+        // pc.stride points to the descriptor count after the assignments.
+        AgxBufU32R codes = AgxBufU32R(pc.ids);
+        uint tile = gl_WorkGroupID.y;
+        if (tile >= codes.v[pc.stride]) return;
+        uint desc = codes.v[pc.stride + 1u + tile];
+        uint i = desc & 65535u;
+        uint expert = (desc >> 16u) & 511u;
+        uint limit = desc >> 28u;
+        uint end = i + limit - 1u;
+        // Clamp unused columns to the last real activation. All lanes
+        // participate in the multiply, only live columns write back.
+        uint pos0 = codes.v[min(i + c, end)] & 65535u;
+        uint pos1 = codes.v[min(i + c + 1u, end)] & 65535u;
+        if (expert >= pc.experts) {
+            if (c < limit) AgxBufF32RW(pc.y).v[pos0 * pc.n + row] = 0.0;
+            if (c + 1u < limit) AgxBufF32RW(pc.y).v[pos1 * pc.n + row] = 0.0;
+            return;
+        }
+        uint first = (expert * pc.n + row) * (WIDTH / 256u);
+        // Gate/up shares one activation per token. Down has one per slot.
+        uint x0 = (pos0 >> (WIDTH == 2048u ? 3u : 0u)) * ((WIDTH / 256u) * 65u);
+        uint x1 = (pos1 >> (WIDTH == 2048u ? 3u : 0u)) * ((WIDTH / 256u) * 65u);
+        AgxBufU32R x = AgxBufU32R(pc.x);
+        precise vec2 acc = vec2(0.0);
+    """
+    s.push("\n")
+    if bits == 5 { s.push(matrix_q5()) } else { s.push(matrix_q6()) }
+    s.push("\n")
+    s.push("""
+        if (c < limit) AgxBufF32RW(pc.y).v[pos0 * pc.n + row] = acc.x;
+        if (c + 1u < limit) AgxBufF32RW(pc.y).v[pos1 * pc.n + row] = acc.y;
+    }
+    """)
+    s
+}
+
+priv fn matrix_q5() -> str {
+    """
+        AgxBufU32R w = AgxBufU32R(pc.w);
+        Q5Header headers = Q5Header(pc.w);
+        [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint o = (first + b) * 44u;
+            uvec4 header = headers.v[o / 4u];
+            vec2 dm = unpackHalf2x16(header.x);
+            uint b0 = x0 + b * 65u, b1 = x1 + b * 65u;
+            vec2 dx = vec2(uintBitsToFloat(x.v[b0 + 64u]), uintBitsToFloat(x.v[b1 + 64u]));
+            uvec2 high = uvec2(w.v[o + 4u + c], w.v[o + 5u + c]);
+            ivec2 sumi = ivec2(0), bias = ivec2(0);
+            // 256 * 63 * 127 is exact in binary32. Accumulate the
+            // minimum term across the entire block before reading back.
+            MC sub = MC(0.0);
+            [[unroll]] for (uint pair = 0u; pair < 4u; ++pair) {
+                uint off = o + 12u + pair * 8u + c;
+                uvec2 low = uvec2(w.v[off], w.v[off + 1u]);
+                uint pick = (pair & 1u) * 16u;
+                uint ls = header.y >> pick, lm = header.z >> pick, z = header.w >> pick;
+                uint sc = pair < 2u ? ls & 0x3f3fu : (z & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
+                uint mn = pair < 2u ? lm & 0x3f3fu : ((z >> 4u) & 0x0f0fu) | ((lm & 0xc0c0u) >> 2u);
+                // 64 * 31 * 63 * 127 < 2^24. Scaled codes are <= 1953.
+                MC sum = MC(0.0);
+                [[unroll]] for (uint part = 0u; part < 2u; ++part) {
+                    uint t = pair * 2u + part;
+                    uvec2 q = ((low >> (part * 4u)) & 0x0f0f0f0fu) | (((high >> t) & 0x01010101u) << 4u);
+                    float16_t ds = float16_t((sc >> (8u * part)) & 255u);
+                    f16vec4 w0 = agx_q8_u32_magic_to_f16vec4(q.x) * ds;
+                    f16vec4 w1 = agx_q8_u32_magic_to_f16vec4(q.y) * ds;
+                    f16vec4 xv = agx_q8_u32_magic_to_f16vec4(x.v[b0 + t * 8u + r]);
+                    f16vec4 yv = agx_q8_u32_magic_to_f16vec4(x.v[b1 + t * 8u + r]);
+                    // The second product computes the activation sum for
+                    // the minimum term, using the same four input vectors.
+                    float16_t mm = float16_t((mn >> (8u * part)) & 255u);
+                    MA one;
+                    one[0] = mm; one[1] = mm;
+
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        MA a;
+                        MB d;
+                        a[0] = w0[j]; a[1] = w1[j];
+                        d[0] = xv[j]; d[1] = yv[j];
+                        sum = coopMatMulAdd(a, d, sum);
+                        sub = coopMatMulAdd(one, d, sub);
+                    }
+                }
+                sumi += ivec2(sum[0], sum[1]);
+            }
+            bias = ivec2(sub[0], sub[1]);
+            precise vec2 res = fma(dx * dm.x, vec2(sumi), -vec2(bias) * (dx * dm.y));
+            acc += res;
+        }
+    """
+}
+
+priv fn matrix_q6() -> str {
+    """
+        AgxBufU16R w = AgxBufU16R(pc.w);
+        AgxBufU16R xs = AgxBufU16R(pc.x);
+        [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint o = (first + b) * 105u;
+            float d = unpackHalf2x16(uint(w.v[o + 104u])).x;
+            uint b0 = x0 + b * 65u, b1 = x1 + b * 65u;
+            vec2 dx = vec2(uintBitsToFloat(x.v[b0 + 64u]), uintBitsToFloat(x.v[b1 + 64u]));
+            ivec2 total = ivec2(0);
+            [[unroll]] for (uint sub = 0u; sub < 16u; ++sub) {
+                uint part = sub >> 3u, side = (sub >> 1u) & 3u, which = sub & 1u;
+                uint l = o + part * 32u + (side & 1u) * 16u + which * 8u + c;
+                uint h = o + 64u + part * 16u + which * 8u + c;
+                uint s = o + 96u + part * 4u + side;
+                int scale = bitfieldExtract(int(w.v[s]), int(which * 8u), 8);
+                uint p = uint(w.v[l]) | (uint(w.v[l + 1u]) << 16u);
+                uint z = uint(w.v[h]) | (uint(w.v[h + 1u]) << 16u);
+                uint q = ((p >> ((side >> 1u) * 4u)) & 0x0f0f0f0fu) | (((z >> (side * 2u)) & 0x03030303u) << 4u);
+                f16vec4 w0 = agx_q8_u32_magic_to_f16vec4(q) - f16vec4(float16_t(32.0));
+                uint xw = uint(xs.v[b0 * 2u + sub * 8u + r]) | (uint(xs.v[b1 * 2u + sub * 8u + r]) << 16u);
+                f16vec4 xx = agx_q8_u32_magic_to_f16vec4(xw);
+                MC sum = MC(0.0);
+                [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                    MA a;
+                    MB act;
+                    a[0] = w0[j]; a[1] = w0[j + 2u];
+                    act[0] = xx[j]; act[1] = xx[j + 2u];
+                    sum = coopMatMulAdd(a, act, sum);
+                }
+                // Each 16-element dot times scale is at most 2^23.
+                // Convert to i32 before combining the sub-blocks.
+                total += ivec2(vec2(sum[0], sum[1]) * float(scale));
+            }
+            acc = fma(dx * d, vec2(total), acc);
+        }
+    """
+}

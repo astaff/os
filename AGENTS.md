@@ -9,8 +9,8 @@
 - **Dev shell (kernel/Mesa/Rust/C toolchains):** `nix develop "path:$HOME/os/system"`
 - **Upstream reference checkouts:** `~/os/src/{linux,mesa,aura,llama.cpp}`
 - **Hardware stack (`nixos-aurora` binary cache):** `linux-aurora`, `aura`, `mesa` (`asahi` + `hk` + `rusticl` + `lavapipe`), `avd-fw`, `libva-v4l2-request-avd`, `sep`, `pipewire`, `speakerguardd-v2`.
-- **Local LLM plumbing (`ggml-agx`):**
-  - `llama-server` / `llama-cli` / `llama-bench` (`llama-cpp-agx`) and `os-qwen` (`Local AI` consent downloader & launcher for `Qwen4-35B-A3B-Q8_0`) are installed system-wide.
+- **Local LLM plumbing (`ggml-agx` + `agx-blood`):**
+  - `llama-server` / `llama-cli` / `llama-bench` (`llama-cpp-agx`, built with Blood `0.0.26` linear buffer/timeline runtime & mixed `Q4_K`/`Q5_K`/`Q6_K` AGX3 GPU kernels; see `experiments/agx-blood/RESULTS.md`) and `os-qwen` (`Local AI` consent downloader & launcher for `Qwen4-35B-A3B`) are installed system-wide.
   - Declare additional local model services under `services.localLlm.instances.<name>` in `system/llm/default.nix`.
 - **Touch ID & lock screen:** Enabled by default (`sepTouchId = true`, `touchIdSudo = true`): password after boot (`tuigreet`), `os-touch-id` (`Set up Touch ID`) first-login enrollment, Dux Shell built-in `WlSessionLock` (`os-lock`) with parallel Touch ID + password, and 15-minute TTY `sudo` cleared on lock/sleep.
 - **Audio & dictation:** PipeWire + WirePlumber (`os-audio` routing, six-speaker `speakerguardd v2`, system-wide `Hex` voice dictation enabled by default with pre-baked Parakeet TDT v3 + Silero VAD GGUFs).

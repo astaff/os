@@ -1,0 +1,145 @@
+// Source is generated once per specialization. The host owns all device pointers.
+priv fn shader_text(mesa: u32, bits: u32, k: u32, groups: u32) -> str {
+    generate(mesa, bits, k, groups, row_lanes(mesa, bits, k))
+}
+
+priv fn generate(mesa: u32, bits: u32, k: u32, groups: u32, count: u32) -> str {
+    let s = """
+    #version 450
+    #extension GL_EXT_control_flow_attributes : require
+    #extension GL_GOOGLE_include_directive : require
+    #extension GL_EXT_buffer_reference : require
+    #extension GL_EXT_integer_dot_product : require
+    #extension GL_EXT_scalar_block_layout : require
+    #extension GL_EXT_shader_16bit_storage : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+    #extension GL_KHR_shader_subgroup_basic : require
+    #extension GL_KHR_shader_subgroup_arithmetic : require
+    #include "dequant_supertile.glsl"
+    #define WIDTH ${k}u
+    #define GROUPS ${groups}u
+    layout(local_size_x = ${groups * 32}) in;
+    layout(push_constant, scalar) uniform Args {
+        uint64_t w, x, y, ids;
+        uint n, experts, slots, stride, xslots;
+    } pc;
+    """
+    s.push("\n")
+    if bits == 35 || bits == 36 || bits == 25 || bits == 26 {
+        s.push("#define PRE_SUMS 1\n")
+        if bits == 36 { s.push("#define SUM16 1\n") }
+    }
+    if bits == 8 || bits == 32 || bits == 35 || bits == 36 {
+        s.push(division())
+        s.push("\n")
+    }
+    if bits == 5 || bits == 45 || bits == 25 {
+        // No extra alignment requirement for a GGUF view.
+        s.push("layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer Q5Header { uvec4 v[]; };\n")
+        if k == 2048 && mesa == 26 { s.push("#define KEEP_Q5_LOOP\n") }
+    }
+    if bits == 4 && k == 2048 { s.push(planar_gate()) }
+    else if bits == 4 || bits == 14 { s.push(dense(mesa, groups, bits == 14)) }
+    else if bits == 16 { s.push(prepare_dense()) }
+    else if bits == 8 || bits == 35 || bits == 36 { s.push(pack()) }
+    else if bits == 25 || bits == 26 {
+        s.push("#define ROW_LANES 8\n")
+        s.push(experts(bits - 20))
+    }
+    else if bits == 32 { s.push(glu()) }
+    else if bits == 48 { s.push(routes()) }
+    else if bits == 45 || bits == 46 { s.push(routed_matrix(bits - 40)) }
+    else {
+        s.push("#define ROW_LANES ${count}\n")
+        s.push(experts(bits))
+    }
+    s
+}
+
+@export("agb_source")
+pub fn source(mesa: u32, bits: u32, k: u32, groups: u32, mut dst: [u8]) -> u64 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    if !valid_kernel(bits, k, groups) { return 0 }
+    copy_source(shader_text(mesa, bits, k, groups), mut dst)
+}
+
+// Used by the resident worker only. Production uses the width selected in
+// plan.blood. The worker sends this same count to its launch calculation.
+@export("agb_direct_source")
+pub fn direct_source(mesa: u32, bits: u32, k: u32, groups: u32, count: u32, mut dst: [u8]) -> u64 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    if bits != 5 && bits != 6 { return 0 }
+    if count != 8 && count != 16 && count != 32 { return 0 }
+    if !valid_kernel(bits, k, groups) { return 0 }
+    copy_source(generate(mesa, bits, k, groups, count), mut dst)
+}
+
+priv fn copy_source(s: str, mut dst: [u8]) -> u64 {
+    if s.len() >= dst.len() { return 0 }
+    for i in 0..s.len() { dst[i] = s.byte(i) }
+    dst[s.len()] = 0
+    s.len()
+}
+
+priv fn valid_kernel(bits: u32, k: u32, groups: u32) -> bool {
+    if groups != 1 && groups != 2 && groups != 4 && groups != 8 && groups != 16 {
+        return false
+    }
+    match bits {
+        4 => k == 2048 || k == 4096 || k == 6656 || k == 19968,
+        5 => k == 256 || k == 512 || k == 2048 || k == 4096 || k == 8192,
+        6 => k == 512,
+        8 => k == 256 && groups == 4,
+        14 => k == 6656 || k == 19968,
+        16 => (k == 6656 || k == 19968) && groups == 4,
+        25 => k == 2048 || k == 512,
+        26 => k == 512,
+        35 => k == 256 && groups == 4,
+        36 => k == 256 && groups == 4,
+        32 => k == 512 && groups == 4,
+        45 => k == 2048 || k == 512,
+        46 => k == 512,
+        48 => k == 256 && groups == 8,
+        _ => false,
+    }
+}
+
+test "shader variants and output buffer" {
+    assert shader_text(26, 4, 6656, 8).contains("#define WIDTH 6656u")
+    assert shader_text(27, 4, 6656, 1).contains("pc.stride == 1u")
+    assert shader_text(26, 14, 6656, 1).contains("unpackFloat2x16(z.w)")
+    assert shader_text(26, 16, 19968, 4).contains("packFloat2x16")
+    let buf = Vec.filled<u8>(16384, 1)
+    let n = source(26, 5, 2048, 4, mut buf.items.slice_mut(0, 16384))
+    assert n > 0 && n < 16384 && buf[n] == 0
+    assert source(26, 6, 512, 4, mut buf.items.slice_mut(0, 10)) == 0
+    assert source(26, 6, 512, 7, mut buf.items.slice_mut(0, 16384)) == 0
+}
+
+test "routing metadata uses exactly eight SIMD groups" {
+    assert valid_kernel(48, 256, 8)
+    assert !valid_kernel(48, 256, 4)
+    assert !valid_kernel(45, 8192, 1)
+    assert !valid_kernel(46, 2048, 4)
+    assert shader_text(27, 45, 2048, 4).contains("coopMatMulAdd")
+    assert !shader_text(27, 5, 2048, 4).contains("coopMatMulAdd")
+    let q5 = shader_text(27, 45, 2048, 1)
+    let q6 = shader_text(27, 46, 512, 2)
+    assert q5.contains("desc >> 28u") && q6.contains("desc >> 28u")
+    let producer = shader_text(27, 48, 256, 8)
+    assert q5.len() + producer.len() + 32 < 16384
+    assert q6.len() + producer.len() + 32 < 16384
+}
+
+test "the worker can specialize a different row width without altering dispatch" {
+    let buf = Vec.filled<u8>(16384, 1)
+    let n = direct_source(27, 5, 2048, 1, 16, mut buf.items.slice_mut(0, 16384))
+    assert n > 0 && n < 16384 && buf[n] == 0
+    assert generate(27, 5, 2048, 1, 16).contains("#define ROW_LANES 16")
+    assert direct_source(27, 45, 2048, 1, 16, mut buf.items.slice_mut(0, 16384)) == 0
+    assert direct_source(27, 6, 512, 4, 0, mut buf.items.slice_mut(0, 16384)) == 0
+    assert direct_source(27, 6, 512, 4, 12, mut buf.items.slice_mut(0, 16384)) == 0
+}

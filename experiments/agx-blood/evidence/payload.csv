@@ -1,0 +1,20 @@
+model,group,tensors,bytes,gib
+muse,other target tensors,729,14160214016,13.1877
+muse,output.weight,1,756467712,0.7045
+muse,token_embd.weight,1,756467712,0.7045
+qwen,routed experts,120,21390950400,19.9219
+qwen,per_layer_token_embd.weight,1,11520258048,10.7291
+qwen,other target tensors,759,2020020736,1.8813
+qwen,embedded draft,30,593886208,0.5531
+qwen,output.weight,1,540344320,0.5032
+qwen,token_embd.weight,1,540344320,0.5032
+q4,routed experts,120,18119393280,16.875
+q4,per_layer_token_embd.weight,1,11520258048,10.7291
+q4,other target tensors,759,2166493696,2.0177
+q4,output.weight,1,540344320,0.5032
+q4,token_embd.weight,1,540344320,0.5032
+q8,routed experts,120,34225520640,31.875
+q8,per_layer_token_embd.weight,1,11520258048,10.7291
+q8,other target tensors,759,2166493696,2.0177
+q8,output.weight,1,540344320,0.5032
+q8,token_embd.weight,1,540344320,0.5032

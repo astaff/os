@@ -1,0 +1,9 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,stream-peak/both/1,joint-stream/both/1,q4,coding,all,3,107.011,108.901,1.77,1.819,3,0.0686,0.9984,1.0674,0.76
+qwen,stream-peak/both/1,joint-stream/both/1,q4,coding,identical,3,107.011,108.901,1.77,1.819,3,0.0686,0.9984,1.0674,0.76
+qwen,stream-peak/both/1,joint-stream/both/1,q4,multimodal,all,3,107.543,109.522,1.84,1.952,3,0.0846,0.1771,0.2709,0.18
+qwen,stream-peak/both/1,joint-stream/both/1,q4,multimodal,identical,3,107.543,109.522,1.84,1.952,3,0.0846,0.1771,0.2709,0.18
+qwen,stream-peak/both/1,joint-stream/both/1,q4,knowledge_work,all,3,111.635,113.447,1.62,1.843,3,0.3121,0.8786,1.1918,1.52
+qwen,stream-peak/both/1,joint-stream/both/1,q4,knowledge_work,identical,3,111.635,113.447,1.62,1.843,3,0.3121,0.8786,1.1918,1.52
+qwen,stream-peak/both/1,joint-stream/both/1,q4,all,all,9,108.73,110.623,1.74,1.843,9,0.4652,2.0541,2.5301,2.46
+qwen,stream-peak/both/1,joint-stream/both/1,q4,all,identical,9,108.73,110.623,1.74,1.843,9,0.4652,2.0541,2.5301,2.46

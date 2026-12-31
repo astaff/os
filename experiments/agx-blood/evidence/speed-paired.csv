@@ -1,0 +1,9 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,ud-peak/both/1,ud-speed/both/1,q8,coding,all,10,104.255,106.035,1.71,1.891,10,2.6072,3.2099,5.8267,3.26
+qwen,ud-peak/both/1,ud-speed/both/1,q8,coding,identical,10,104.255,106.035,1.71,1.891,10,2.6072,3.2099,5.8267,3.26
+qwen,ud-peak/both/1,ud-speed/both/1,q8,multimodal,all,10,107.666,109.091,1.32,1.426,10,4.4304,1.244,5.6861,-2.55
+qwen,ud-peak/both/1,ud-speed/both/1,q8,multimodal,identical,10,107.666,109.091,1.32,1.426,10,4.4304,1.244,5.6861,-2.55
+qwen,ud-peak/both/1,ud-speed/both/1,q8,knowledge_work,all,10,103.394,105.691,2.22,2.527,10,27.0212,4.3701,31.405,0.68
+qwen,ud-peak/both/1,ud-speed/both/1,q8,knowledge_work,identical,10,103.394,105.691,2.22,2.527,10,27.0212,4.3701,31.405,0.68
+qwen,ud-peak/both/1,ud-speed/both/1,q8,all,all,30,105.105,106.939,1.74,1.837,30,34.0588,8.824,42.9178,1.39
+qwen,ud-peak/both/1,ud-speed/both/1,q8,all,identical,30,105.105,106.939,1.74,1.837,30,34.0588,8.824,42.9178,1.39

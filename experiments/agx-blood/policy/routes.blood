@@ -1,0 +1,64 @@
+// Sort eight assignments per token into 256 expert buckets plus a bucket
+// for invalid IDs. Append a descriptor for each group of up to eight rows
+// of the same expert. This avoids splitting groups at token boundaries.
+//
+// For A = 8 * tokens, the first A words are (expert << 16) | original_slot.
+// Word A is the descriptor count. Remaining words pack (length, ID, start).
+// The sum of the rounded-up bucket counts is at most tokens + 256.
+priv fn routes() -> str {
+    """
+    layout(buffer_reference, scalar, buffer_reference_align=4) writeonly buffer Routes { uint v[]; };
+    shared uint cursor[257];
+    shared uint offset[258];
+    shared uint sums[8];
+    uint read_expert(uint a) {
+        return min(AgxBufU32R(pc.ids).v[(a >> 3u) * pc.stride + (a & 7u)], 256u);
+    }
+    void main() {
+        uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+        uint i = 32u * sg + lane;
+        cursor[i] = 0u;
+        if (i == 0u) cursor[256] = 0u;
+        barrier();
+        for (uint a = i; a < pc.n; a += 256u) {
+            atomicAdd(cursor[read_expert(a)], 1u);
+        }
+        barrier();
+        // Two parallel prefix scans in a word. At most 8192 assignments
+        // and 1280 groups fit, so the lower total cannot carry into the upper.
+        uint size = cursor[i];
+        uint packed = size | (((size + 7u) >> 3u) << 16u);
+        uint start = subgroupExclusiveAdd(packed);
+        if (lane == 31u) sums[sg] = start + packed;
+        barrier();
+        if (sg == 0u) {
+            uint partial = subgroupExclusiveAdd(lane < 8u ? sums[lane] : 0u);
+            if (lane < 8u) sums[lane] = partial;
+        }
+        barrier();
+        start += sums[sg];
+        offset[i] = start;
+        cursor[i] = 0u;
+        if (i == 255u) {
+            uint valid = start + packed;
+            offset[256] = valid;
+            offset[257] = pc.n;
+            cursor[256] = 0u;
+            Routes(pc.y).v[pc.n] = (valid >> 16u) + ((pc.n - (valid & 65535u) + 7u) >> 3u);
+        }
+        barrier();
+        for (uint a = i; a < pc.n; a += 256u) {
+            uint expert = read_expert(a);
+            uint index = atomicAdd(cursor[expert], 1u);
+            uint base = offset[expert];
+            uint at = (base & 65535u) + index;
+            Routes(pc.y).v[at] = (expert << 16u) | a;
+            if ((index & 7u) == 0u) {
+                uint count = min(8u, (offset[expert + 1u] & 65535u) - at);
+                uint tile = (base >> 16u) + (index >> 3u);
+                Routes(pc.y).v[pc.n + 1u + tile] = (count << 28u) | (expert << 16u) | at;
+            }
+        }
+    }
+    """
+}

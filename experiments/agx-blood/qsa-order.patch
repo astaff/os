@@ -1,0 +1,70 @@
+--- a/ggml/src/ggml-agx/agx-graph-shaders.h
++++ b/ggml/src/ggml-agx/agx-graph-shaders.h
+@@ -5985,7 +5985,11 @@
+ shared uint sh_bucket;
+ shared uint sh_above;
+ shared uint sh_tied;
++#ifdef AGX_STABLE_TOPK
++shared uvec2 output_scan[8];
++#else
+ shared uint out_count;
++#endif
+ 
+ uint f2ui(float x) {
+     uint y = floatBitsToUint(x);
+@@ -6056,6 +6060,34 @@
+     }
+ 
+     const uint threshold = prefix;
++#ifdef AGX_STABLE_TOPK
++    // Sparse QSA consumes this list in order. Atomic append preserves
++    // membership but varies the order of floating-point reductions.
++    // Each lane counts both strict winners and candidates that tie at
++    // the boundary. Use the same striped tiebreak as the original kernel.
++    uvec2 counts = uvec2(0);
++    for (uint i = tid; i < pc.ncols; i += 256u) {
++        uint key = f2ui(ConstBufF32(pc.src_va).v[s_base+i]);
++        counts += uvec2(key > threshold, key == threshold);
++    }
++    uvec2 offset = subgroupExclusiveAdd(counts);
++    if (gl_SubgroupInvocationID == 31u) {
++        output_scan[gl_SubgroupID] = offset + counts;
++    }
++    barrier();
++    for (uint s = 0u; s < gl_SubgroupID; ++s) {
++        offset += output_scan[s];
++    }
++    uint tie = pc.k - desired + offset.y;
++    for (uint i = tid; i < pc.ncols; i += 256u) {
++        uint key = f2ui(ConstBufF32(pc.src_va).v[s_base+i]);
++        if (key > threshold) {
++            BufI32(pc.dst_va).v[d_base + offset.x++] = int(i);
++        } else if (key == threshold && tie < pc.k) {
++            BufI32(pc.dst_va).v[d_base + tie++] = int(i);
++        }
++    }
++#else
+     const bool all_ties  = (sh_tied == desired);
+     if (tid == 0u) out_count = 0u;
+     barrier();
+@@ -6095,6 +6127,7 @@
+             BufI32(pc.dst_va).v[d_base + pos++] = int(i);
+         }
+     }
++#endif
+ }
+ )GLSL";
+ 
+--- a/ggml/src/ggml-agx/agx-graph-exec.cpp
++++ b/ggml/src/ggml-agx/agx-graph-exec.cpp
+@@ -12269,6 +12269,10 @@
+                                 agx_compile_opts o;
+                                 o.is_hot_kernel = true;
+                                 o.strict_zero_spill = false;
++                                const char * stable = std::getenv("GGML_AGX_STABLE_TOPK");
++                                if (stable && std::strcmp(stable, "1") == 0) {
++                                    o.defines.push_back("AGX_STABLE_TOPK=1");
++                                }
+                                 st->k_topk_radix = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_radix", k_glsl_topk_radix, o);
+                             }
+                             if (!st->k_topk_radix) { ok = false; break; }

@@ -1,0 +1,64 @@
+--- a/policy/matrix.blood
++++ b/policy/matrix.blood
+@@ -65,16 +65,12 @@
+             vec2 dx = vec2(uintBitsToFloat(x.v[b0 + 64u]), uintBitsToFloat(x.v[b1 + 64u]));
+             uvec2 high = uvec2(w.v[o + 4u + c], w.v[o + 5u + c]);
+             ivec2 sumi = ivec2(0), bias = ivec2(0);
+-            // 256 * 63 * 127 is exact in binary32. Accumulate the
+-            // minimum term across the entire block before reading back.
+-            MC sub = MC(0.0);
+             [[unroll]] for (uint pair = 0u; pair < 4u; ++pair) {
+                 uint off = o + 12u + pair * 8u + c;
+                 uvec2 low = uvec2(w.v[off], w.v[off + 1u]);
+                 uint pick = (pair & 1u) * 16u;
+-                uint ls = header.y >> pick, lm = header.z >> pick, z = header.w >> pick;
++                uint ls = header.y >> pick, z = header.w >> pick;
+                 uint sc = pair < 2u ? ls & 0x3f3fu : (z & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
+-                uint mn = pair < 2u ? lm & 0x3f3fu : ((z >> 4u) & 0x0f0fu) | ((lm & 0xc0c0u) >> 2u);
+                 // 64 * 31 * 63 * 127 < 2^24. Scaled codes are <= 1953.
+                 MC sum = MC(0.0);
+                 [[unroll]] for (uint part = 0u; part < 2u; ++part) {
+@@ -85,22 +81,36 @@
+                     f16vec4 w1 = agx_q8_u32_magic_to_f16vec4(q.y) * ds;
+                     f16vec4 xv = agx_q8_u32_magic_to_f16vec4(x.v[b0 + t * 8u + r]);
+                     f16vec4 yv = agx_q8_u32_magic_to_f16vec4(x.v[b1 + t * 8u + r]);
+-                    // The second product computes the activation sum for
+-                    // the minimum term, using the same four input vectors.
+-                    float16_t mm = float16_t((mn >> (8u * part)) & 255u);
+-                    MA one;
+-                    one[0] = mm; one[1] = mm;
+-
+                     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                         MA a;
+                         MB d;
+                         a[0] = w0[j]; a[1] = w1[j];
+                         d[0] = xv[j]; d[1] = yv[j];
+                         sum = coopMatMulAdd(a, d, sum);
+-                        sub = coopMatMulAdd(one, d, sub);
+                     }
+                 }
+                 sumi += ivec2(sum[0], sum[1]);
++            }
++            // Q5_K has eight minima per 256 weights. Two sums of 16
++            // codes per minimum stay within +/-2032 in binary16. The
++            // final correction is bounded by 256 * 63 * 127 in f32.
++            MC sub = MC(0.0);
++            uint pick = (c & 2u) * 8u;
++            uint lowScale = header.z >> pick;
++            uint minPair = c < 4u ? lowScale & 0x3f3fu :
++                ((header.w >> (pick + 4u)) & 0x0f0fu) | ((lowScale & 0xc0c0u) >> 2u);
++            MA coeff;
++            coeff[0] = float16_t(minPair & 63u);
++            coeff[1] = float16_t(minPair >> 8u);
++            [[unroll]] for (uint piece = 0u; piece < 2u; ++piece) {
++                int d0 = 0, d1 = 0;
++                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
++                    d0 += dotPacked4x8EXT(int(x.v[b0 + 8u * r + piece * 4u + j]), 0x01010101);
++                    d1 += dotPacked4x8EXT(int(x.v[b1 + 8u * r + piece * 4u + j]), 0x01010101);
++                }
++                MB blockSum;
++                blockSum[0] = float16_t(d0); blockSum[1] = float16_t(d1);
++                sub = coopMatMulAdd(coeff, blockSum, sub);
+             }
+             bias = ivec2(sub[0], sub[1]);
+             precise vec2 res = fma(dx * dm.x, vec2(sumi), -vec2(bias) * (dx * dm.y));

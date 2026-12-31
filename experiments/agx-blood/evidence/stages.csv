@@ -1,0 +1,174 @@
+label,model,mesa,build,step,n_tokens,n_nodes,n_exec,n_items,total_gpu,detail,category,calls,ms,pct,k,n
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,Dense GEMM: Wq/QGate (N=3072),52,43.602,7.54,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,Dense GEMM: Wk/Wv (N=1024),104,44.833,7.75,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,"Dense GEMM: Wo (N=2304, K=3072)",52,29.809,5.15,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,Dense GEMM: LM Head / Other,209,451.435,78.04,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,FlashAttn (Full),52,1.414,0.24,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,QKV prep + sconv + FWHT + KV store,182,1.319,0.23,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,depth_mix + RMSNorm,314,3.413,0.59,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,False,other generic ops,266,2.667,0.46,,
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,True,blk.0.attn_gate.weight,52,43.460,7.51,6656,4096
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,True,blk.0.ffn_gate.weight,104,264.787,45.77,6656,19968
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,True,blk.0.ffn_down.weight,52,141.708,24.50,19968,6656
+stages,muse,26,575ffa2a1943,0,27,2172,1545,1231,578.493,True,output.weight,1,1.479,0.26,6656,202048
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,Dense GEMM: Wq/QGate (N=3072),52,2.220,5.25,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,Dense GEMM: Wk/Wv (N=1024),104,3.571,8.44,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,"Dense GEMM: Wo (N=2304, K=3072)",52,1.904,4.50,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,Dense GEMM: LM Head / Other,209,27.951,66.11,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,FlashAttn (Full),52,1.406,3.32,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,QKV prep + sconv + FWHT + KV store,182,1.209,2.86,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,depth_mix + RMSNorm,314,2.736,6.47,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,False,other generic ops,266,1.287,3.04,,
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,True,blk.0.attn_gate.weight,52,2.181,5.16,6656,4096
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,True,blk.0.ffn_gate.weight,104,16.190,38.29,6656,19968
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,True,blk.0.ffn_down.weight,52,8.107,19.17,19968,6656
+stages,muse,26,575ffa2a1943,1,1,2172,1545,1231,42.282,True,output.weight,1,1.473,3.48,6656,202048
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,Dense GEMM: Wq/QGate (N=3072),52,2.207,5.23,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,Dense GEMM: Wk/Wv (N=1024),104,3.572,8.47,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,"Dense GEMM: Wo (N=2304, K=3072)",52,1.900,4.51,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,Dense GEMM: LM Head / Other,209,27.874,66.09,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,FlashAttn (Full),52,1.406,3.33,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,QKV prep + sconv + FWHT + KV store,182,1.211,2.87,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,depth_mix + RMSNorm,314,2.724,6.46,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,False,other generic ops,266,1.282,3.04,,
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,True,blk.0.attn_gate.weight,52,2.177,5.16,6656,4096
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,True,blk.0.ffn_gate.weight,104,16.112,38.20,6656,19968
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,True,blk.0.ffn_down.weight,52,8.112,19.23,19968,6656
+stages,muse,26,575ffa2a1943,2,1,2172,1545,1231,42.177,True,output.weight,1,1.473,3.49,6656,202048
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,Dense GEMM: Wq/QGate (N=3072),52,2.236,5.23,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,Dense GEMM: Wk/Wv (N=1024),104,3.586,8.39,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,"Dense GEMM: Wo (N=2304, K=3072)",52,1.959,4.58,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,Dense GEMM: LM Head / Other,209,28.335,66.32,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,FlashAttn (Full),52,1.411,3.30,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,QKV prep + sconv + FWHT + KV store,182,1.199,2.81,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,depth_mix + RMSNorm,314,2.720,6.37,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,False,other generic ops,266,1.282,3.00,,
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,True,blk.0.attn_gate.weight,52,2.287,5.35,6656,4096
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,True,blk.0.ffn_gate.weight,104,16.354,38.28,6656,19968
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,True,blk.0.ffn_down.weight,52,8.223,19.25,19968,6656
+stages,muse,26,575ffa2a1943,3,1,2172,1545,1231,42.727,True,output.weight,1,1.471,3.44,6656,202048
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,Dense GEMM: Wq/QGate (N=3072),52,2.208,5.23,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,Dense GEMM: Wk/Wv (N=1024),104,3.575,8.47,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,"Dense GEMM: Wo (N=2304, K=3072)",52,1.908,4.52,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,Dense GEMM: LM Head / Other,209,27.856,66.03,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,FlashAttn (Full),52,1.407,3.33,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,QKV prep + sconv + FWHT + KV store,182,1.214,2.88,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,depth_mix + RMSNorm,314,2.729,6.47,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,False,other generic ops,266,1.288,3.05,,
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,True,blk.0.attn_gate.weight,52,2.181,5.17,6656,4096
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,True,blk.0.ffn_gate.weight,104,16.081,38.12,6656,19968
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,True,blk.0.ffn_down.weight,52,8.110,19.22,19968,6656
+stages,muse,26,575ffa2a1943,4,1,2172,1545,1231,42.186,True,output.weight,1,1.484,3.52,6656,202048
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,Dense GEMM: Wq/QGate (N=3072),10,29.647,3.10,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,Dense GEMM: Wk/Wv (N=1024),20,4.295,0.45,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,"Dense GEMM: Wo (N=2304, K=3072)",10,15.634,1.63,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,Dense GEMM: Router (N=128),39,6.650,0.70,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,Dense GEMM: LM Head / Other,431,285.879,29.89,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,MoE fused (bucket + s2 + s3),121,406.172,42.46,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,MoE reduce + sconv,39,7.201,0.75,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,FlashAttn (Full),10,43.250,4.52,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,QKV prep + sconv + FWHT + KV store,90,29.106,3.04,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,depth_mix + RMSNorm,104,15.648,1.64,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,router_topk_norm,50,2.907,0.30,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,False,other generic ops,472,110.106,11.51,,
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.hc_attn_down_inject.weight,80,38.889,4.07,8192,260
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.hc_attn_up.weight,81,31.711,3.32,256,8192
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.attn_qkv_gate.weight,30,132.537,13.86,2048,12288
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.ssm_beta_alpha.weight,30,2.112,0.22,2048,64
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.ssm_out.weight,30,46.963,4.91,4096,2048
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.ffn_up_shexp.weight,88,18.953,1.98,2048,512
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.1.ple_value.weight,1,0.802,0.08,2048,2048
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.1.ple_key.weight,1,3.006,0.31,2048,8192
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.ffn_gate_inp_shexp.weight,39,0.966,0.10,2048,1
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.0.ffn_down_shexp.weight,39,8.159,0.85,512,2048
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,blk.3.indexer.k_proj.weight,10,0.725,0.08,2048,128
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,output_hc_down.weight,1,0.009,0.00,8192,256
+stages,qwen,27,575ffa2a1943,0,1280,5233,3095,1396,956.494,True,output.weight,1,1.047,0.11,2048,248320
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,Dense GEMM: Wq/QGate (N=3072),10,0.446,2.57,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,Dense GEMM: Wk/Wv (N=1024),20,0.163,0.94,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,"Dense GEMM: Wo (N=2304, K=3072)",10,0.251,1.45,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,Dense GEMM: LM Head / Other,275,6.227,35.93,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,MoE fused (bucket + s2 + s3),184,5.441,31.39,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,MoE reduce + sconv,38,0.210,1.21,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,FlashAttn (Full),10,0.679,3.92,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,QKV prep + sconv + FWHT + KV store,90,0.655,3.78,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,depth_mix + RMSNorm,104,0.797,4.60,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,router_topk_norm,50,0.762,4.40,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,False,other generic ops,222,1.701,9.81,,
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.0.hc_attn_down_inject.weight,80,1.008,5.81,8192,260
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.0.hc_attn_up.weight,81,0.925,5.34,256,8192
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.0.attn_qkv_gate.weight,30,1.872,10.80,2048,12288
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.0.ssm_beta_alpha.weight,30,0.201,1.16,2048,64
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.0.ssm_out.weight,30,0.875,5.05,4096,2048
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.1.ple_value.weight,1,0.028,0.16,2048,2048
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.1.ple_key.weight,1,0.077,0.44,2048,8192
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.3.indexer.k_proj.weight,10,0.072,0.42,2048,128
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,blk.3.indexer.q_proj.weight,10,0.098,0.57,2048,512
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,output_hc_down.weight,1,0.012,0.07,8192,256
+stages,qwen,27,575ffa2a1943,1,2,5233,3034,1013,17.332,True,output.weight,1,1.059,6.11,2048,248320
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,Dense GEMM: Wq/QGate (N=3072),10,0.445,2.57,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,Dense GEMM: Wk/Wv (N=1024),20,0.164,0.94,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,"Dense GEMM: Wo (N=2304, K=3072)",10,0.253,1.46,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,Dense GEMM: LM Head / Other,275,6.242,35.96,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,MoE fused (bucket + s2 + s3),184,5.458,31.44,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,MoE reduce + sconv,38,0.212,1.22,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,FlashAttn (Full),10,0.678,3.91,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,QKV prep + sconv + FWHT + KV store,90,0.655,3.77,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,depth_mix + RMSNorm,104,0.795,4.58,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,router_topk_norm,50,0.756,4.36,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,False,other generic ops,222,1.702,9.81,,
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.0.hc_attn_down_inject.weight,80,1.044,6.01,8192,260
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.0.hc_attn_up.weight,81,0.923,5.32,256,8192
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.0.attn_qkv_gate.weight,30,1.859,10.71,2048,12288
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.0.ssm_beta_alpha.weight,30,0.200,1.15,2048,64
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.0.ssm_out.weight,30,0.868,5.00,4096,2048
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.1.ple_value.weight,1,0.027,0.16,2048,2048
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.1.ple_key.weight,1,0.076,0.44,2048,8192
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.3.indexer.k_proj.weight,10,0.071,0.41,2048,128
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,blk.3.indexer.q_proj.weight,10,0.098,0.57,2048,512
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,output_hc_down.weight,1,0.013,0.07,8192,256
+stages,qwen,27,575ffa2a1943,2,2,5233,3034,1013,17.361,True,output.weight,1,1.063,6.12,2048,248320
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,Dense GEMM: Wq/QGate (N=3072),10,0.447,2.58,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,Dense GEMM: Wk/Wv (N=1024),20,0.165,0.95,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,"Dense GEMM: Wo (N=2304, K=3072)",10,0.253,1.46,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,Dense GEMM: LM Head / Other,275,6.214,35.88,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,MoE fused (bucket + s2 + s3),184,5.436,31.39,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,MoE reduce + sconv,38,0.211,1.22,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,FlashAttn (Full),10,0.685,3.96,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,QKV prep + sconv + FWHT + KV store,90,0.652,3.77,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,depth_mix + RMSNorm,104,0.795,4.59,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,router_topk_norm,50,0.755,4.36,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,False,other generic ops,222,1.702,9.83,,
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.0.hc_attn_down_inject.weight,80,1.001,5.78,8192,260
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.0.hc_attn_up.weight,81,0.924,5.34,256,8192
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.0.attn_qkv_gate.weight,30,1.867,10.78,2048,12288
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.0.ssm_beta_alpha.weight,30,0.200,1.16,2048,64
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.0.ssm_out.weight,30,0.868,5.01,4096,2048
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.1.ple_value.weight,1,0.027,0.16,2048,2048
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.1.ple_key.weight,1,0.077,0.44,2048,8192
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.3.indexer.k_proj.weight,10,0.071,0.41,2048,128
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,blk.3.indexer.q_proj.weight,10,0.099,0.57,2048,512
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,output_hc_down.weight,1,0.012,0.07,8192,256
+stages,qwen,27,575ffa2a1943,3,2,5233,3034,1013,17.317,True,output.weight,1,1.066,6.16,2048,248320
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,Dense GEMM: Wq/QGate (N=3072),10,0.446,2.57,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,Dense GEMM: Wk/Wv (N=1024),20,0.163,0.94,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,"Dense GEMM: Wo (N=2304, K=3072)",10,0.254,1.47,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,Dense GEMM: LM Head / Other,275,6.212,35.81,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,MoE fused (bucket + s2 + s3),184,5.433,31.32,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,MoE reduce + sconv,38,0.211,1.22,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,FlashAttn (Full),10,0.678,3.91,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,QKV prep + sconv + FWHT + KV store,90,0.650,3.75,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,depth_mix + RMSNorm,104,0.843,4.86,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,router_topk_norm,50,0.759,4.38,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,False,other generic ops,222,1.695,9.77,,
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.0.hc_attn_down_inject.weight,80,1.005,5.79,8192,260
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.0.hc_attn_up.weight,81,0.923,5.32,256,8192
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.0.attn_qkv_gate.weight,30,1.875,10.81,2048,12288
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.0.ssm_beta_alpha.weight,30,0.201,1.16,2048,64
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.0.ssm_out.weight,30,0.861,4.96,4096,2048
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.1.ple_value.weight,1,0.027,0.16,2048,2048
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.1.ple_key.weight,1,0.075,0.43,2048,8192
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.3.indexer.k_proj.weight,10,0.071,0.41,2048,128
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,blk.3.indexer.q_proj.weight,10,0.098,0.57,2048,512
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,output_hc_down.weight,1,0.013,0.07,8192,256
+stages,qwen,27,575ffa2a1943,4,2,5233,3034,1013,17.346,True,output.weight,1,1.062,6.12,2048,248320

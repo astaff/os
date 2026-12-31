@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,qwen-greedy/both/1,qwen-model/both/1,q8,coding,all,3,106.448,94.595,-11.14,-5.691,0,-0.1786,-0.564,-0.7435,4.86
+qwen,qwen-greedy/both/1,qwen-model/both/1,q8,multimodal,all,3,113.649,102.145,-10.12,-8.95,0,0.0549,-2.1625,-2.1275,3.81
+qwen,qwen-greedy/both/1,qwen-model/both/1,q8,knowledge_work,all,3,118.936,100.277,-15.69,-23.306,0,-0.0175,-2.4814,-2.5068,3.37
+qwen,qwen-greedy/both/1,qwen-model/both/1,q8,all,all,9,113.011,99.006,-12.39,-8.95,0,-0.1411,-5.208,-5.3778,12.04

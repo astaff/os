@@ -1,0 +1,9 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,stream-chat/both/1,stream-peak/both/1,q4,coding,all,3,100.267,107.011,6.73,6.739,3,-0.0492,3.8621,3.8167,-50.15
+qwen,stream-chat/both/1,stream-peak/both/1,q4,coding,identical,3,100.267,107.011,6.73,6.739,3,-0.0492,3.8621,3.8167,-50.15
+qwen,stream-chat/both/1,stream-peak/both/1,q4,multimodal,all,3,101.327,107.543,6.14,5.721,3,0.0055,0.6073,0.6264,-8.77
+qwen,stream-chat/both/1,stream-peak/both/1,q4,multimodal,identical,3,101.327,107.543,6.14,5.721,3,0.0055,0.6073,0.6264,-8.77
+qwen,stream-chat/both/1,stream-peak/both/1,q4,knowledge_work,all,3,104.977,111.635,6.34,6.531,3,0.142,3.4913,3.6378,-48.64
+qwen,stream-chat/both/1,stream-peak/both/1,q4,knowledge_work,identical,3,104.977,111.635,6.34,6.531,3,0.142,3.4913,3.6378,-48.64
+qwen,stream-chat/both/1,stream-peak/both/1,q4,all,all,9,102.19,108.73,6.4,6.667,9,0.0983,7.9607,8.0809,-107.56
+qwen,stream-chat/both/1,stream-peak/both/1,q4,all,identical,9,102.19,108.73,6.4,6.667,9,0.0983,7.9607,8.0809,-107.56

@@ -1,0 +1,125 @@
+--- a/ggml/src/ggml-agx/agx-compiler.cpp
++++ b/ggml/src/ggml-agx/agx-compiler.cpp
+@@ -22,6 +22,13 @@
+ #include <vector>
+ 
+ namespace fs = std::filesystem;
++
++// ABI opt-in for the Aurora 27 e48bfa8 compute serializer. Path discovery
++// alone does not imply a compatible binary format or push-constant layout.
++static bool agx_use_aurora27_abi() {
++    const char * selected = std::getenv("GGML_AGX_AURORA27");
++    return selected && std::strcmp(selected, "1") == 0;
++}
+ 
+ namespace {
+ 
+@@ -1306,6 +1313,8 @@
+     return ok;
+ }
+ 
++static bool locate_agx_shader_info(const std::vector<uint8_t> &, size_t, uint32_t, size_t &);
++
+ // Locate the tail `[uint32 code_size][uint32 data_size][code...][data...]` of
+ // `vkGetShaderBinaryDataEXT` (produced by `hk_shader_serialize` in Borealis).
+ static bool locate_code_tail(const std::vector<uint8_t> & blob,
+@@ -1315,6 +1324,27 @@
+                              uint32_t & out_data_size) {
+     const size_t n = blob.size();
+     if (n < 64) {
++        return false;
++    }
++    // Aurora 27, single compute variant only. hk_shader_serialize appends
++    // an aligned zero fan size, hk_api_shader_serialize one zero cover byte.
++    // Require agreement with shaderdb and a matching compute info header.
++    // Any alternate variant, trailing NIR or unknown suffix is unsupported.
++    if (agx_use_aurora27_abi()) {
++        if (n < 80 || expected_code_size < 4 || n % 4 != 1 || blob.back() || rd_u32(blob.data() + n - 5)) return false;
++        for (size_t off = n - 13; off >= 64; off -= 4) {
++            const uint32_t cs = rd_u32(blob.data() + off);
++            const uint32_t ds = rd_u32(blob.data() + off + 4);
++            if (cs != expected_code_size || cs > n || ds > n) continue;
++            const size_t end = off + 8 + size_t(cs) + ds;
++            if (((end + 3) & ~size_t(3)) != n - 5) continue;
++            size_t info = 0;
++            if (!locate_agx_shader_info(blob, off, cs, info)) continue;
++            out_hdr_off = off;
++            out_code_size = cs;
++            out_data_size = ds;
++            return true;
++        }
+         return false;
+     }
+     // Scan backward from n - 8 for `[code_size, data_size]` where
+@@ -1477,6 +1507,41 @@
+         }
+     }
+ 
++    // With no uniform DMA, the old fallback offset silently writes the
++    // wrong push constants on Aurora 27. Compare the 16-byte calibration
++    // shader with an 8-byte one. Mesa rounds the end of the last read to
++    // 16 bytes, while the push array itself is aligned to 8.
++    if (agx_use_aurora27_abi() && !found_dma) {
++        static const char *short_probe = R"GLSL(
++#version 450
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++layout(local_size_x = 32) in;
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint data[]; };
++layout(push_constant) uniform PC { uint64_t out_addr; } pc;
++void main() {
++    uint i = gl_GlobalInvocationID.x;
++    Out(pc.out_addr).data[i] = i;
++}
++)GLSL";
++        agx_compile_opts short_opts{};
++        short_opts.push_constant_bytes = 8;
++        std::vector<uint32_t> words;
++        std::vector<uint8_t> binary;
++        agx_shader_stats stats{};
++        size_t header = 0, info = 0;
++        uint32_t code = 0, data = 0;
++        if (!run_glsl_to_spirv(short_probe, "", short_opts, words, err)) return;
++        extract_pipe_stats(vk, words.data(), words.size(), "main", 8, nullptr, stats);
++        if (!extract_shader_ext_blob(vk, words.data(), words.size(), "main", 8, binary) ||
++            !locate_code_tail(binary, stats.code_bytes, header, code, data) ||
++            !locate_agx_shader_info(binary, header, code, info)) return;
++        const uint32_t r8 = rd_u32(binary.data() + info - 4);
++        const uint32_t r16 = rd_u32(blob.data() + info_off - 4);
++        if (r16 != 896 || r8 != 880) return;
++        vk.abi.push_offset_bytes = r16 - 24;
++        found_dma = true;
++    }
+     vk.abi.calibrated = found_dma;
+     AGX_LOG_INFO("Borealis ABI calibrated: push_offset=0x%x (%u B), dma_rel=0x%zx, wg_rel=0x%zx, stats_rel=0x%zx",
+                  vk.abi.push_offset_bytes, vk.abi.push_offset_bytes,
+@@ -2087,6 +2152,17 @@
+         c->cache_dir = "/tmp/ggml-agx-cache";
+     }
+ 
++    // Both GLSL and SPIR-V caches contain native code with an embedded
++    // root layout. Never mix their entries across the two ABIs.
++    if (agx_use_aurora27_abi()) {
++        const char * tier = std::getenv("HK_TIER0_REOPT");
++        if (!tier || std::strcmp(tier, "0") != 0) {
++            AGX_LOG_ERROR("GGML_AGX_AURORA27=1 requires HK_TIER0_REOPT=0");
++            delete c;
++            return nullptr;
++        }
++        if (c->use_cache && !c->cache_dir.empty()) c->cache_dir += "/aurora27-e48bfa8-v1";
++    }
+     if (c->use_cache && !c->cache_dir.empty()) {
+         std::error_code ec;
+         fs::create_directories(c->cache_dir, ec);
+@@ -2259,6 +2335,11 @@
+ 
+         const char * ep = opts.entry_point ? opts.entry_point : "main";
+         const uint32_t push_B = std::min<uint32_t>(opts.push_constant_bytes, AGX_MAX_PUSH_BYTES);
++
++        if (agx_use_aurora27_abi() && !c->vk.abi.calibrated) {
++            AGX_LOG_ERROR("Aurora 27 push constant ABI could not be verified");
++            return nullptr;
++        }
+ 
+         // 1. Query official shaderdb statistics via VK_KHR_pipeline_executable_properties
+         extract_pipe_stats(c->vk, spirv_words, word_count, ep, push_B, name, k->stats);

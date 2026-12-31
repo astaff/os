@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run from any directory. The original PR stack remains available via env.sh.
+set -e
+cd -- "$(dirname -- "$0")"
+if [[ -z ${AGX_TEST_ICD:-} && -r /run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json ]]; then
+    # Options may precede the model. Ignore option values and prompt text.
+    skip=0
+    for word in "$@"; do
+        if (( skip )); then skip=0; continue; fi
+        case "$word" in
+            --draft|--tokens|--ctx|--kv|--effort|--event-us|--sampling|--lookup|--draft-sampling|--reasoning-budget) skip=1 ;;
+            -*) ;;
+            qwen) export AGX_TEST_ICD=/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json; break ;;
+            *) break ;;
+        esac
+    done
+fi
+source ./env.sh
+exec python3 -B chat.py "$@"

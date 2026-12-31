@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,qwen-model/both/1,sample-1/both/1,q8 to q4,coding,all,3,94.595,100.538,6.28,-3.875,1,0.2581,-0.5547,-0.2871,-0.27
+qwen,qwen-model/both/1,sample-1/both/1,q8 to q4,multimodal,all,3,102.145,99.025,-3.05,-0.598,1,-0.0396,0.9799,0.9525,0.43
+qwen,qwen-model/both/1,sample-1/both/1,q8 to q4,knowledge_work,all,3,100.277,101.258,0.98,-6.06,1,0.0964,0.113,0.2198,0.24
+qwen,qwen-model/both/1,sample-1/both/1,q8 to q4,all,all,9,99.006,100.274,1.28,-3.875,3,0.3148,0.5382,0.8852,0.4

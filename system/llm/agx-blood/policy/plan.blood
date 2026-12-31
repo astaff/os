@@ -1,0 +1,167 @@
+// Return zero to delegate to ggml-agx. K and N are the inner and output widths.
+// Use quantization widths 4, 5 and 6 independently of ggml type numbers.
+@export("agb_plan")
+pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    if m == 0 || m > 8192 { return 0 }
+    // Q5_K or Q6_K direct products with precalculated activation sums.
+    if mesa == 27 && m <= 4 {
+        if bits == 25 && k == 2048 && n == 512 { return 2 }
+        if (bits == 25 || bits == 26) && k == 512 && n == 2048 { return 4 }
+    }
+    // ID 14 is planar Q4_K with a separately prepared half-vector.
+    if bits == 14 && m == 1 && mesa == 26 {
+        if k == 6656 && n == 19968 { return 1 }
+        if k == 19968 && n == 6656 { return 4 }
+    }
+    if bits == 4 && k == 2048 && n == 512 && m >= 2 && m <= 4 { return 1 }
+    // Prefill only. Direct decoding and short MTP verification need no sort.
+    if m >= 64 && mesa == 27 {
+        if bits == 45 && k == 2048 && n == 512 { return 2 }
+        if (bits == 45 || bits == 46) && k == 512 && n == 2048 { return 2 }
+    }
+    // Aurora 27 wins a hot single-matrix benchmark but regresses full
+    // Muse decode. Keep that variant in the probe, off the live graph.
+    if bits == 4 && m == 1 && mesa == 26 {
+        if k == 6656 && n == 19968 { return 1 }
+        if k == 6656 && n == 202048 { return 1 }
+        if k == 19968 && n == 6656 { return 4 }
+        if k == 6656 && n == 4096 { return 4 }
+        if k == 4096 && n == 6656 { return 4 }
+        if k == 6656 && n == 256 { return 4 }
+    }
+    if bits == 5 && k == 2048 && n == 512 {
+        if mesa == 27 && m <= 4 { return 2 }
+        return 4
+    }
+    if (bits == 5 || bits == 6) && k == 512 && n == 2048 { return 4 }
+    // The embedded Qwen UD draft head also has 14 ordinary Q5_K
+    // matrices. The caller separately checks 2-D vs routed layout.
+    if bits == 5 {
+        if (k == 256 || k == 2048) && n == 8192 { return 4 }
+        if k == 4096 && n == 2048 { return 4 }
+        if k == 8192 && (n == 256 || n == 260) { return 4 }
+    }
+    0
+}
+
+test "skip prefill for dense and accept it for mixed experts" {
+    assert plan(26, 4, 2048, 512, 1) == 0
+    assert plan(26, 4, 2048, 512, 2) == 1
+    assert plan(27, 4, 2048, 512, 4) == 1
+    assert plan(26, 4, 2048, 512, 5) == 0
+    assert plan(26, 4, 6656, 19968, 1) != 0
+    assert plan(26, 4, 6656, 19968, 512) == 0
+    assert plan(26, 5, 2048, 512, 512) != 0
+    assert plan(26, 6, 512, 2048, 1) != 0
+    assert plan(26, 5, 2048, 512, 8193) == 0
+    assert plan(27, 45, 2048, 512, 2) == 0
+    assert plan(27, 45, 2048, 512, 63) == 0
+    assert plan(27, 45, 2048, 512, 64) == 2
+    assert plan(27, 45, 512, 2048, 63) == 0
+    assert plan(27, 45, 512, 2048, 128) == 2
+    assert plan(27, 46, 512, 2048, 128) == 2
+    assert plan(26, 46, 512, 2048, 128) == 0
+    assert plan(27, 46, 512, 2048, 8192) != 0
+    assert plan(27, 45, 256, 8192, 512) == 0
+}
+
+test "gate driver and shape combinations" {
+    assert plan(26, 14, 6656, 19968, 1) == 1
+    assert plan(26, 14, 19968, 6656, 1) == 4
+    assert plan(26, 14, 6656, 19968, 2) == 0
+    assert plan(27, 14, 6656, 19968, 1) == 0
+    assert plan(27, 4, 6656, 19968, 1) == 0
+    assert plan(27, 4, 6656, 4096, 1) == 0
+    assert plan(28, 4, 6656, 19968, 1) == 0
+    assert plan(26, 5, 512, 4096, 1) == 0
+    assert plan(26, 5, 8192, 260, 1) == 4
+    assert plan(26, 5, 8192, 257, 1) == 0
+    assert plan(26, 6, 8192, 260, 1) == 0
+    assert plan(27, 5, 2048, 8192, 64) == 4
+}
+
+// The hyper-connection norm (W4 bit 1) and gated projection (bit 4)
+// may change rounding when a CPU split changes the fusion plan. Keep
+// each only at the tested widths. In particular M=1 uses a different
+// standalone gate GEMV than the fused matrix epilogue.
+@export("agb_hc")
+pub fn hc(mesa: u32, tokens: u32) -> u32 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    if tokens == 0 || tokens > 4 { return 0 }
+    if tokens == 1 { return 1 }
+    5
+}
+
+test "hyper-connection fusion depends on batch size" {
+    assert hc(26, 0) == 0
+    assert hc(27, 1) == 1
+    assert hc(27, 2) == 5
+    assert hc(26, 4) == 5
+    assert hc(26, 5) == 0
+    assert hc(28, 2) == 0
+}
+
+// Dense products split a row across groups. Direct Q4 computes two
+// adjacent rows per group. Direct Q5/Q6 use a subgroup reduction team.
+// The prefill matrix kernel writes a tile of eight rows per group.
+@export("agb_rows")
+pub fn rows(mesa: u32, bits: u32, k: u32, groups: u32) -> u32 {
+    if (mesa != 26 && mesa != 27) || groups == 0 || groups > 16 { return 0 }
+    if bits == 25 || bits == 26 {
+        if mesa != 27 || (k != 512 && (k != 2048 || bits != 25)) { return 0 }
+        return groups * 4
+    }
+    if bits == 4 && k == 2048 { return 2 * groups }
+    if bits == 4 || bits == 14 { return 32 }
+    if bits == 45 || bits == 46 { return 8 * groups }
+    if bits == 5 || bits == 6 { return groups * (32 / row_lanes(mesa, bits, k)) }
+    0
+}
+
+test "rows written by one workgroup" {
+    assert rows(26, 4, 2048, 1) == 2
+    assert rows(27, 4, 2048, 4) == 8
+    assert rows(26, 4, 6656, 4) == 32
+    assert rows(26, 14, 19968, 4) == 32
+    assert rows(26, 6, 512, 4) == 4
+    assert rows(27, 5, 2048, 2) == 8
+    assert rows(27, 6, 512, 4) == 16
+    assert rows(27, 45, 2048, 2) == 16
+    assert rows(27, 46, 512, 4) == 32
+    assert rows(28, 5, 512, 4) == 0
+    assert rows(27, 5, 2048, 0) == 0
+    assert rows(27, 4, 2048, 17) == 0
+    assert rows(27, 8, 256, 4) == 0
+}
+
+priv fn row_lanes(mesa: u32, bits: u32, k: u32) -> u32 {
+    if mesa == 27 {
+        if bits == 5 && (k == 2048 || k == 512) { return 8 }
+        if bits == 6 && k == 512 { return 8 }
+    }
+    32
+}
+
+test "only narrow the measured direct shapes" {
+    assert row_lanes(26, 5, 2048) == 32
+    assert row_lanes(27, 5, 2048) == 8
+    assert row_lanes(27, 5, 512) == 8
+    assert row_lanes(27, 6, 512) == 8
+    assert row_lanes(27, 5, 8192) == 32
+    assert row_lanes(27, 45, 2048) == 32
+    assert row_lanes(27, 46, 512) == 32
+    assert row_lanes(27, 4, 2048) == 32
+    assert row_lanes(28, 5, 2048) == 32
+}
+
+test "reuse short activation sums only within the reserved range" {
+    assert plan(27, 25, 2048, 512, 4) != 0
+    assert plan(27, 25, 2048, 512, 5) == 0
+    assert plan(27, 25, 2048, 8192, 1) == 0
+    assert plan(26, 25, 2048, 512, 2) == 0
+    assert plan(27, 26, 512, 2048, 2) != 0
+    assert plan(27, 26, 512, 2048, 0) == 0
+    assert rows(27, 25, 2048, 2) == 8
+    assert rows(27, 26, 512, 2) == 8
+}

@@ -1,0 +1,9 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,coding,all,10,112.573,115.008,2.16,2.317,10,0.0453,3.6559,3.6659,2.47
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,coding,identical,10,112.573,115.008,2.16,2.317,10,0.0453,3.6559,3.6659,2.47
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,multimodal,all,10,117.135,119.464,1.99,2.26,10,0.1919,1.8023,1.977,1.39
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,multimodal,identical,10,117.135,119.464,1.99,2.26,10,0.1919,1.8023,1.977,1.39
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,knowledge_work,all,10,112.11,113.722,1.44,1.63,10,0.7849,2.5931,3.3495,2.5
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,knowledge_work,identical,10,112.11,113.722,1.44,1.63,10,0.7849,2.5931,3.3495,2.5
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,all,all,30,113.939,116.065,1.87,2.166,30,1.0221,8.0513,8.9924,6.36
+qwen,ud-tuned4/both/1,joint-chat/both/1,q4,all,identical,30,113.939,116.065,1.87,2.166,30,1.0221,8.0513,8.9924,6.36

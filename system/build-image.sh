@@ -173,6 +173,9 @@ for req_bin in ("llama-server", "hex", "os-qwen", "os-touch-id", "os-lock"):
 assert (system_dir / "etc/systemd/system/aurora-sep.service").exists(), "missing aurora-sep.service in OEM system!"
 llama_srv = system_dir / "sw/bin/llama-server"
 llama_pkg = llama_srv.resolve().parent.parent
+agx_policy_so = llama_pkg / "lib/libagx_policy.so"
+assert agx_policy_so.is_file(), f"missing agx-blood policy library {agx_policy_so}!"
+assert b"/home/" not in agx_policy_so.read_bytes(), f"{agx_policy_so} leaks build-host /home/ path!"
 for agx_so in (llama_pkg / "lib").glob("libggml-agx.so*"):
     if agx_so.is_file() and not agx_so.is_symlink():
         so_bytes = agx_so.read_bytes()

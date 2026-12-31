@@ -1,21 +1,33 @@
-# Bare-metal Apple Silicon AGX3 llama.cpp (astaff/llama.cpp PR #3, ggml-agx).
+# Bare-metal Apple Silicon AGX3 llama.cpp (astaff/llama.cpp PR #3 + agx-blood runtime & mixed-quant GPU kernels).
 { lib
 , stdenv
+, callPackage
 , cmake
 , ninja
 , pkg-config
 , makeWrapper
+, patchelf
+, python3
 , glslang
 , fetchFromGitHub
 , libdrm
 , curl
 , vulkan-loader
+, blood ? callPackage ./blood.nix { }
 , llamaSrc ? (let pin = import ../llama-cpp-source.nix; in fetchFromGitHub { inherit (pin) owner repo rev hash; })
 }:
 
+let
+  agxBloodSrc = lib.cleanSourceWith {
+    src = ./agx-blood;
+    filter = name: _type:
+      let b = baseNameOf (toString name);
+      in !(lib.elem b [ "__pycache__" ".direnv" ] || lib.hasSuffix ".pyc" b);
+  };
+in
 stdenv.mkDerivation {
   pname = "llama-cpp-agx";
-  version = "agx-pr3-e46a94b1";
+  version = "agx-blood-e46a94b1";
   src = llamaSrc;
 
   nativeBuildInputs = [
@@ -23,6 +35,10 @@ stdenv.mkDerivation {
     ninja
     pkg-config
     makeWrapper
+    patchelf
+    python3
+    blood
+    glslang
   ];
 
   buildInputs = [
@@ -32,11 +48,77 @@ stdenv.mkDerivation {
     vulkan-loader
   ];
 
-  patches = [ ../patches/llama-agx-mesa-aurora-27.patch ];
+  patches = [
+    ../patches/llama-agx-mesa-aurora-27.patch
+    ./agx-blood/qsa-order.patch
+  ];
 
   postPatch = ''
     substituteInPlace ggml/src/ggml-agx/agx-compiler.cpp \
       --replace-fail '@VULKAN_LOADER_LIB@' '${vulkan-loader}/lib/libvulkan.so.1'
+    patch -d ggml/src/ggml-agx --fuzz=0 -p1 -i ${agxBloodSrc}/backend.patch
+    for f in bridge.h dispatch.h driver.inc recorder.inc shared-gate.inc pair.inc route_check.h; do
+      cp ${agxBloodSrc}/$f ggml/src/ggml-agx/$f
+    done
+    substituteInPlace ggml/src/ggml-agx/CMakeLists.txt \
+      --replace-fail 'GGML_AGX_KERNEL_DIR="''${CMAKE_CURRENT_SOURCE_DIR}/kernels"' \
+                     'GGML_AGX_KERNEL_DIR="'"$out"'/share/ggml-agx/kernels"'
+  '';
+
+  preConfigure = ''
+    export XDG_CACHE_HOME="$TMPDIR/blood-cache"
+    export AGB_STAGE="$TMPDIR/agx-blood-stage"
+    mkdir -p "$AGB_STAGE"
+    cp -r ${agxBloodSrc}/policy "$AGB_STAGE/policy"
+    cp -r ${agxBloodSrc}/runtime "$AGB_STAGE/runtime"
+    chmod -R u+w "$AGB_STAGE"
+
+    echo "=== Verifying & building agx-blood policy (libagx_policy.so) ==="
+    (
+      cd "$AGB_STAGE/policy"
+      blood check --offline
+      blood lint
+      blood test
+      blood build agx_policy --offline --emit cdylib \
+        --emit-header "$AGB_STAGE/agx_policy.h" \
+        -o "$AGB_STAGE/libagx_policy.so"
+    )
+    python3 -B ${agxBloodSrc}/verify_shaders.py "$AGB_STAGE/libagx_policy.so" "$PWD/ggml/src/ggml-agx/kernels"
+
+    echo "=== Verifying & building agx-blood runtime (libagx_runtime.a) ==="
+    python3 -B ${agxBloodSrc}/linearity.py
+    (
+      cd "$AGB_STAGE/runtime"
+      blood check --offline
+      blood lint
+      blood test
+      blood build agx_runtime --offline --emit staticlib --rt-prefix agbrt \
+        --emit-header "$AGB_STAGE/agx_runtime.h" \
+        -o "$AGB_STAGE/libagx_runtime.a"
+    )
+
+    cp "$AGB_STAGE/agx_policy.h" "$AGB_STAGE/agx_runtime.h" ggml/src/ggml-agx/
+
+    echo "=== Running agx-blood host & fault-injection unit tests ==="
+    $CXX -O2 -std=c++17 -I"$AGB_STAGE" -Iggml/src/ggml-agx -Iggml/src -Iggml/include \
+      ${agxBloodSrc}/test_runtime.cpp "$AGB_STAGE/libagx_runtime.a" -pthread -ldl \
+      -o "$AGB_STAGE/test_runtime"
+    "$AGB_STAGE/test_runtime"
+
+    $CXX -O1 -std=gnu++17 -UNDEBUG -I"$AGB_STAGE" -Iggml/src/ggml-agx -Iggml/src -Iggml/include \
+      ${agxBloodSrc}/test_retire.cpp "$AGB_STAGE/libagx_runtime.a" -pthread -ldl -Wl,--wrap=ioctl \
+      -o "$AGB_STAGE/test_retire"
+    retire_err=$(AGB_RUNTIME=1 "$AGB_STAGE/test_retire" 2>&1)
+    echo "$retire_err" | grep -q "DRM_IOCTL_ASAHI_VM_BIND failed"
+
+    cat >> ggml/src/ggml-agx/CMakeLists.txt <<EOF
+    target_link_libraries(ggml-agx PRIVATE
+        "$AGB_STAGE/libagx_runtime.a"
+        "$AGB_STAGE/libagx_policy.so"
+    )
+    set_property(TARGET ggml-agx APPEND PROPERTY BUILD_RPATH "$AGB_STAGE")
+    set_property(TARGET ggml-agx APPEND PROPERTY INSTALL_RPATH "\$ORIGIN")
+    EOF
   '';
 
   cmakeFlags = [
@@ -48,13 +130,40 @@ stdenv.mkDerivation {
   ];
 
   postInstall = ''
-    mkdir -p "$out/share/ggml-agx"
+    mkdir -p "$out/share/ggml-agx" "$out/lib"
     cp -r ../ggml/src/ggml-agx/kernels "$out/share/ggml-agx/kernels"
+    install -m755 "$AGB_STAGE/libagx_policy.so" "$out/lib/libagx_policy.so"
+    patchelf --remove-rpath "$out/lib/libagx_policy.so" || true
+    for so in "$out/lib/libggml-agx.so"*; do
+      if [ -f "$so" ] && [ ! -L "$so" ]; then
+        old_rp=$(patchelf --print-rpath "$so" || true)
+        clean_rp=$(printf '%s' "$old_rp" | tr ':' '\n' | grep -v "^$TMPDIR" | paste -sd: -)
+        case ":$clean_rp:" in
+          *':$ORIGIN:'*) ;;
+          *) clean_rp="\$ORIGIN''${clean_rp:+:$clean_rp}" ;;
+        esac
+        patchelf --set-rpath "$clean_rp" "$so"
+      fi
+    done
+
     for bin in llama-server llama-cli llama-bench; do
       if [ -x "$out/bin/$bin" ]; then
         wrapProgram "$out/bin/$bin" \
           --prefix PATH : "${lib.makeBinPath [ glslang ]}" \
-          --set-default GGML_AGX_KERNEL_DIR "$out/share/ggml-agx/kernels"
+          --set-default GGML_AGX_KERNEL_DIR "$out/share/ggml-agx/kernels" \
+          --set-default HK_TIER0_REOPT "0" \
+          --set-default GGML_AGX_AURORA27 "1" \
+          --set-default AGB_RUNTIME "1" \
+          --set-default AGB_KERNELS "1" \
+          --set-default GGML_AGX_STABLE_TOPK "1" \
+          --set-default GGML_AGX_W4_FUSE "63" \
+          --set-default GGML_AGX_LIMIT_HC "1" \
+          --set-default GGML_AGX_JOIN_SHARED_GATE "1" \
+          --set-default GGML_AGX_PAIR_Q5 "1" \
+          --set-default GGML_AGX_GROUP_EXPERTS "1" \
+          --set-default GGML_AGX_Q4_OVERLAP "1" \
+          --set-default GGML_AGX_PRE_SUMS "3" \
+          --set-default GOMP_SPINCOUNT "0"
       fi
     done
   '';
@@ -65,14 +174,17 @@ stdenv.mkDerivation {
     "$out/bin/llama-cli" --version >/dev/null
     "$out/bin/llama-server" --version >/dev/null
     test -x "$out/bin/llama-bench"
-    ! grep -qa '/home/' "$out/lib/libggml-agx.so"*
+    test -f "$out/lib/libagx_policy.so"
+    ldd "$out/lib/libggml-agx.so" | grep -F "$out/lib/libagx_policy.so" >/dev/null
+    ! grep -qa '/home/' "$out/lib/libggml-agx.so"* "$out/lib/libagx_policy.so"
+    ! grep -qa "$TMPDIR" "$out/lib/libggml-agx.so"* "$out/lib/libagx_policy.so"
     grep -qa 'aurora_icd.aarch64.json' "$out/lib/libggml-agx.so"*
     grep -qa 'libvulkan_aurora.so' "$out/lib/libggml-agx.so"*
     runHook postInstallCheck
   '';
 
   meta = with lib; {
-    description = "llama.cpp with bare-metal Apple Silicon AGX3 (ggml-agx) backend";
+    description = "llama.cpp with bare-metal Apple Silicon AGX3 + Blood (agx-blood) backend";
     homepage = "https://github.com/astaff/llama.cpp/pull/3";
     license = licenses.mit;
     platforms = [ "aarch64-linux" ];

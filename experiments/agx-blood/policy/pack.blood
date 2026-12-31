@@ -1,0 +1,40 @@
+// Quantize each 256-value activation once. One 32-lane simdgroup emits
+// 64 words of signed codes and one binary32 scale, with no CPU roundtrip.
+priv fn pack() -> str {
+    """
+    layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Codes { uint v[]; };
+    uint signed_bytes(ivec4 x) {
+        uvec4 y = uvec4(x) & 255u;
+        return y.x | (y.y << 8u) | (y.z << 16u) | (y.w << 24u);
+    }
+    float quant(vec4 x, vec4 y, out ivec4 u, out ivec4 v) {
+        vec4 z = max(abs(x), abs(y));
+        float amax = subgroupMax(max(max(z.x, z.y), max(z.z, z.w)));
+        if (amax == 0.0) {
+            u = ivec4(0);
+            v = ivec4(0);
+            return 0.0;
+        }
+        float s = div_round(127.0, amax);
+        const vec4 bias = vec4(12582912.0);
+        precise vec4 xi = fma(x, vec4(s), bias) - bias;
+        precise vec4 yi = fma(y, vec4(s), bias) - bias;
+        u = ivec4(xi);
+        v = ivec4(yi);
+        return div_round(1.0, s);
+    }
+    void main() {
+        uint block = gl_WorkGroupID.x * GROUPS + gl_SubgroupID;
+        if (block >= pc.n) return;
+        uint lane = gl_SubgroupInvocationID;
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        Codes y = Codes(pc.y);
+        uint idx = block * 64u + lane;
+        ivec4 u, v;
+        float d = quant(x.v[idx], x.v[idx + 32u], u, v);
+        y.v[block * 65u + lane] = signed_bytes(u);
+        y.v[block * 65u + lane + 32u] = signed_bytes(v);
+        if (lane == 0u) y.v[block * 65u + 64u] = floatBitsToUint(d);
+    }
+    """
+}

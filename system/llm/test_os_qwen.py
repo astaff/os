@@ -24,9 +24,10 @@ class ConsentAndRecoveryTests(unittest.TestCase):
         root = Path(self.tmp.name)
         self.p_shared = patch.object(q, "SHARED", root / "shared")
         self.p_local = patch.object(q, "LOCAL", root / "local")
+        self.p_extra = patch.object(q, "EXTRA_DIRS", [])
         self.p_consent = patch.object(q, "CONSENT", root / "local/requested")
         self.p_asked = patch.object(q, "ASKED", root / "local/asked")
-        for p in (self.p_shared, self.p_local, self.p_consent, self.p_asked):
+        for p in (self.p_shared, self.p_local, self.p_extra, self.p_consent, self.p_asked):
             p.start()
             self.addCleanup(p.stop)
         self.service = patch.object(q, "service").start()
@@ -93,6 +94,25 @@ class ConsentAndRecoveryTests(unittest.TestCase):
             (src / "shard.gguf").write_bytes(b"corrupt")
             with self.assertRaises(RuntimeError):
                 q.verify_dir(src)
+
+    def test_ud_q4_k_xl_local_models_detected_and_launched(self):
+        ud_dir = Path(self.tmp.name) / "models"
+        ud_dir.mkdir()
+        (ud_dir / "s1.gguf").write_bytes(b"1234")
+        (ud_dir / "s2.gguf").write_bytes(b"56789")
+        (ud_dir / "mtp-Qwen4-35B-A3B-Q4_0.gguf").write_bytes(b"d")
+        with (
+            patch.object(q, "UD_SHARDS", (("s1.gguf", 4), ("s2.gguf", 5))),
+            patch.object(q, "EXTRA_DIRS", [ud_dir]),
+            patch.object(q.os, "execvp") as mock_exec,
+        ):
+            self.assertEqual(q.installed(), ud_dir)
+            q.launch(ud_dir, serve=True)
+            cmd = mock_exec.call_args[0][1]
+            self.assertIn(str(ud_dir / "s1.gguf"), cmd)
+            self.assertIn(str(ud_dir / "mtp-Qwen4-35B-A3B-Q4_0.gguf"), cmd)
+            self.assertIn("0xffe0", cmd)
+            self.assertIn("2048", cmd)
 
 
 class RealCurlResumeTest(unittest.TestCase):

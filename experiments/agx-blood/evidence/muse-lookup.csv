@@ -1,0 +1,7 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,coding,all,3,25.334,55.958,120.88,25.637,3,0.0293,16.0882,16.1154,0.02
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,coding,identical,3,25.334,55.958,120.88,25.637,3,0.0293,16.0882,16.1154,0.02
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,knowledge_work,all,3,22.512,61.746,174.28,39.806,3,0.0052,21.5854,21.5891,0.07
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,knowledge_work,identical,3,22.512,61.746,174.28,39.806,3,0.0052,21.5854,21.5891,0.07
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,all,all,6,23.923,58.852,146.01,38.483,6,0.0346,37.6736,37.7045,0.09
+muse,muse-chat/both/0,muse-chat/both/4,- to ngram,all,identical,6,23.923,58.852,146.01,38.483,6,0.0346,37.6736,37.7045,0.09

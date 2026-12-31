@@ -1,0 +1,140 @@
+// Each SIMD group computes one, two or four output rows for one token
+// and routing slot. Each eight-lane team consumes 64 weights at a time.
+// The Q5_K and Q6_K decoders read GGUF bytes without a second copy.
+priv fn experts(bits: u32) -> str {
+    let s = """
+    #if ROW_LANES < 32
+    #extension GL_KHR_shader_subgroup_shuffle : require
+    int reduce_row(int x) {
+        x += subgroupShuffleXor(x, 1u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 4u);
+    #if ROW_LANES == 16
+        x += subgroupShuffleXor(x, 8u);
+    #endif
+        return x;
+    }
+    #else
+    #define reduce_row subgroupAdd
+    #endif
+    void main() {
+        uint lane = gl_SubgroupInvocationID % ROW_LANES;
+        uint row = (gl_WorkGroupID.x * GROUPS + gl_SubgroupID) * (32u / ROW_LANES)
+                   + gl_SubgroupInvocationID / ROW_LANES;
+        if (row >= pc.n) return;
+        uint slot = gl_WorkGroupID.y;
+        uint token = gl_WorkGroupID.z;
+        // pc.experts == 1 denotes an ordinary projection in the draft
+        // head. Its launch has one slot and no routing table.
+        uint expert = 0u;
+        if (pc.experts > 1u) expert = AgxBufU32R(pc.ids).v[token * pc.stride + slot];
+        uint xbase = (token * pc.xslots + (pc.xslots == 1u ? 0u : slot)) * WIDTH;
+        uint yidx = (token * pc.slots + slot) * pc.n + row;
+        if (expert >= pc.experts) {
+            if (lane == 0u) AgxBufF32RW(pc.y).v[yidx] = 0.0;
+            return;
+        }
+        uint first = (expert * pc.n + row) * (WIDTH / 256u);
+        precise float acc = 0.0;
+    """
+    s.push("\n")
+    if bits == 5 { s.push(q5()) } else { s.push(q6()) }
+    s.push("\n    float result = acc;\n    if (lane == 0u) AgxBufF32RW(pc.y).v[yidx] = result;\n}\n")
+    s
+}
+
+// One lane consumes four adjacent bytes, i.e. two groups of four weights.
+priv fn q5() -> str {
+    """
+        AgxBufU32R w = AgxBufU32R(pc.w);
+        Q5Header headers = Q5Header(pc.w);
+        AgxBufU32R x = AgxBufU32R(pc.x);
+        uint col = lane & 7u;
+    #if defined(KEEP_Q5_LOOP) || ROW_LANES < 32
+        [[dont_unroll]]
+    #endif
+        for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint o = (first + b) * 44u;
+            uvec4 header = headers.v[o / 4u];
+            vec2 dm = unpackHalf2x16(header.x);
+            uint a = header.y, c = header.z, e = header.w;
+            int sumi = 0, bias = 0;
+            uint high_word = w.v[o + 4u + col];
+            uint base = (xbase / 256u + b) * 65u;
+            float d = uintBitsToFloat(x.v[base + 64u]);
+            [[unroll]] for (uint j = 0u; j < 32u / ROW_LANES; ++j) {
+                uint pair = (lane >> 3u) + j * (ROW_LANES / 8u);
+                uint high = high_word >> (pair * 2u);
+                uint low = w.v[o + 12u + pair * 8u + col];
+                uint q0 = (low & 0x0f0f0f0fu) | ((high & 0x01010101u) << 4u);
+                uint q1 = ((low >> 4u) & 0x0f0f0f0fu) | ((high & 0x02020202u) << 3u);
+                // Two 6-bit scales and two minima in parallel. The upper
+                // four sub-blocks combine their own nibbles with bits 6–7
+                // of the corresponding lower sub-block's scale/min bytes.
+                uint pick = (pair & 1u) * 16u;
+                uint ls = a >> pick, lm = c >> pick, both = e >> pick;
+                uint sc = pair < 2u ? ls & 0x3f3fu : (both & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
+                uint mn = pair < 2u ? lm & 0x3f3fu : ((both >> 4u) & 0x0f0fu) | ((lm & 0xc0c0u) >> 2u);
+                int ds0 = int(sc & 255u), ds1 = int(sc >> 8u);
+                int mn0 = int(mn & 255u), mn1 = int(mn >> 8u);
+                uint idx = base + pair * 16u + col;
+                const uint ones = 0x01010101u;
+    #if ROW_LANES == 32
+                // Native unsigned dot products. Undo the +128 bias in i32.
+                uint u = x.v[idx] ^ 0x80808080u, v = x.v[idx + 8u] ^ 0x80808080u;
+                int s0 = int(dotPacked4x8EXT(u,q0)) - int(dotPacked4x8EXT(0x80808080u,q0));
+                int s1 = int(dotPacked4x8EXT(v,q1)) - int(dotPacked4x8EXT(0x80808080u,q1));
+                bias += (int(dotPacked4x8EXT(u,ones))-512)*mn0 + (int(dotPacked4x8EXT(v,ones))-512)*mn1;
+    #else
+                int u = int(x.v[idx]), v = int(x.v[idx + 8u]);
+                int s0 = dotPacked4x8EXT(u,q0), s1 = dotPacked4x8EXT(v,q1);
+                bias += dotPacked4x8EXT(u,ones)*mn0 + dotPacked4x8EXT(v,ones)*mn1;
+    #endif
+                sumi += s0*ds0 + s1*ds1;
+            }
+            sumi = reduce_row(sumi);
+            bias = reduce_row(bias);
+            precise float res = fma(d * dm.x, float(sumi), -float(bias)*(d*dm.y));
+            acc += res;
+        }
+    """
+}
+
+// A 210-byte block only guarantees two-byte alignment. Each lane
+// combines pairs of 16-bit loads to unpack two four-weight dot products.
+priv fn q6() -> str {
+    """
+        AgxBufU16R w = AgxBufU16R(pc.w);
+        AgxBufU32R x = AgxBufU32R(pc.x);
+        uint col = lane & 7u;
+        int sh = int((col >> 2u) * 8u);
+        for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint o = (first + b) * 105u;
+            int total = 0;
+            uint base = (xbase / 256u + b) * 65u;
+            float d = unpackHalf2x16(uint(w.v[o + 104u])).x;
+            float dx = uintBitsToFloat(x.v[base + 64u]);
+            [[unroll]] for (uint j = 0u; j < 32u / ROW_LANES; ++j) {
+                uint i = (lane >> 3u) + j * (ROW_LANES / 8u);
+                uint part = i >> 1u, side = i & 1u;
+                uint l = o + part * 32u + side * 16u + col * 2u;
+                uint h = o + 64u + part * 16u + col * 2u;
+                uint p = uint(w.v[l]) | (uint(w.v[l+1u]) << 16u);
+                uint z = (uint(w.v[h]) | (uint(w.v[h+1u]) << 16u)) >> (side * 2u);
+                uint s = o + 96u + part * 4u + side;
+                uint q0 = (p & 0x0f0f0f0fu) | ((z & 0x03030303u) << 4u);
+                uint q1 = ((p >> 4u) & 0x0f0f0f0fu) | (z & 0x30303030u);
+                uint idx = base + part * 32u + side * 8u + col;
+                int u = int(x.v[idx]), v = int(x.v[idx + 16u]);
+                int ds0 = bitfieldExtract(int(w.v[s]), sh, 8);
+                int ds1 = bitfieldExtract(int(w.v[s+2u]), sh, 8);
+                // Q6_K is centered at 32. The mixed-signedness dot
+                // consumes signed activation bytes and unsigned weights.
+                total += (dotPacked4x8EXT(u,q0)-32*dotPacked4x8EXT(u,0x01010101u))*ds0
+                       + (dotPacked4x8EXT(v,q1)-32*dotPacked4x8EXT(v,0x01010101u))*ds1;
+            }
+            total = reduce_row(total);
+            acc = fma(d * dx, float(total), acc);
+        }
+    """
+}

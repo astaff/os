@@ -1,0 +1,28 @@
+pr-full pr-repeat pr-local pr-smoke pinmtp26 pin26 pinstep26 reverse26 actual26 dense26 dense256
+order256 dot26 dot27 reserve512 reserve2048 reserve-order ws26 ws27 opt42 opt58 opt63 opt58ref
+boards26 boarddepth repeat26 direct direct42 direct58 direct27 exact26 exact27 check58 vector26
+vector27 iteration abi ud27 present27 fold26 fold27 join27 packed26 packed27 joinpilot joinpoll
+join26 hc27 hcpilot newdense26 wait27 release26 release27 ud-fast ud-warm grouped ud-peak wave27
+route27 multi27 mma27 release-exact release26q matrix-stress compact-stress multistress stages
+clamp27 scan clean extra matrix plain overlapped orderonly tile4 overlaptile4 simd8 compact
+fused system-default compact512 width1 width0 ud-final release26m mplus turns m-compact
+eventpilot ud-speed turns-warm turns-low turns-off m-mplus compact27 release27m sync27 sync26
+sync-reuse tune0 tune2500 tune30000 eventcycles variants lane4 weighted agx-ops27 agx-ops26 duet
+m-base m-duet bw26 bw27 sg sg-stress system-chat tuned-rows ud-event client-stock client-low
+client-event cycles doubles upstream27 muse-2048 muse-512 muse-event dual-stress dual meter
+prefix-2048 prefix-6144 ud-tuned4 draftcheck dual-event q4-wider ud-tuned copydemo sizing
+compacted muse-chat twohead0 twohead1 pairrows dev-quick qwen-model sg27 muse-long-low
+qwen-greedy sample-1 awidth-stress dual27 edits resident-keep resident-next awidth hybrid-direct
+sample-0 sample-prob newdense27 muse-long-default muse-wide dots edit-test ud-sampled
+history-f16 final-ops27 final-extra ud-balanced runtime-typing runtime-host runtime-verified
+ud-replies final26 ud-budget final-turns-off ud-light4 final-ops26 history-q8_0
+qwen-distribution stream-off stream-512 muse-model mmamin pack-check sumstress minstress
+minbase1 muse-budget stream-default final27 finalcycles minbest1 minbest2 minbase2 q6blocks
+rowblocks owner-c1 owner-b1 owner-e1 owner-l1 owner-l2 owner-e2 owner-b2 owner-c2 actsum
+final27q growth27 growth26 joint-stress final-turns final-turns-q4 stream-low sumexact
+sumgate-check-a final-edits inputs stream-chat answer-check answer-limit answer-reason
+edge-recheck edge-reserved qwen-diagnostic system-exact runtime-device stream-peak
+sumgate-check-b final-scan final-compare minexact qwen-matched native-gemm26 native-gemm27
+fixed-more final26q sumgate-a1 sumgate-b1 sumgate-b2 sumgate-a2 qwen-ownership growth-long
+joint-exact chunks26-final joint-chat joint-stream answer-fast system-default-scores chunks27
+final26m final27m final-widths rebuilt-check joint-long pending27 pending26

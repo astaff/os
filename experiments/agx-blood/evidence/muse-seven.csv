@@ -1,0 +1,7 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,coding,all,3,24.849,43.054,73.27,11.434,3,-0.0051,26.5408,26.5334,-0.17
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,coding,identical,1,25.306,63.093,149.32,37.787,1,-0.0022,5.8457,5.8435,-0.01
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,knowledge_work,all,3,22.711,91.982,305.01,72.324,3,0.0053,101.6731,101.6758,0.17
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,knowledge_work,identical,3,22.711,91.982,305.01,72.324,3,0.0053,101.6731,101.6758,0.17
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,all,all,6,23.78,67.518,183.93,50.089,6,0.0002,128.2139,128.2092,0.0
+muse,muse-long-default/both/0,muse-long-default/both/7,- to ngram,all,identical,4,23.36,84.76,262.84,67.358,4,0.0031,107.5188,107.5193,0.16

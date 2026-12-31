@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,ud-tuned4/both/1,ud-sampled/both/1,q4,coding,all,10,112.573,111.223,-1.2,-3.067,2,0.0035,7.283,7.2566,5.67
+qwen,ud-tuned4/both/1,ud-sampled/both/1,q4,multimodal,all,10,117.135,115.46,-1.43,-2.292,3,0.0159,7.3898,7.3747,7.04
+qwen,ud-tuned4/both/1,ud-sampled/both/1,q4,knowledge_work,all,10,112.11,113.242,1.01,0.559,6,-0.0355,2.2783,2.2012,1.54
+qwen,ud-tuned4/both/1,ud-sampled/both/1,q4,all,all,30,113.939,113.308,-0.55,-1.428,11,-0.0161,16.9511,16.8325,14.25

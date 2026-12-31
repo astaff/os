@@ -1,0 +1,11 @@
+label,mesa,build,overlay,case,result,buffer,bytes,kernel,field,offset,interior,launches,recordings,words,outputs,scratch_bytes,reference,reference_sha256
+pending27,27,6cc97b7f0468,dfc1475e7cbe,growing,blocked,gemm-x-f16-slc,262144,agx_gemm_cvt_f32_to_f16_v4,push,8,0,4,0,0,,,,
+pending27,27,6cc97b7f0468,dfc1475e7cbe,split,blocked,gemm-splitk-slc,2129920,agx_mma_gemm_w13_w6_t0_a1_f0_k1_z1_sk1,push,16,0,8,0,0,,,,
+pending27,27,6cc97b7f0468,dfc1475e7cbe,fixed,pass,,,,,,,30,3,192,7676928,41943040,,
+pending27,27,6cc97b7f0468,dfc1475e7cbe,blood,pass,,,,,,,30,3,192,7676928,41943040,,
+pending27,27,6cc97b7f0468,dfc1475e7cbe,qwen,pass,,,,,,,5582,3,7077,7946240,,hc27-deep,990822ee454387f4eef3ed141e2c02d7c78697e94848d3cec1b97efd967ebdf5
+pending26,26,6cc97b7f0468,dfc1475e7cbe,growing,blocked,gemm-x-f16-slc,262144,agx_gemm_cvt_f32_to_f16_v4,push,8,0,4,0,0,,,,
+pending26,26,6cc97b7f0468,dfc1475e7cbe,split,blocked,gemm-splitk-slc,2129920,agx_mma_gemm_w13_w6_t0_a1_f0_k1_z1_sk1,push,16,0,8,0,0,,,,
+pending26,26,6cc97b7f0468,dfc1475e7cbe,fixed,pass,,,,,,,30,3,192,7676928,41943040,,
+pending26,26,6cc97b7f0468,dfc1475e7cbe,blood,pass,,,,,,,30,3,192,7676928,41943040,,
+pending26,26,6cc97b7f0468,dfc1475e7cbe,muse,pass,,,,,,,3037,2,3093,6465536,,packed26-long,4acd661b742eb068b2414821e091001da1d291652048ee0f29cfe1cacaec926c

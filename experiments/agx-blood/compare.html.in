@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>AGX inference · M4 Max</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --rule: color-mix(in srgb, CanvasText 16%, Canvas);
+    --muted: color-mix(in srgb, CanvasText 70%, Canvas);
+    --wash: color-mix(in srgb, CanvasText 6%, Canvas);
+    --before: light-dark(#506798, #98baf1);
+    --after: light-dark(#007665, #55d2b7);
+    font: 16px/1.5 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  body { margin: 0 auto; max-width: 860px; padding: clamp(16px, 4vw, 52px); }
+  h1, h2, p, figure { margin: 0; }
+  h1 { font-weight: 600; letter-spacing: -.035em; font-size: clamp(24px, 4vw, 38px); }
+  h2 { font-size: 19px; font-weight: 550; }
+  header,footer,.labels,.heading { display:flex; align-items:baseline; justify-content:space-between; flex-wrap: wrap; gap: 4px 14px; }
+  header { border-bottom: 1px solid var(--rule); padding-bottom: 18px; }
+  .small, label, footer { font-size: 14px; color:var(--muted); }
+  .filters { display:grid; gap:14px; grid-template-columns: 1.7fr 1fr 1.25fr; margin: 24px 0 28px; }
+  select { display:block; margin-top:5px; font:inherit; font-size:16px; width:100%; border-radius:6px;
+           background:Canvas; color:CanvasText; border:1px solid var(--rule); min-height:44px; padding:6px; }
+  label, th, strong { font-weight:500; }
+  label { min-width: 0; }
+  .heading { margin-bottom: 14px; }
+  .labels { align-items:center; margin:14px 0 4px; }
+  .labels b { font-size: 20px; font-weight:600; }
+  .labels span, code, th { overflow-wrap:anywhere; }
+  .track { height: 19px; background: var(--wash); border-radius:3px; overflow:hidden; }
+  .track div { height: 100%; }
+  #a { background:var(--before); }
+  #b { background:var(--after); }
+  figcaption { margin: 14px 0 22px; }
+  #match { padding: 14px 16px; background:var(--wash); border-radius:6px; }
+  table { border-collapse: collapse; width:100%; margin:20px 0; table-layout:fixed; font-size:15px; }
+  th,td { text-align:right; padding:8px 0 8px 10px; border-bottom:1px solid var(--rule); }
+  th:first-child { width:44%; padding-left:0; text-align:left; }
+  tbody th { font-weight:400; color:var(--muted); }
+  thead th:nth-child(2) { color:var(--before); }
+  thead th:nth-child(3) { color:var(--after); }
+  footer { padding-top:14px; }
+  @media(max-width:850px) {
+    .filters { grid-template-columns: 1fr 1fr; gap:8px 12px; }
+    .filters label:first-child { grid-column:1/-1; }
+  }
+  @media(max-width:500px) {
+    .filters { grid-template-columns: 1fr; margin:15px 0 18px; }
+    table { font-size:14px; }
+    th:first-child { width:40%; }
+  }
+</style>
+<header><h1>AGX inference</h1><p class="small">M4 Max · One chat at a time</p></header>
+<div class="filters">
+  <label>Comparison<select id="pair"></select></label>
+  <label>Workload<select id="suite"></select></label>
+  <label>Measure<select id="metric"></select></label>
+</div>
+<main aria-live="polite">
+  <figure>
+    <div class="heading"><h2 id="title"></h2><strong id="delta"></strong></div>
+    <div class="labels"><span id="na"></span><b id="va"></b></div>
+    <div class="track" aria-hidden="true"><div id="a"></div></div>
+    <div class="labels"><span id="nb"></span><b id="vb"></b></div>
+    <div class="track" aria-hidden="true"><div id="b"></div></div>
+    <figcaption id="method" class="small"></figcaption>
+  </figure>
+  <p id="match"></p>
+  <table>
+    <thead><tr><th id="count" scope="col"></th><th id="ca" scope="col"></th><th id="cb" scope="col"></th></tr></thead>
+    <tbody id="values"></tbody>
+  </table>
+  <p id="note"></p>
+  <footer><span id="limit"></span><code id="source"></code></footer>
+</main>
+<noscript>Open server.csv to inspect the same measurements without JavaScript.</noscript>
+<script type="application/json" id="data">AGX_COMPARISONS</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const pairs = JSON.parse(byId("data").textContent);
+const pair = byId("pair"), suite = byId("suite"), metric = byId("metric");
+const names = {all:"All prompts", coding:"Coding", multimodal:"Multimodal", knowledge_work:"Knowledge work"};
+const measures = {
+  mean: ["Generation", "Mean decode · tokens/s", "Mean of individual request rates. Generated tokens include reasoning."],
+  overall: ["With prompts", "Including prompts · tokens/s", "Generated tokens divided by total request time, including prompt processing. Startup and pre-reading are excluded."],
+  pooled: ["Pooled decode", "Pooled decode · tokens/s", "Generated tokens divided by total generation time. Longer replies carry more weight."],
+  cores: ["CPU use", "Scheduled CPU cores", "Process CPU time divided by measured time. Scheduled time can include event waits and does not measure power."],
+  compute: ["GPU time", "GPU compute time · %", "Compute time reported by the server’s DRM client, divided by elapsed time. This measures queue activity. Execution-unit occupancy and memory bandwidth are separate metrics."],
+  resident: ["GPU memory", "GPU client residency · GiB", "Median of the server’s resident GPU mappings. This excludes the operating system’s file cache and other processes."],
+  seconds: ["Elapsed time", "Total request time · seconds", "Includes prompt processing and generation. Compare how many tokens each run produced."],
+  prompt: ["Prompt time", "Prompt processing · seconds", "Sum across all selected inputs. Context reuse is disabled."],
+  first: ["First text", "First visible text · seconds", "Median across streamed replies with visible answer text. Blank replies have no first-text time."]
+};
+const stats = [
+  ["mean","Mean decode (tokens/s)",2],["pooled","Pooled decode (tokens/s)",2],
+  ["overall","With prompts (tokens/s)",2],["cores","Scheduled CPU cores",3],
+  ["compute","GPU compute time (%)",2],["resident","GPU residency (GiB)",2],
+  ["tokens","Generated tokens",0],["prompt","Prompt time (s)",2],["decode","Generation time (s)",2],
+  ["seconds","Request time (s)",2],["accept","Draft tokens accepted (%)",2],
+  ["withText","Replies with answer text",0],["stops","Normal stops",0],["first","First visible text (s)",2]
+];
+const fmt = (x, d) => x == null ? "—" : x.toLocaleString("en-US", {minimumFractionDigits:d,maximumFractionDigits:d});
+function refresh() {
+  const record = pairs[Number(pair.value)];
+  const {runs, matches} = record.suites[suite.value];
+  const count = runs[0].count;
+  for (const option of metric.options) option.disabled = runs.some(run => run[option.value] == null);
+  if (metric.selectedOptions[0].disabled) metric.value = "mean";
+  const key = metric.value;
+  const [a,b] = runs.map(run => run[key]);
+  const change = a ? (b / a - 1) * 100 : null;
+  byId("title").textContent = measures[key][1];
+  byId("method").textContent = measures[key][2];
+  byId("delta").textContent = change == null ? "" : (change>0?"+":"") + fmt(change,1) + "% change";
+  for (const [i,id] of ["a","b"].entries()) {
+    byId("n"+id).textContent = byId("c"+id).textContent = record.names[i];
+    byId("v"+id).textContent = fmt(runs[i][key],key === "cores" ? 3 : 2);
+    byId(id).style.width = (100*runs[i][key] / (Math.max(a,b) || 1)) + "%";
+  }
+  byId("match").textContent = matches + " of " + count + (record.stream ? " final-text hashes match, including any blank pairs. " : " response hashes match. ") +
+    (matches < count ? "The runs generated different replies. " : "") + "Answer quality was not graded.";
+  byId("count").textContent = count + (count === 1 ? " request" : " requests");
+  const body = byId("values");
+  body.replaceChildren();
+  for (const [k,name,d] of stats) {
+    if (runs.every(run => run[k] == null)) continue;
+    const row = body.insertRow();
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = name;
+    row.append(th);
+    for (const run of runs) row.insertCell().textContent = fmt(run[k],d);
+  }
+  byId("note").textContent = record.note;
+  byId("source").textContent = record.labels.join(" → ");
+  byId("limit").textContent = "Output limit of " + fmt(record.cap,0) + " tokens per reply";
+}
+function loadPair() {
+  const before = suite.value;
+  const current = pairs[Number(pair.value)];
+  const options = Object.keys(current.suites);
+  if (current.stream && current.suites.all.runs.every(run => run.first != null)) metric.value = "first";
+  suite.replaceChildren(...options.map(k => new Option(names[k] || k,k)));
+  if (options.includes(before)) suite.value = before;
+  refresh();
+}
+pairs.forEach((item,i) => pair.add(new Option(item.title,i)));
+for (const [k,v] of Object.entries(measures)) metric.add(new Option(v[0],k));
+pair.addEventListener("change",loadPair);
+suite.addEventListener("change",refresh);
+metric.addEventListener("change",refresh);
+loadPair();
+</script>
+</html>

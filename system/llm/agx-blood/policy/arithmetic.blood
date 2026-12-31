@@ -1,0 +1,67 @@
+// Match the CPU fallback in the pinned ARM build (ggml-cpu/vec.h,
+// ggml_v_expf and ggml_v_silu). Compare again after toolchain changes.
+priv fn division() -> str {
+    """
+    float div_round(float a, float b) {
+        // Positive denominator. Both input significands are 24 bits.
+        // Repair the fast AGX reciprocal estimate using the low word of
+        // the integer residual. An error of a few ulps fits signed int32.
+        uint ai = floatBitsToUint(abs(a));
+        uint bi = floatBitsToUint(b);
+        uint am = (ai & 0x7fffffu) | 0x800000u;
+        uint bm = (bi & 0x7fffffu) | 0x800000u;
+        uint adjust = am < bm ? 1u : 0u;
+        uint exponent = (ai >> 23u) + 127u - (bi >> 23u) - adjust;
+        if (exponent == 0u || exponent >= 255u || (ai >> 23u) == 0u ||
+            (bi >> 23u) == 0u || (bi >> 23u) >= 255u) return a / b;
+        uint mant = uint(float(am) * (float(0x800000u << adjust) / float(bm)));
+        // Wrap modulo 2^32. A normalized binary32 quotient cannot
+        // fall exactly halfway between two normal binary32 numbers.
+        int r = int((am << (23u + adjust)) - mant * bm);
+        int d = int(bm);
+        for (uint i=0u; i<4u; ++i) {
+            int step = int(r*2 > d) - int(r*2 < -d);
+            mant += uint(step);
+            r -= step*d;
+        }
+
+        return uintBitsToFloat((((exponent - 1u) << 23u) + mant) | (floatBitsToUint(a)&0x80000000u));
+    }
+    """
+}
+
+priv fn glu() -> str {
+    """
+    // Force round-to-binary32 boundaries in the NEON polynomial.
+    // pc.stride must be zero for this shader. Without this identity the
+    // Mesa 26 optimizer changes 1,043 of 262,144 test outputs.
+    float cut(float v) { return uintBitsToFloat(floatBitsToUint(v)^pc.stride); }
+    float arm_exp(float x) {
+        precise float z = fma(x,uintBitsToFloat(0x3fb8aa3bu),12582912.0);
+        precise float n = z-12582912.0;
+        precise float b = fma(-n,uintBitsToFloat(0x35bfbe8eu),fma(-n,uintBitsToFloat(0x3f317200u),x));
+        uint e = floatBitsToUint(z)<<23u;
+        float k = uintBitsToFloat(e+0x3f800000u);
+        precise float u = b*b;
+        precise float p = cut(fma(uintBitsToFloat(0x3c072010u),b,uintBitsToFloat(0x3d2b9f17u)));
+        precise float q = cut(fma(uintBitsToFloat(0x3e2aaf33u),b,uintBitsToFloat(0x3efffedbu)));
+        precise float t = fma(p,u,q);
+        precise float l = uintBitsToFloat(0x3f7ffff6u)*b;
+        precise float j = fma(t,u,l);
+        if (abs(n) > 126.0) {
+            uint d = n <= 0.0 ? 0x82000000u : 0u;
+            float s1 = uintBitsToFloat(d + 0x7f000000u);
+            float s2 = uintBitsToFloat(e-d);
+            return abs(n) > 192.0 ? s1*s1 : fma(s2,j,s2)*s1;
+        }
+        precise float v = fma(k,j,k); return v;
+    }
+    void main() {
+        uint i = gl_GlobalInvocationID.x + 512u * gl_GlobalInvocationID.y;
+        float g = AgxBufF32R(pc.w).v[i];
+        float up = AgxBufF32R(pc.x).v[i];
+        precise float result = div_round(g,1.0+arm_exp(-g)) * up;
+        AgxBufF32RW(pc.y).v[i] = result;
+    }
+    """
+}

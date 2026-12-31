@@ -1,0 +1,62 @@
+// Quantize each 256-value activation once. One 32-lane simdgroup emits
+// 64 words of signed codes and one binary32 scale, with no CPU roundtrip.
+priv fn pack() -> str {
+    """
+    #ifdef PRE_SUMS
+    #extension GL_KHR_shader_subgroup_shuffle : require
+    #endif
+    layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Codes { uint v[]; };
+    uint signed_bytes(ivec4 x) {
+        uvec4 y = uvec4(x) & 255u;
+        return y.x | (y.y << 8u) | (y.z << 16u) | (y.w << 24u);
+    }
+    float quant(vec4 x, vec4 y, out ivec4 u, out ivec4 v) {
+        vec4 z = max(abs(x), abs(y));
+        float amax = subgroupMax(max(max(z.x, z.y), max(z.z, z.w)));
+        if (amax == 0.0) {
+            u = ivec4(0);
+            v = ivec4(0);
+            return 0.0;
+        }
+        float s = div_round(127.0, amax);
+        const vec4 bias = vec4(12582912.0);
+        precise vec4 xi = fma(x, vec4(s), bias) - bias;
+        precise vec4 yi = fma(y, vec4(s), bias) - bias;
+        u = ivec4(xi);
+        v = ivec4(yi);
+        return div_round(1.0, s);
+    }
+    void main() {
+        uint block = gl_WorkGroupID.x * GROUPS + gl_SubgroupID;
+        if (block >= pc.n) return;
+        uint lane = gl_SubgroupInvocationID;
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        Codes y = Codes(pc.y);
+        uint idx = block * 64u + lane;
+        ivec4 u, v;
+        float d = quant(x.v[idx], x.v[idx + 32u], u, v);
+        y.v[block * 65u + lane] = signed_bytes(u);
+        y.v[block * 65u + lane + 32u] = signed_bytes(v);
+        if (lane == 0u) y.v[block * 65u + 64u] = floatBitsToUint(d);
+    #ifdef PRE_SUMS
+        // 64 blocks at most, with eight extra words per block after
+        // all of the codes. One producer can feed gate and up together.
+        ivec2 sums = ivec2((u.x+u.y)+(u.z+u.w), (v.x+v.y)+(v.z+v.w));
+        sums += subgroupShuffleXor(sums, 1u);
+        sums += subgroupShuffleXor(sums, 2u);
+        uint pos = 64u * 65u + block * 8u;
+    #ifdef SUM16
+        if ((lane & 3u) == 0u) {
+            y.v[pos + (lane >> 2u)] = (uint(sums.x) & 65535u) | (uint(sums.y) << 16u);
+        }
+    #else
+        sums += subgroupShuffleXor(sums, 4u);
+        if ((lane & 7u) == 0u) {
+            y.v[pos + (lane >> 3u)] = uint(sums.x);
+            y.v[pos + (lane >> 3u) + 4u] = uint(sums.y);
+        }
+    #endif
+    #endif
+    }
+    """
+}

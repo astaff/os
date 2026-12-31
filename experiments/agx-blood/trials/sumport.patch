@@ -1,0 +1,245 @@
+--- a/dispatch.h
++++ b/dispatch.h
+@@ -60,6 +60,9 @@
+     if (!p.w || !p.x || !p.y || (bits != 4 && bits != 14 && !p.ids && !projection(p, bits)) || !groups) return false;
+     if (bits == 14 && (p.ids || p.slots != 1 || p.xslots != 1 || m != 1 ||
+                        plan(14, k, p.n, m) != groups || (p.x & 15))) return false;
++    if ((bits == 25 || bits == 26) && (!p.ids || p.experts != 256 || p.slots != 8 ||
++        !m || m > 4 || p.stride < 8 || plan(bits, k, p.n, m) != groups ||
++        !((k == 512 && p.xslots == 8) || (k == 2048 && p.xslots == 1)))) return false;
+     const bool planar_gate = bits == 4 && k == 2048;
+     if ((bits == 45 || bits == 46) && (!p.ids || (p.ids & 3) || p.experts != 256 || p.slots != 8 ||
+             p.stride != 8 * m || !m || m > 1024 ||
+@@ -77,7 +80,7 @@
+     if (blood_last_trap_code() || !rows || rows > 128) return false;
+     if (dense ? rows != 32 : grouped ? rows != 8 * groups :
+         planar_gate ? rows != 2 * groups : (rows != groups && rows != 2 * groups && rows != 4 * groups)) return false;
+-    if (trace) ++(bits == 4 || bits == 14 ? stats.q4 : bits == 5 || bits == 45 ? stats.q5 : stats.q6);
++    if (trace) ++(bits == 4 || bits == 14 ? stats.q4 : bits == 5 || bits == 25 || bits == 45 ? stats.q5 : stats.q6);
+     return agx_cdm_dispatch(stream, kernel, (p.n + rows - 1) / rows,
+                             grouped ? m + 256 : p.slots, grouped ? 1 : m, &p, sizeof(p), barrier);
+ }
+--- a/recorder.inc
++++ b/recorder.inc
+@@ -43,6 +43,8 @@
+         return agx_cdm_dispatch(r.stream, r.pack, (blocks + 127) / 128, 1, 1, &args, sizeof(args),
+                                 AGX_BARRIER_NONE) ? 0 : -EIO;
+     }
++    if ((r.bits == 25 || r.bits == 26) &&
++        (first || blocks > 64 || r.scratch->size < 64 * (260 + 32))) return -EINVAL;
+     const unsigned per = r.src.xslots * (r.k / 256);
+     if (first >= r.m || !blocks || blocks % per || blocks / per > r.m - first ||
+         blocks * 260ull > (r.routes ? r.route_offset : r.scratch->size)) return -EINVAL;
+@@ -105,11 +107,29 @@
+             groups = width;
+         }
+     }
++    // Select the pair once for the entire recording. Never infer a
++    // short producer from the tail of a long split recording.
++    uint32_t pack_id = 8;
++    static const unsigned use_sums = []() {
++        const char *s = std::getenv("GGML_AGX_PRE_SUMS");
++        return s ? unsigned(std::strtoul(s, nullptr, 0)) : 0u;
++    }();
++    const unsigned use = k == 2048 ? 1u : (bits == 5 ? 2u : 4u);
++    if ((use_sums & use) && !routes && (bits == 5 || bits == 6) && m && m <= 4 &&
++        tmp->size >= 64 * (260 + 32) && p.ids && !(p.ids & 3) && p.stride >= 8 &&
++        p.stride <= UINT32_MAX / 8192 && p.experts == 256 && p.slots == 8 &&
++        ((k == 512 && p.xslots == 8) || (k == 2048 && p.xslots == 1))) {
++        if (auto width = plan(bits + 20, k, p.n, m)) {
++            pack_id = bits + 30;
++            bits += 20;
++            groups = width;
++        }
++    }
+     if (!compile(compiler, bits, k, groups)) return false;
+-    const auto *pack = bits == 14 ? compile(compiler, 16, k, 4) : compile(compiler, 8, 256, 4);
++    const auto *pack = bits == 14 ? compile(compiler, 16, k, 4) : compile(compiler, pack_id, 256, 4);
+     if (!pack || pack->local_size[0] != 128 || pack->local_size[1] != 1 || pack->local_size[2] != 1 ||
+         pack->stats.spills || pack->stats.fills || pack->stats.nr_gprs_32 > AGX_HOT_GPR32_BUDGET) return false;
+-    if ((second_w || second_y) && (!second_w || !second_y || bits != 5 || k != 2048 || m > 4 ||
++    if ((second_w || second_y) && (!second_w || !second_y || (bits != 5 && bits != 25) || k != 2048 || m > 4 ||
+             !p.ids || p.slots != 8 || p.xslots != 1 || p.experts != 256 || p.n != 512)) return false;
+     Recording r{compiler, stream, barrier, p, pack, tmp, bits, k, m, groups, second_w, second_y, routes};
+     const auto enc = reinterpret_cast<uint64_t>(&r);
+--- a/build.py
++++ b/build.py
+@@ -92,6 +92,7 @@
+     # Cover both Mesa policies and all producer / consumer families.
+     choices = [(4, 2048, 1), (4, 4096, 4), (4, 6656, 1), (4, 19968, 4),
+                (5, 256, 4), (5, 2048, 2), (5, 512, 4), (5, 8192, 4), (6, 512, 4),
++               (25, 2048, 2), (25, 512, 4), (26, 512, 4), (35, 256, 4), (36, 256, 4),
+                (8, 256, 4), (14, 6656, 1), (14, 19968, 4), (16, 6656, 4),
+                (16, 19968, 4), (32, 512, 4), (45, 2048, 2), (45, 512, 2),
+                (46, 512, 2), (48, 256, 8)]
+--- a/policy/experts.blood
++++ b/policy/experts.blood
+@@ -88,11 +88,20 @@
+     #else
+                 int u = int(x.v[idx]), v = int(x.v[idx + 8u]);
+                 int s0 = dotPacked4x8EXT(u,q0), s1 = dotPacked4x8EXT(v,q1);
++    #ifndef PRE_SUMS
+                 bias += dotPacked4x8EXT(u,ones)*mn0 + dotPacked4x8EXT(v,ones)*mn1;
++    #endif
+     #endif
+                 sumi += s0*ds0 + s1*ds1;
+             }
+             sumi = reduce_row(sumi);
++    #ifdef PRE_SUMS
++            uint sh = (lane & 3u) * 8u;
++            uint v0 = c >> sh, v1 = e >> sh;
++            int minimum = int(lane < 4u ? (v0 & 63u) : ((v1 >> 4u) & 15u) | ((v0 >> 2u) & 48u));
++            uint block = xbase / 256u + b;
++            bias = minimum * int(x.v[64u * 65u + block * 8u + lane]);
++    #endif
+             bias = reduce_row(bias);
+             precise float res = fma(d * dm.x, float(sumi), -float(bias)*(d*dm.y));
+             acc += res;
+@@ -128,11 +137,25 @@
+                 int u = int(x.v[idx]), v = int(x.v[idx + 16u]);
+                 int ds0 = bitfieldExtract(int(w.v[s]), sh, 8);
+                 int ds1 = bitfieldExtract(int(w.v[s+2u]), sh, 8);
++    #ifdef PRE_SUMS
++                total += dotPacked4x8EXT(u,q0)*ds0 + dotPacked4x8EXT(v,q1)*ds1;
++    #else
+                 // Q6_K is centered at 32. The mixed-signedness dot
+                 // consumes signed activation bytes and unsigned weights.
+                 total += (dotPacked4x8EXT(u,q0)-32*dotPacked4x8EXT(u,0x01010101u))*ds0
+                        + (dotPacked4x8EXT(v,q1)-32*dotPacked4x8EXT(v,0x01010101u))*ds1;
++    #endif
+             }
++    #ifdef PRE_SUMS
++            uint block = xbase / 256u + b;
++            uint pos = 64u * 65u + block * 8u + lane;
++            int sums = int(x.v[pos]);
++            int a = bitfieldExtract(sums, 0, 16), c = sums >> 16;
++            int pick = int((lane & 1u) * 8u);
++            uint sc = o + 96u + (lane >> 1u);
++            total -= 32 * (a * bitfieldExtract(int(w.v[sc]), pick, 8)
++                          +c * bitfieldExtract(int(w.v[sc + 4u]), pick, 8));
++    #endif
+             total = reduce_row(total);
+             acc = fma(d * dx, float(total), acc);
+         }
+--- a/policy/pack.blood
++++ b/policy/pack.blood
+@@ -2,6 +2,9 @@
+ // 64 words of signed codes and one binary32 scale, with no CPU roundtrip.
+ priv fn pack() -> str {
+     """
++    #ifdef PRE_SUMS
++    #extension GL_KHR_shader_subgroup_shuffle : require
++    #endif
+     layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Codes { uint v[]; };
+     uint signed_bytes(ivec4 x) {
+         uvec4 y = uvec4(x) & 255u;
+@@ -35,6 +38,25 @@
+         y.v[block * 65u + lane] = signed_bytes(u);
+         y.v[block * 65u + lane + 32u] = signed_bytes(v);
+         if (lane == 0u) y.v[block * 65u + 64u] = floatBitsToUint(d);
++    #ifdef PRE_SUMS
++        // 64 blocks at most, with eight extra words per block after
++        // all of the codes. One producer can feed gate and up together.
++        ivec2 sums = ivec2((u.x+u.y)+(u.z+u.w), (v.x+v.y)+(v.z+v.w));
++        sums += subgroupShuffleXor(sums, 1u);
++        sums += subgroupShuffleXor(sums, 2u);
++        uint pos = 64u * 65u + block * 8u;
++    #ifdef SUM16
++        if ((lane & 3u) == 0u) {
++            y.v[pos + (lane >> 2u)] = (uint(sums.x) & 65535u) | (uint(sums.y) << 16u);
++        }
++    #else
++        sums += subgroupShuffleXor(sums, 4u);
++        if ((lane & 7u) == 0u) {
++            y.v[pos + (lane >> 3u)] = uint(sums.x);
++            y.v[pos + (lane >> 3u) + 4u] = uint(sums.y);
++        }
++    #endif
++    #endif
+     }
+     """
+ }
+--- a/policy/plan.blood
++++ b/policy/plan.blood
+@@ -4,6 +4,11 @@
+ pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
+     if mesa != 26 && mesa != 27 { return 0 }
+     if m == 0 || m > 8192 { return 0 }
++    // Q5_K or Q6_K direct products with precalculated activation sums.
++    if mesa == 27 && m <= 4 {
++        if bits == 25 && k == 2048 && n == 512 { return 2 }
++        if (bits == 25 || bits == 26) && k == 512 && n == 2048 { return 4 }
++    }
+     // ID 14 is planar Q4_K with a separately prepared half-vector.
+     if bits == 14 && m == 1 && mesa == 26 {
+         if k == 6656 && n == 19968 { return 1 }
+@@ -103,6 +108,10 @@
+ @export("agb_rows")
+ pub fn rows(mesa: u32, bits: u32, k: u32, groups: u32) -> u32 {
+     if (mesa != 26 && mesa != 27) || groups == 0 || groups > 16 { return 0 }
++    if bits == 25 || bits == 26 {
++        if mesa != 27 || (k != 512 && (k != 2048 || bits != 25)) { return 0 }
++        return groups * 4
++    }
+     if bits == 4 && k == 2048 { return 2 * groups }
+     if bits == 4 || bits == 14 { return 32 }
+     if bits == 45 || bits == 46 { return 8 * groups }
+@@ -145,3 +154,14 @@
+     assert row_lanes(27, 4, 2048) == 32
+     assert row_lanes(28, 5, 2048) == 32
+ }
++
++test "reuse short activation sums only within the reserved range" {
++    assert plan(27, 25, 2048, 512, 4) != 0
++    assert plan(27, 25, 2048, 512, 5) == 0
++    assert plan(27, 25, 2048, 8192, 1) == 0
++    assert plan(26, 25, 2048, 512, 2) == 0
++    assert plan(27, 26, 512, 2048, 2) != 0
++    assert plan(27, 26, 512, 2048, 0) == 0
++    assert rows(27, 25, 2048, 2) == 8
++    assert rows(27, 26, 512, 2) == 8
++}
+--- a/policy/shader.blood
++++ b/policy/shader.blood
+@@ -28,11 +28,15 @@
+     } pc;
+     """
+     s.push("\n")
+-    if bits == 8 || bits == 32 {
++    if bits == 35 || bits == 36 || bits == 25 || bits == 26 {
++        s.push("#define PRE_SUMS 1\n")
++        if bits == 36 { s.push("#define SUM16 1\n") }
++    }
++    if bits == 8 || bits == 32 || bits == 35 || bits == 36 {
+         s.push(division())
+         s.push("\n")
+     }
+-    if bits == 5 || bits == 45 {
++    if bits == 5 || bits == 45 || bits == 25 {
+         // No extra alignment requirement for a GGUF view.
+         s.push("layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer Q5Header { uvec4 v[]; };\n")
+         if k == 2048 && mesa == 26 { s.push("#define KEEP_Q5_LOOP\n") }
+@@ -40,7 +44,11 @@
+     if bits == 4 && k == 2048 { s.push(planar_gate()) }
+     else if bits == 4 || bits == 14 { s.push(dense(mesa, groups, bits == 14)) }
+     else if bits == 16 { s.push(prepare_dense()) }
+-    else if bits == 8 { s.push(pack()) }
++    else if bits == 8 || bits == 35 || bits == 36 { s.push(pack()) }
++    else if bits == 25 || bits == 26 {
++        s.push("#define ROW_LANES 8\n")
++        s.push(experts(bits - 20))
++    }
+     else if bits == 32 { s.push(glu()) }
+     else if bits == 48 { s.push(routes()) }
+     else if bits == 45 || bits == 46 { s.push(routed_matrix(bits - 40)) }
+@@ -87,6 +95,10 @@
+         8 => k == 256 && groups == 4,
+         14 => k == 6656 || k == 19968,
+         16 => (k == 6656 || k == 19968) && groups == 4,
++        25 => k == 2048 || k == 512,
++        26 => k == 512,
++        35 => k == 256 && groups == 4,
++        36 => k == 256 && groups == 4,
+         32 => k == 512 && groups == 4,
+         45 => k == 2048 || k == 512,
+         46 => k == 512,

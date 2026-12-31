@@ -1,0 +1,13 @@
+// The host supplies the device mutex, cache maintenance, Linux ioctls and ARM clock primitives.
+// Only the binding may turn these process-local cookies into pointers.
+priv extern service Driver {
+    fn alloc(dev: u64, bytes: u64, flags: u32, kind: u32) -> u64 = "agb_os_alloc"
+    // An unpublished mapping has no handle to restore. Discard must
+    // finish or stop the process. For a live handle return errno instead.
+    fn discard(dev: u64, bo: u64) = "agb_os_discard"
+    fn try_free(dev: u64, bo: u64) -> i32 = "agb_os_try_free"
+    fn submit(dev: u64, command: [u64], signal: [u64]) -> i32 = "agb_os_submit"
+    fn wait(dev: u64, point: u64, timeout_ns: u64) -> i32 = "agb_os_wait"
+    fn now_us() -> u64 = "agb_os_now_us"
+    fn relax(kind: u32) = "agb_os_relax"
+}

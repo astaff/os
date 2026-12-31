@@ -1,0 +1,169 @@
+// One shared handle per dynamic AGX buffer. C++ borrows the mapping while the
+// handle owns the right to unmap it. A userptr handle owns just the mapping.
+priv linear struct Allocation {
+    priv queue: u64
+    priv dev: u64
+    priv bo: u64
+}
+
+priv fn discard(move allocation: Allocation) needs { Driver } {
+    let Allocation { queue, dev, bo } = move allocation
+    let _ = queue
+    Driver.discard(dev, bo)
+}
+
+priv fn finish_allocation(move allocation: Allocation) {
+    let Allocation { queue, dev, bo } = move allocation
+    let _ = queue
+    let _ = dev
+    let _ = bo
+}
+
+// See agx-common.h. Pinned memory is CPU writeback. Stream large repacked
+// weights from write-combined memory. Default buffers must remain writable.
+priv fn flags_for(bytes: u64, kind: u32) -> u32 {
+    let pin: u32 = 1
+    let stream: u32 = 2
+    let readonly: u32 = 16
+    let writeback: u32 = 32
+    match kind {
+        0 => if bytes > 1073741824 { stream | writeback } else { pin | writeback },
+        1 => if bytes > 50331648 { stream | readonly } else { pin | writeback | readonly },
+        2 => pin | writeback,
+        3 => pin,
+        4 => pin | writeback,
+        5 => pin | writeback,
+        _ => 0,
+    }
+}
+
+// A recorded dispatch can already refer to the old GPU VA while the
+// submission timeline still reads zero. Size each shared GEMM workspace
+// once, on first use, to the limit accepted by its native dispatcher.
+// Kind 4 holds converted f16 inputs, kind 5 holds split-K partial sums.
+priv fn capacity_for(bytes: u64, kind: u32) -> u64 {
+    if bytes == 0 || bytes > std.u64.MAX - 16383 { return 0 }
+    match kind {
+        4 => if bytes <= 25165824 { 25165824 } else { 0 },
+        5 => if bytes <= 16777216 { 16777216 } else { 0 },
+        _ => bytes,
+    }
+}
+
+@export("agb_acquire")
+pub fn acquire(queue: u64, dev: u64, bytes: u64, kind: u32, mut borrowed: u64) -> u64 needs { Driver } {
+    borrowed = 0
+    let flags = flags_for(bytes, kind)
+    let capacity = capacity_for(bytes, kind)
+    if dev == 0 || capacity == 0 || flags == 0 { return 0 }
+    // Hold a queue lease across allocation. A concurrent close, stale
+    // queue, or mismatched device must fail before calling the allocator.
+    match std.hot.try_box_lease(queue, std.hot.box_key<Queue>()) {
+        .Invalid => 0,
+        .Busy => 0,
+        .Claimed { value } => {
+            let (lease, q) = move value
+            if q.dev != dev || q.live == std.u64.MAX {
+                std.hot.box_restore(move lease, move q)
+                return 0
+            }
+            let bo = Driver.alloc(dev, capacity, flags, kind)
+            if bo == 0 {
+                std.hot.box_restore(move lease, move q)
+                return 0
+            }
+            let key = register(move Allocation { queue, dev, bo })
+            if key != 0 {
+                q.live += 1
+                borrowed = bo
+            }
+            std.hot.box_restore(move lease, move q)
+            key
+        },
+    }
+}
+
+priv fn register(move a: Allocation) -> u64 needs { Driver } {
+    match std.hot.try_box_new_shared(move a) {
+        .Ok(key) => key,
+        .Err(unboxed) => {
+            discard(move unboxed)
+            0
+        },
+    }
+}
+
+// Internal command, scratch, program and imported buffers already have
+// native storage. Adoption takes the release right even on failure.
+@export("agb_adopt")
+pub fn adopt(queue: u64, dev: u64, bo: u64) -> u64 needs { Driver } {
+    if dev == 0 || bo == 0 { return 0 }
+    let a = Allocation { queue, dev, bo }
+    match std.hot.try_box_lease(queue, std.hot.box_key<Queue>()) {
+        .Invalid => {
+            discard(move a)
+            0
+        },
+        .Busy => {
+            discard(move a)
+            0
+        },
+        .Claimed { value } => {
+            let (lease, q) = move value
+            if q.dev != dev || q.live == std.u64.MAX {
+                std.hot.box_restore(move lease, move q)
+                discard(move a)
+                return 0
+            }
+            let key = register(move a)
+            if key != 0 { q.live += 1 }
+            std.hot.box_restore(move lease, move q)
+            key
+        },
+    }
+}
+
+// The submission lock is held from the timeline snapshot through unbind.
+// A failed wait, wrong device, stale handle or alias must never free memory.
+@export("agb_release")
+pub fn release(key: u64, dev: u64, bo: u64, queue: u64) -> i32 needs { Driver } {
+    match std.hot.try_box_lease(key, std.hot.box_key<Allocation>()) {
+        .Invalid => -22,
+        .Busy => -16,
+        .Claimed { value } => {
+            let (lease, a) = move value
+            if a.dev != dev || a.bo != bo || a.queue != queue {
+                std.hot.box_restore(move lease, move a)
+                return -22
+            }
+            let rc = drain(queue, dev, bo)
+            if rc != 1 {
+                std.hot.box_restore(move lease, move a)
+                return rc
+            }
+            finish_allocation(move a)
+            std.hot.box_retire(move lease)
+            1
+        },
+    }
+}
+
+test "thresholds follow the host allocator" {
+    assert flags_for(50331648, 1) == 49
+    assert flags_for(50331649, 1) == 18
+    assert flags_for(1073741824, 0) == 33
+    assert flags_for(1073741825, 0) == 34
+    assert flags_for(1073741825, 2) == 33
+    assert flags_for(scratch_bytes(), 3) == 1
+}
+
+test "GEMM scratch stays at a stable address throughout recording and replay" {
+    assert capacity_for(262144, 4) == capacity_for(4194304, 4)
+    assert capacity_for(2129920, 5) == capacity_for(3162112, 5)
+    assert capacity_for(25165824, 4) == 25165824
+    assert capacity_for(16777216, 5) == 16777216
+    assert capacity_for(0, 4) == 0
+    assert capacity_for(25165825, 4) == 0
+    assert capacity_for(16777217, 5) == 0
+    assert capacity_for(3162112, 2) == 3162112
+}

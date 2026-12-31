@@ -1,0 +1,134 @@
+// One lane per output row. Split its 256-column blocks across simdgroups.
+// The reduction is emitted with constant indices to avoid a dynamic shared array loop.
+priv fn dense(mesa: u32, groups: u32, prepared: bool) -> str {
+    let s = ""
+    if groups > 1 {
+        s.push("shared float partial[${groups - 1}][32];\n")
+    }
+    s.push("""
+    void main() {
+        uint lane = gl_SubgroupInvocationID;
+        uint sg = gl_SubgroupID;
+        uint tile = gl_WorkGroupID.x;
+        uint row = tile * 32u + lane;
+        AgxBufQ4_KPlanarST w = AgxBufQ4_KPlanarST(pc.w);
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        float acc = 0.0;
+        for (uint b = sg; b < WIDTH / 256u; b += GROUPS) {
+            uint t = tile * (WIDTH / 256u) + b;
+            f16vec2 dm = unpackFloat2x16(w.st[t].dm[lane]);
+            uint sc0 = w.st[t].sc[0][lane];
+            uint sc1 = w.st[t].sc[1][lane];
+            uint sc2 = w.st[t].sc[2][lane];
+    """)
+    // Two independent sub-block loads hide latency in the wide unsplit
+    // projection. Keep the per-lane floating-point accumulation order.
+    let step: u32 = if groups == 1 { 2 } else { 1 }
+    if prepared { s.push("\n        [[dont_unroll]]") }
+    s.push("\n        for (uint base = 0u; base < 8u; base += ${step}u) {\n")
+    for offset in 0..step {
+        s.push("            { uint j = base + ${offset}u;\n")
+        s.push("""
+                float scale, bias;
+                agx_q4_k_scale_min(sc0, sc1, sc2, j, scale, bias);
+                uvec4 q = w.st[t].qs[j][lane];
+                f16vec2 prod = f16vec2(0.0);
+                f16vec4 sum = f16vec4(0.0);
+        """)
+        // These two Mesa revisions reassociate half sums differently. On
+        // Aurora 27 the original vector/scalar split keeps stock rounding.
+        if prepared {
+            s.push(packed_dot())
+        } else if mesa == 27 {
+            s.push("\n                if (pc.stride == 1u) {\n")
+            s.push(dot_subblock(false, false))
+            s.push("\n                } else {\n                    AgxBufF32R t = AgxBufF32R(pc.x);\n")
+            s.push(dot_subblock(true, false))
+            s.push("\n                }\n")
+        } else {
+            s.push(dot_subblock(false, true))
+        }
+        if !prepared { s.push("\n        float sx = float(sum.x + sum.y) + float(sum.z + sum.w);") }
+        s.push("\n")
+        s.push("""
+                acc = fma(float(prod.x + prod.y), (float(dm.x) * 16.0) * scale, fma(-sx, float(dm.y) * bias, acc));
+            }
+        """)
+        s.push("\n")
+    }
+    s.push("        }\n    }\n")
+    if groups > 1 {
+        s.push("\n    if (sg > 0u) partial[sg - 1u][lane] = acc;\n    barrier();\n    if (sg != 0u) return;\n")
+        for i in 0..(groups - 1) {
+            s.push("    acc += partial[$i][lane];\n")
+        }
+    }
+    s.push("\n    if (row < pc.n) AgxBufF32RW(pc.y).v[row] = acc;\n}\n")
+    s
+}
+
+priv fn dot_subblock(scalar: bool, sequential: bool) -> str {
+    let s = """
+        for (uint i = 0u; i < 4u; ++i) {
+            uint idx = b * 64u + j * 8u + i * 2u;
+    """
+    s.push("\n")
+    if scalar {
+        s.push("""
+            f16vec4 lo = f16vec4(t.v[idx*4u], t.v[idx*4u+1u], t.v[idx*4u+2u], t.v[idx*4u+3u]);
+            f16vec4 hi = f16vec4(t.v[idx*4u+4u], t.v[idx*4u+5u], t.v[idx*4u+6u], t.v[idx*4u+7u]);
+        """)
+    } else {
+        s.push("""
+            f16vec4 lo = f16vec4(x.v[idx]);
+            f16vec4 hi = f16vec4(x.v[idx + 1u]);
+        """)
+    }
+    s.push("\n")
+    s.push("""
+        prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i]),        f16vec2(lo.x, hi.x), prod);
+        prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 4u),  f16vec2(lo.y, hi.y), prod);
+        prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 8u),  f16vec2(lo.z, hi.z), prod);
+        prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 12u), f16vec2(lo.w, hi.w), prod);
+    """)
+    if sequential { s.push("\n sum += lo; sum += hi;\n}") }
+    else { s.push("\n sum += lo + hi;\n}") }
+    s
+}
+
+// The same 32 inputs are consumed by many output rows. Pack them once
+// in the half2 order used by planar Q4_K and store one correction sum.
+priv fn prepare_dense() -> str {
+    """
+    layout(buffer_reference, scalar, buffer_reference_align=16) writeonly buffer Prep { uvec4 v[]; };
+    void main() {
+        uint j = gl_GlobalInvocationID.x;
+        if (j >= WIDTH / 32u) return;
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        Prep y = Prep(pc.y);
+        f16vec4 sum = f16vec4(0);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint idx = j * 8u + i * 2u;
+            f16vec4 lo = f16vec4(x.v[idx]), hi = f16vec4(x.v[idx + 1u]);
+            y.v[idx / 2u] = uvec4(packFloat2x16(f16vec2(lo.x, hi.x)), packFloat2x16(f16vec2(lo.y, hi.y)),
+                                 packFloat2x16(f16vec2(lo.z, hi.z)), packFloat2x16(f16vec2(lo.w, hi.w)));
+            sum += lo;
+            sum += hi;
+        }
+        AgxBufF32RW(pc.y).v[WIDTH / 2u + j] = float(sum.x + sum.y) + float(sum.z + sum.w);
+    }
+    """
+}
+
+priv fn packed_dot() -> str {
+    """
+        for (uint i = 0u; i < 4u; i++) {
+            uvec4 z = AgxBufU32x4R(pc.x).v[b * 32u + j * 4u + i];
+            prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i]),         unpackFloat2x16(z.x), prod);
+            prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 4u),  unpackFloat2x16(z.y), prod);
+            prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 8u),  unpackFloat2x16(z.z), prod);
+            prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 12u), unpackFloat2x16(z.w), prod);
+        }
+        float sx = AgxBufF32R(pc.x).v[WIDTH / 2u + b * 8u + j];
+    """
+}

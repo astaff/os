@@ -1,0 +1,107 @@
+// Recording is synchronous. The caller owns the command stream and borrows
+// one per-runner scratch mapping, which stays at a fixed VA across replays.
+priv extern service Recorder {
+    fn barrier(enc: u64) -> i32 = "agb_emit_barrier"
+    fn pack(enc: u64, first: u32, blocks: u32) -> i32 = "agb_emit_pack"
+    fn route(enc: u64, first: u32, count: u32, offset: u64) -> i32 = "agb_emit_route"
+    fn dot(enc: u64, first: u32, count: u32, index: u32) -> i32 = "agb_emit_dot"
+}
+
+// A ticket is created only after the producer and the visibility barrier
+// were encoded. One consume call emits every read of this interval before
+// the next pack can reuse the mapping. The paired outputs are disjoint.
+priv linear struct Packed {
+    priv enc: u64
+    priv first: u32
+    priv count: u32
+    priv pair: bool
+}
+
+priv fn consume(move ticket: Packed) -> i32 needs { Recorder } {
+    let Packed { enc, first, count, pair } = move ticket
+    let rc = Recorder.dot(enc, first, count, 0)
+    if rc != 0 || !pair { return rc }
+    Recorder.dot(enc, first, count, 1)
+}
+
+@export("agb_scratch_bytes")
+pub fn scratch_bytes() -> u64 { workspace_limit() }
+
+@export("agb_grouped_bytes")
+pub fn grouped_bytes() -> u64 { grouped_limit() }
+
+priv fn grouped_limit() -> u64 {
+    // 8192 assignments, one descriptor count and at most 1280 tiles.
+    // Rounding up in 257 independent buckets adds at most 256 tiles.
+    workspace_limit() + (1024 * 8 + 1 + 1024 + 256) * 4
+}
+
+priv fn workspace_limit() -> u64 {
+    // 512 tokens x eight routing slots x two blocks x (256 bytes + f32).
+    512 * 8 * 2 * 260
+}
+
+@export("agb_record")
+pub fn record(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32) -> i32 needs { Recorder } {
+    dispatch(enc, capacity, k, slots, tokens, false, false)
+}
+
+// The two producers write disjoint ranges of this same owned mapping.
+// Both must finish before the dot reads either range. A subsequent chunk
+// must also wait until that read completes before reusing either range.
+@export("agb_record_grouped")
+pub fn record_grouped(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32) -> i32 needs { Recorder } {
+    if !((k == 2048 && slots == 1) || (k == 512 && slots == 8)) { return -22 }
+    if capacity < grouped_limit() { return -28 }
+    dispatch(enc, capacity, k, slots, tokens, false, true)
+}
+
+// Two 2048-column Q5_K projections use the same Q8_K activations.
+// Record both reads under a single lease, without a barrier between them.
+@export("agb_record_pair")
+pub fn record_pair(enc: u64, capacity: u64, tokens: u32) -> i32 needs { Recorder } {
+    if tokens > 4 { return -22 }
+    dispatch(enc, capacity, 2048, 1, tokens, true, false)
+}
+
+priv fn dispatch(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32,
+                 pair: bool, grouped: bool) -> i32 needs { Recorder } {
+    if enc == 0 || tokens == 0 || tokens > 8192 { return -22 }
+    let expert = (k == 512 || k == 2048) && (slots == 1 || slots == 8)
+    let projection = slots == 1 && (k == 256 || k == 4096 || k == 8192)
+    let dense = slots == 1 && tokens == 1 && (k == 6656 || k == 19968)
+    if !expert && !projection && !dense { return -22 }
+    // Muse packs 32 half values and a sum. Qwen packs 256 int8
+    // codes and a scale. Both need the same ordering and range checks.
+    let per_token = if dense { k / 32 } else { slots * (k / 256) }
+    let bytes: u64 = if dense { 68 } else { 260 }
+    let available = std.num.min(capacity, workspace_limit()) / bytes
+    let limit = available.to_u32() / per_token
+    if limit == 0 { return -28 }
+    let first: u32 = 0
+    while first < tokens {
+        let count = std.num.min(limit, tokens - first)
+        // Drain readers of the previous contents, then make the packed
+        // codes and block scales visible to the following matrix operation.
+        let reuse = Recorder.barrier(enc)
+        if reuse != 0 { return reuse }
+        if grouped {
+            let route = Recorder.route(enc, first, count, workspace_limit())
+            if route != 0 { return route }
+        }
+        let write = Recorder.pack(enc, first, count * per_token)
+        if write != 0 { return write }
+        let ready = Recorder.barrier(enc)
+        if ready != 0 { return ready }
+        let rc = consume(move Packed { enc, first, count, pair })
+        if rc != 0 { return rc }
+        first += count
+    }
+    1
+}
+
+test "workspace spans full tokens" {
+    assert scratch_bytes() == 2129920
+    assert scratch_bytes() / 260 == 8192
+    assert grouped_bytes() - scratch_bytes() == 37892
+}

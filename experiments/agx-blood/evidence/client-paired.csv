@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,client-low/both/1,client-event/both/1,q8,coding,all,6,105.081,106.838,1.67,1.482,6,0.0103,0.4829,0.4882,-27.32
+qwen,client-low/both/1,client-event/both/1,q8,coding,identical,6,105.081,106.838,1.67,1.482,6,0.0103,0.4829,0.4882,-27.32
+qwen,client-low/both/1,client-event/both/1,q8,all,all,6,105.081,106.838,1.67,1.482,6,0.0103,0.4829,0.4882,-27.32
+qwen,client-low/both/1,client-event/both/1,q8,all,identical,6,105.081,106.838,1.67,1.482,6,0.0103,0.4829,0.4882,-27.32

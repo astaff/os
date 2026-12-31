@@ -1,0 +1,64 @@
+// Verification of Qwen's planar Q4_K gate and up projections.
+// The 512-row gate is a multiple of 32, so an aligned pair never
+// straddles a supertile. Reuse x and its correction without changing
+// the FP32 order of operations or the 32-way reduction of either row.
+priv fn planar_gate() -> str {
+    """
+    void main() {
+        uint lane = gl_SubgroupInvocationID;
+        uint r = (gl_WorkGroupID.x * GROUPS + gl_SubgroupID) * 2u;
+        uint slot = gl_WorkGroupID.y;
+        uint tok = gl_WorkGroupID.z;
+        uint id = AgxBufU32R(pc.ids).v[tok * pc.stride + slot];
+        uint dst = (tok * pc.slots + slot) * pc.n + r;
+        if (r >= pc.n) return;
+        if (id >= pc.experts) {
+            if (lane == 0u) {
+                AgxBufF32RW(pc.y).v[dst] = 0.0;
+                AgxBufF32RW(pc.y).v[dst + 1u] = 0.0;
+            }
+            return;
+        }
+        uint sb = lane >> 2u, wi = lane & 3u;
+        uint start = ((id * pc.n + r) >> 5u) * (WIDTH / 256u);
+        AgxBufU32R a = AgxBufU32R(pc.w);
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        vec2 acc = vec2(0.0);
+        [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint tile = start + b;
+            // 32 rows per supertile. 32 packed d/min, 96 scales, 1024 data words.
+            uint j = tok * (WIDTH / 4u) + b * 64u + lane * 2u;
+            vec4 x0 = x.v[j], x1 = x.v[j + 1u];
+            float sx = (x0.x+x0.y) + (x0.z+x0.w) + (x1.x+x1.y) + (x1.z+x1.w);
+            [[unroll]] for (uint z = 0u; z < 2u; ++z) {
+                uint row = (r & 31u) + z;
+                vec2 dm = unpackHalf2x16(a.v[tile*1152+row]);
+                uint sc0 = a.v[tile*1152+32+row], sc1 = a.v[tile*1152+64+row], sc2 = a.v[tile*1152+96+row];
+                uint shift = (sb & 3u)*8u;
+                uint u = sc0 >> shift, v = sc1 >> shift, c = sc2 >> shift;
+                float scale = float(sb < 4u ? u & 63u : (c & 15u) | ((u >> 2u) & 48u));
+                float bias = float(sb < 4u ? v & 63u : ((c >> 4u) & 15u) | ((v >> 2u) & 48u));
+                // Round the scale products before the fused operations. Otherwise Mesa
+                // folds one factor into the dot and changes the reference scores.
+                precise float d = dm.x * scale, m = dm.y * bias;
+                uint q = a.v[tile*1152+128+sb*128+row*4+wi];
+                // Unpacking as two half lanes is exact for all 4-bit codes.
+                // The helper returns multiples of 1/16. Restore the integer
+                // values before the FP32 products.
+                f16vec2 t0 = agx_q4_k_swar2_norm16_to_f16vec2(q);
+                f16vec2 t1 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 4u);
+                f16vec2 t2 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 8u);
+                f16vec2 t3 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 12u);
+                vec4 lo = vec4(t0.x, t1.x, t2.x, t3.x) * 16.0;
+                vec4 hi = vec4(t0.y, t1.y, t2.y, t3.y) * 16.0;
+                acc[z] = fma(dot(lo,x0)+dot(hi,x1), d, fma(-sx,m,acc[z]));
+            }
+        }
+        vec2 y = subgroupAdd(acc);
+        if (lane == 0u) {
+            AgxBufF32RW(pc.y).v[dst] = y.x;
+            AgxBufF32RW(pc.y).v[dst + 1u] = y.y;
+        }
+    }
+    """
+}

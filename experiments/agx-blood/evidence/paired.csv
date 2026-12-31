@@ -1,0 +1,8 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s
+q8,pr-full/installed/1,pr-local/installed/1,q8,coding,all,10,99.181,103.37,4.22,4.239,10,0.1041,8.5486,8.6473
+q8,pr-full/installed/1,pr-local/installed/1,q8,coding,identical,3,100.606,104.962,4.33,4.468,3,-0.0523,1.7719,1.7191
+q8,pr-full/installed/1,pr-local/installed/1,q8,multimodal,all,10,101.714,106.113,4.32,3.489,10,-0.184,4.2133,4.0341
+q8,pr-full/installed/1,pr-local/installed/1,q8,multimodal,identical,7,102.494,106.541,3.95,3.43,7,-0.1376,2.2554,2.1246
+q8,pr-full/installed/1,pr-local/installed/1,q8,knowledge_work,all,10,100.326,104.121,3.78,4.056,10,0.1215,7.4326,7.5534
+q8,pr-full/installed/1,pr-local/installed/1,q8,all,all,30,100.407,104.535,4.11,4.031,30,0.0416,20.1945,20.2348
+q8,pr-full/installed/1,pr-local/installed/1,q8,all,identical,10,101.928,106.067,4.06,3.779,10,-0.1899,4.0273,3.8437

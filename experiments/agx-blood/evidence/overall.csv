@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,system-chat/system/1,ud-tuned/both/1,q8,coding,all,10,56.037,111.272,98.57,55.347,10,9.8211,146.1134,155.912,882.05
+qwen,system-chat/system/1,ud-tuned/both/1,q8,multimodal,all,10,57.578,114.316,98.54,56.62,10,15.7038,81.7176,97.3898,625.62
+qwen,system-chat/system/1,ud-tuned/both/1,q8,knowledge_work,all,10,57.26,110.344,92.71,53.56,10,75.0811,171.939,246.9918,1739.54
+qwen,system-chat/system/1,ud-tuned/both/1,q8,all,all,30,56.958,111.977,96.59,55.442,30,100.6061,399.77,500.2936,3247.21

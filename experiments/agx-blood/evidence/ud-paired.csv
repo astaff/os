@@ -1,0 +1,5 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+qwen,ud27/both/1,ud-fast/both/1,q8,coding,all,10,96.125,101.316,5.4,5.823,10,0.1075,9.512,9.6201,0.01
+qwen,ud27/both/1,ud-fast/both/1,q8,multimodal,all,10,98.123,104.725,6.73,6.393,10,1.6857,-14.9775,-13.3067,0.66
+qwen,ud27/both/1,ud-fast/both/1,q8,knowledge_work,all,10,96.601,101.366,4.93,4.373,9,0.508,9.4845,9.9921,0.4
+qwen,ud27/both/1,ud-fast/both/1,q8,all,all,30,96.949,102.469,5.69,5.433,29,2.3011,4.019,6.3055,1.07

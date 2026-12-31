@@ -1,0 +1,13 @@
+Package {
+    name: "agx_runtime"
+    toolchain: "0.0.26"
+    caps: []
+    ffi: Ffi {
+        symbols: ["agb_acquire", "agb_adopt", "agb_release", "agb_open", "agb_close", "agb_submit", "agb_wait",
+                  "agb_wait_event", "agb_sync",
+                  "agb_os_alloc", "agb_os_discard", "agb_os_try_free", "agb_os_submit", "agb_os_wait",
+                  "agb_grouped_bytes", "agb_record_grouped", "agb_emit_route",
+                  "agb_record", "agb_record_pair", "agb_scratch_bytes", "agb_emit_barrier", "agb_emit_pack", "agb_emit_dot",
+                  "agb_os_now_us", "agb_os_relax"]
+    }
+}

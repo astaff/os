@@ -1,0 +1,97 @@
+--- a/ggml/src/ggml-agx/agx-gemm.cpp
++++ b/ggml/src/ggml-agx/agx-gemm.cpp
+@@ -39,7 +39,6 @@
+ 
+     // Wave 9 B_IS_F16 activation pre-conversion scratch (SLC-pinned <= 24 MiB, hazard-tracked!)
+     agx_bo *               x_f16_bo         = nullptr;
+-    size_t                 x_f16_cap_bytes  = 0;
+     const agx_kernel *     k_cvt_f16        = nullptr;
+     const agx_cdm_stream * last_stream      = nullptr;
+     uint64_t               last_stream_gen  = 0;
+@@ -47,7 +46,6 @@
+ 
+     // Split-K PF_T0_64X32 / M8_DIRECT partial output scratch (SLC-pinned <= 16 MiB, hazard-tracked!)
+     agx_bo *               splitk_bo          = nullptr;
+-    size_t                 splitk_cap_bytes   = 0;
+     const agx_kernel *     k_splitk_reduce    = nullptr;
+     const agx_kernel *     k_splitk_reduce_ep1 = nullptr;
+     const agx_cdm_stream * sk_last_stream     = nullptr;
+@@ -77,36 +75,26 @@
+     if (st->x_f16_bo && ctx->drm) {
+         agx_bo_free(ctx->drm, st->x_f16_bo);
+         st->x_f16_bo = nullptr;
+-        st->x_f16_cap_bytes = 0;
+     }
+     if (st->splitk_bo && ctx->drm) {
+         agx_bo_free(ctx->drm, st->splitk_bo);
+         st->splitk_bo = nullptr;
+-        st->splitk_cap_bytes = 0;
+     }
+     delete st;
+     ctx->gemm_state = nullptr;
+ }
+ 
+ static bool gemm_ensure_x_f16_bo(agx_backend_context * ctx, agx_gemm_state * st, size_t req_bytes) {
+-    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > 24u * 1024u * 1024u) {
+-        return false;
+-    }
+-    if (st->x_f16_bo && req_bytes <= st->x_f16_cap_bytes) {
+-        return true;
+-    }
+-    if (st->x_f16_bo) {
+-        agx_bo_free(ctx->drm, st->x_f16_bo);
+-        st->x_f16_bo = nullptr;
+-        st->x_f16_cap_bytes = 0;
+-    }
+-    const size_t alloc_B = agx_align_up(std::max<size_t>(req_bytes, 256u * 1024u), AGX_PAGE_SIZE);
+-    st->x_f16_bo = agx_bo_alloc(ctx->drm, alloc_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "gemm-x-f16-slc");
++    // CDM recordings and replay can still reference this VA before submit.
++    // Allocate once on first use and retain it until agx_gemm_cleanup.
++    constexpr size_t capacity = 24u * 1024u * 1024u;
++    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > capacity) {
++        return false;
++    }
+     if (!st->x_f16_bo) {
+-        return false;
+-    }
+-    st->x_f16_cap_bytes = alloc_B;
+-    return true;
++        st->x_f16_bo = agx_bo_alloc(ctx->drm, capacity, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "gemm-x-f16-slc");
++    }
++    return st->x_f16_bo != nullptr;
+ }
+ 
+ static const agx_kernel * gemm_get_cvt_f16_kernel(agx_backend_context * ctx, agx_gemm_state * st) {
+@@ -146,24 +134,15 @@
+ }
+ 
+ static bool gemm_ensure_splitk_bo(agx_backend_context * ctx, agx_gemm_state * st, size_t req_bytes) {
+-    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > 16u * 1024u * 1024u) {
+-        return false;
+-    }
+-    if (st->splitk_bo && req_bytes <= st->splitk_cap_bytes) {
+-        return true;
+-    }
+-    if (st->splitk_bo) {
+-        agx_bo_free(ctx->drm, st->splitk_bo);
+-        st->splitk_bo = nullptr;
+-        st->splitk_cap_bytes = 0;
+-    }
+-    const size_t alloc_B = agx_align_up(std::max<size_t>(req_bytes, 256u * 1024u), AGX_PAGE_SIZE);
+-    st->splitk_bo = agx_bo_alloc(ctx->drm, alloc_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "gemm-splitk-slc");
++    // Like the f16 input, partial sums must keep their VA across a recording.
++    constexpr size_t capacity = 16u * 1024u * 1024u;
++    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > capacity) {
++        return false;
++    }
+     if (!st->splitk_bo) {
+-        return false;
+-    }
+-    st->splitk_cap_bytes = alloc_B;
+-    return true;
++        st->splitk_bo = agx_bo_alloc(ctx->drm, capacity, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "gemm-splitk-slc");
++    }
++    return st->splitk_bo != nullptr;
+ }
+ 
+ static const agx_kernel * gemm_get_splitk_reduce_kernel(agx_backend_context * ctx,

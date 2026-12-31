@@ -1,0 +1,4 @@
+model,before,after,draft,suite,subset,cases,before_ts,after_ts,change_pct,median_delta,faster,pp_saved_s,tg_saved_s,elapsed_saved_s,server_cpu_saved_s
+muse,muse-model/both/0,muse-model/both/7,- to ngram,coding,all,3,24.924,25.064,0.56,0.204,2,0.0024,28.1437,28.1426,-0.26
+muse,muse-model/both/0,muse-model/both/7,- to ngram,knowledge_work,all,3,22.631,24.694,9.11,1.068,3,-0.0115,10.9323,10.9197,-0.62
+muse,muse-model/both/0,muse-model/both/7,- to ngram,all,all,6,23.778,24.879,4.63,0.501,5,-0.0091,39.076,39.0623,-0.88
