@@ -15,18 +15,39 @@ let
   aurora = inputs.nixos-aurora;
   sepPkgs = aurora.nixosConfigurations.aurora-minimal.pkgs;
 
-  touchIdPy = pkgs.python3.withPackages (ps: [ ps.dbus-python ]);
+  touchIdPy = pkgs.python3.withPackages (ps: [
+    ps.dbus-python
+    ps.pygobject3
+  ]);
   setupPy = builtins.path {
     path = ../touchid/setup.py;
     name = "os-touch-id-setup.py";
+  };
+  setupQml = builtins.path {
+    path = ../touchid/TouchIdSetup.qml;
+    name = "TouchIdSetup.qml";
   };
   checkGreetdPy = builtins.path {
     path = ../touchid/check-greetd.py;
     name = "check-greetd.py";
   };
   osTouchId = pkgs.writeShellScriptBin "os-touch-id" ''
-    export PATH="${lib.makeBinPath [ pkgs.zenity pkgs.systemd pkgs.fprintd pkgs.coreutils ]}:$PATH"
+    export PATH="${lib.makeBinPath [ pkgs.quickshell config.programs.dux-shell.package pkgs.polkit pkgs.systemd pkgs.fprintd pkgs.coreutils ]}:$PATH"
+    export OS_TOUCHID_QML="${setupQml}"
     exec ${touchIdPy}/bin/python3 -I -B ${setupPy} ${lib.optionalString useSudo "--sudo-enabled"} "$@"
+  '';
+
+  # Dux Shell's PamStack.js matches `- #0: right-index-finger` via `.includes("finger")`,
+  # which misses thumb-only enrollments (`- #0: right-thumb`). Emit the canonical summary
+  # line it also checks (`has fingerprints enrolled`) whenever any print `#0:` is listed.
+  dmsFprintdList = pkgs.writeShellScriptBin "fprintd-list" ''
+    out="$(${pkgs.fprintd}/bin/fprintd-list "$@" 2>&1)"
+    rc=$?
+    printf '%s\n' "$out"
+    case "$out" in
+      *"- #0:"*) printf '# User has fingerprints enrolled\n' ;;
+    esac
+    exit "$rc"
   '';
 
   # Reuse login's post-password `pam_aurora_touchid` re-arm rules for lock screens
@@ -143,9 +164,17 @@ in
 
       # Parallel fingerprint PAM service for Dux Shell's built-in WlSessionLock
       # (`DMS_POLICY_DISABLE_CUSTOM_LOCK_PAM=1`), backed by Aurora's patched fprintd.
+      # Must define all four PAM facility stacks (`account`/`password`/`session` in
+      # addition to `auth`) so `pam_acct_mgmt()` does not fall through to `/etc/pam.d/other`
+      # (`pam_deny.so`).
       environment.etc."pam.d/dankshell-fprint".text = ''
-        auth required ${pkgs.fprintd}/lib/security/pam_fprintd.so max-tries=1 timeout=90
+        auth     required ${pkgs.fprintd}/lib/security/pam_fprintd.so max-tries=1 timeout=90
+        account  required ${pkgs.linux-pam}/lib/security/pam_permit.so
+        password required ${pkgs.linux-pam}/lib/security/pam_deny.so
+        session  required ${pkgs.linux-pam}/lib/security/pam_permit.so
       '';
+
+      systemd.user.services.dms.path = lib.mkBefore [ dmsFprintdList ];
 
       systemd.user.services.os-touch-id-welcome = {
         description = "Offer optional Touch ID enrollment at first desktop login";

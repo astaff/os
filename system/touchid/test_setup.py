@@ -1,6 +1,8 @@
-"""Unit tests for Touch ID desktop onboarding (`python3 -B -m unittest discover -s system/touchid`)."""
+"""Unit tests for Touch ID desktop onboarding & D-Bus backend (`python3 -B -m unittest discover -s system/touchid`)."""
+from __future__ import annotations
+
+import argparse
 import importlib.util
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,113 +16,219 @@ ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)
 
 
-class SetupTests(unittest.TestCase):
+class LauncherGatingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.marker = Path(tmp.name) / "offered"
-        for name, result in (("ready", True), ("dialog", 0), ("enroll", True), ("fingers", [])):
-            p = patch.object(ui, name, return_value=result)
-            setattr(self, name, p.start())
-            self.addCleanup(p.stop)
 
-    def test_consent_enrolls_right_index_finger(self):
-        ui.offer(self.marker, True, False)
-        self.enroll.assert_called_once_with("right-index-finger")
-        self.assertTrue(self.marker.exists())
-        self.assertNotIn("sudo", self.dialog.call_args_list[0].args[1])
+    def _args(self, welcome: bool = True, sudo: bool = True) -> argparse.Namespace:
+        return argparse.Namespace(
+            welcome=welcome,
+            sudo_enabled=sudo,
+            backend=False,
+            marker=self.marker,
+        )
 
-    def test_explicit_sudo_disclosure(self):
-        ui.offer(self.marker, True, True)
-        self.assertIn("sudo", self.dialog.call_args_list[0].args[1])
+    def test_welcome_launches_quickshell_with_env_when_unenrolled(self):
+        with (
+            patch.object(ui, "sensor_ready_and_enrolled", return_value=(True, [])),
+            patch.object(ui.sp, "run", return_value=MagicMock(returncode=0)) as run_mock,
+        ):
+            rc = ui.launch_ui(self._args(welcome=True, sudo=True))
+            self.assertEqual(rc, 0)
+            run_mock.assert_called_once()
+            cmd = run_mock.call_args.args[0]
+            env = run_mock.call_args.kwargs["env"]
+            self.assertEqual(cmd[:3], ["quickshell", "--no-duplicate", "-p"])
+            self.assertTrue(cmd[3].endswith("TouchIdSetup.qml"))
+            self.assertEqual(env["OS_TOUCHID_WELCOME"], "1")
+            self.assertEqual(env["OS_TOUCHID_SUDO"], "1")
+            self.assertEqual(env["OS_TOUCHID_MARKER"], str(self.marker))
 
-    def test_later_suppresses_welcome_but_allows_manual(self):
-        self.dialog.return_value = 1
-        ui.offer(self.marker, True, True)
-        ui.offer(self.marker, True, True)
-        self.enroll.assert_not_called()
-        self.dialog.assert_called_once()
-        self.dialog.return_value = 0
-        ui.offer(self.marker, False, True)
-        self.enroll.assert_called_once_with("right-index-finger")
+    def test_welcome_skips_when_marker_exists_but_manual_still_opens(self):
+        self.marker.write_text("")
+        with (
+            patch.object(ui, "sensor_ready_and_enrolled", return_value=(True, [])),
+            patch.object(ui.sp, "run", return_value=MagicMock(returncode=0)) as run_mock,
+        ):
+            self.assertEqual(ui.launch_ui(self._args(welcome=True)), 0)
+            run_mock.assert_not_called()
+            self.assertEqual(ui.launch_ui(self._args(welcome=False, sudo=False)), 0)
+            run_mock.assert_called_once()
+            self.assertEqual(run_mock.call_args.kwargs["env"]["OS_TOUCHID_WELCOME"], "0")
+            self.assertEqual(run_mock.call_args.kwargs["env"]["OS_TOUCHID_SUDO"], "0")
 
-    def test_no_sensor_skips_quietly_on_welcome(self):
-        self.ready.return_value = False
-        with patch.object(ui.time, "sleep"):
-            ui.offer(self.marker, True, True)
-        self.dialog.assert_not_called()
-        self.enroll.assert_not_called()
-        self.assertFalse(self.marker.exists())
+    def test_welcome_skips_when_prints_already_enrolled(self):
+        with (
+            patch.object(ui, "sensor_ready_and_enrolled", return_value=(True, ["right-index-finger"])),
+            patch.object(ui.sp, "run", return_value=MagicMock(returncode=0)) as run_mock,
+        ):
+            self.assertEqual(ui.launch_ui(self._args(welcome=True)), 0)
+            run_mock.assert_not_called()
 
-    def test_sensor_disappears_before_enroll(self):
-        self.ready.side_effect = [True, True, False]
-        ui.offer(self.marker, True, True)
-        self.enroll.assert_not_called()
-        self.assertFalse(self.marker.exists())
-
-    def test_existing_prints_skip_welcome_and_offer_next_finger_manually(self):
-        self.fingers.return_value = ["right-index-finger"]
-        ui.offer(self.marker, True, True)
-        self.dialog.assert_not_called()
-        self.enroll.assert_not_called()
-        ui.offer(self.marker, False, True)
-        self.enroll.assert_called_once_with("left-index-finger")
-
-    def test_cancelled_enrollment_leaves_marker_unset(self):
-        self.enroll.return_value = False
-        ui.offer(self.marker, True, True)
-        self.assertFalse(self.marker.exists())
-        self.assertEqual(self.dialog.call_args.args[0], "warning")
-
-    def test_dialog_error_leaves_marker_unset(self):
-        self.dialog.return_value = 5
-        ui.offer(self.marker, True, True)
-        self.assertFalse(self.marker.exists())
-        self.enroll.assert_not_called()
+    def test_welcome_skips_quietly_when_sensor_unavailable(self):
+        with (
+            patch.object(ui, "sensor_ready_and_enrolled", return_value=(False, [])),
+            patch.object(ui.time, "sleep"),
+            patch.object(ui.sp, "run") as run_mock,
+        ):
+            self.assertEqual(ui.launch_ui(self._args(welcome=True)), 0)
+            run_mock.assert_not_called()
+            self.assertFalse(self.marker.exists())
 
 
-class EnrollmentSubprocessTests(unittest.TestCase):
-    def test_enroll_subprocess_and_verification(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            panel = root / "zenity"
-            tool = root / "fprintd-enroll"
-            panel.write_text("#!/bin/sh\nexec cat > /dev/null\n")
-            panel.chmod(0o700)
-            with patch.dict(os.environ, PATH=f"{d}:{os.environ.get('PATH', '')}"):
-                for status, found, expected in [
-                    (0, ["right-index-finger"], True),
-                    (0, [], False),
-                    (1, ["right-index-finger"], False),
-                ]:
-                    tool.write_text(
-                        f"#!/bin/sh\ntest \"$*\" = '-f right-index-finger' || exit 98\nexit {status}\n"
-                    )
-                    tool.chmod(0o700)
-                    with patch.object(ui, "fingers", return_value=found):
-                        self.assertIs(ui.enroll("right-index-finger"), expected)
-
-    def test_dbus_device_filter(self):
+class DeviceValidationTests(unittest.TestCase):
+    def test_apple_device_filter_and_enrolled_list(self):
         service = MagicMock()
         fake_dbus = MagicMock()
         fake_dbus.DBusException = type("DBusError", (Exception,), {})
         fake_dbus.Interface.return_value = service
+        bus = MagicMock()
         with patch.dict(sys.modules, dbus=fake_dbus):
             for devices in ([], ["/one", "/two"]):
                 service.GetDevices.return_value = devices
                 with self.assertRaises(RuntimeError):
-                    ui.fingers()
-            service.GetDevices.return_value = ["/one"]
+                    ui.get_apple_device(bus)
+
+            service.GetDevices.return_value = ["/dev0"]
             service.Get.return_value = "External USB fingerprint reader"
             with self.assertRaises(RuntimeError):
-                ui.fingers()
-            service.Get.return_value = "Apple Secure Enclave Touch ID sensor"
+                ui.get_apple_device(bus)
+
+            service.Get.return_value = "Apple secure enclave fingerprint sensor"
+            path, _obj, dev, _props = ui.get_apple_device(bus)
+            self.assertEqual(path, "/dev0")
+
             service.ListEnrolledFingers.return_value = ["right-index-finger"]
-            self.assertEqual(ui.fingers(), ["right-index-finger"])
+            self.assertEqual(ui.list_enrolled(dev, "astaff"), ["right-index-finger"])
+
             err = fake_dbus.DBusException()
             err.get_dbus_name = lambda: "net.reactivated.Fprint.Error.NoEnrolledPrints"
             service.ListEnrolledFingers.side_effect = err
-            self.assertEqual(ui.fingers(), [])
+            self.assertEqual(ui.list_enrolled(dev, "astaff"), [])
+
+    def test_pick_default_finger_progression(self):
+        self.assertEqual(ui.pick_default_finger([]), "right-index-finger")
+        self.assertEqual(ui.pick_default_finger(["right-index-finger"]), "left-index-finger")
+        all_five = [fid for fid, _ in ui.FINGER_SLOTS]
+        self.assertEqual(ui.pick_default_finger(all_five), "right-index-finger")
+
+
+class BackendStateMachineTests(unittest.TestCase):
+    def _make_backend(self, marker: Path):
+        fake_dbus = MagicMock()
+        fake_dbus.DBusException = type("DBusError", (Exception,), {})
+        fake_dbus_glib = MagicMock()
+        fake_gi = MagicMock()
+        fake_glib = MagicMock()
+        fake_gi_repo = MagicMock(GLib=fake_glib)
+
+        bus = MagicMock()
+        bus.get_unique_name.return_value = ":1.77"
+        fake_dbus.SystemBus.return_value = bus
+
+        with patch.dict(
+            sys.modules,
+            {
+                "dbus": fake_dbus,
+                "dbus.mainloop": MagicMock(glib=fake_dbus_glib),
+                "dbus.mainloop.glib": fake_dbus_glib,
+                "gi": fake_gi,
+                "gi.repository": fake_gi_repo,
+            },
+        ):
+            backend = ui.TouchIdBackend(marker, welcome=True, sudo_enabled=True)
+
+        events: list[dict] = []
+        backend.emit = events.append
+        return backend, events, fake_glib
+
+    def test_polkit_unmaps_window_and_releases_sensor_before_pkcheck(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "offered"
+            backend, events, fake_glib = self._make_backend(marker)
+            dev = MagicMock()
+            props = MagicMock()
+            props.Get.side_effect = lambda _iface, key: 37 if key == "num-enroll-stages" else False
+            backend.dev_path = "/dev0"
+            backend.dev = dev
+            backend.props = props
+            backend.claimed = True
+            backend.verifying = True
+
+            # Polkit not cached yet -> must release sensor, emit authorizing, then spawn pkcheck after timeout
+            with (
+                patch.object(backend, "enroll_auth_cached", return_value=False),
+                patch.object(backend, "connect_device", return_value=True),
+                patch.object(ui, "list_enrolled", return_value=[]),
+                patch.object(ui.sp, "Popen", return_value=MagicMock(pid=4321)) as popen_mock,
+            ):
+                backend.begin_enroll("right-index-finger")
+                dev.VerifyStop.assert_called_once()
+                dev.Release.assert_called_once()
+                self.assertEqual(events[-1], {"event": "authorizing"})
+
+                # Fire the 70ms Wayland unmap timer callback
+                timeout_cb = fake_glib.timeout_add.call_args.args[1]
+                timeout_cb()
+                popen_mock.assert_called_once()
+                self.assertIn("--allow-user-interaction", popen_mock.call_args.args[0])
+
+                # Simulate successful Polkit auth (wait_status = 0)
+                child_cb = fake_glib.child_watch_add.call_args.args[2]
+                child_cb(4321, 0)
+                dev.Claim.assert_called_once()
+                dev.EnrollStart.assert_called_once_with("right-index-finger")
+                self.assertEqual(events[-1]["event"], "enroll_started")
+                self.assertEqual(events[-1]["total"], 37)
+                self.assertEqual(events[-1]["edge_start"], 22)
+
+    def test_stage_progression_retry_and_completion_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "offered"
+            backend, events, _glib = self._make_backend(marker)
+            dev = MagicMock()
+            backend.dev = dev
+            backend.claimed = True
+            backend.enrolling = True
+            backend.active_finger = "right-index-finger"
+            backend.total_stages = 37
+            backend.edge_start = 22
+
+            backend._on_enroll_status("enroll-stage-passed", False)
+            self.assertEqual(events[-1], {"event": "stage_passed", "stage": 1, "total": 37, "edge_start": 22})
+
+            backend._on_enroll_status("enroll-swipe-too-short", False)
+            self.assertEqual(events[-1]["event"], "retry")
+            self.assertIn("brief", events[-1]["message"])
+
+            with (
+                patch.object(ui, "list_enrolled", return_value=["right-index-finger"]),
+                patch.object(backend, "enroll_auth_cached", return_value=True),
+                patch.object(ui, "refresh_dms_fprint") as dms_refresh_mock,
+            ):
+                backend._on_enroll_status("enroll-completed", True)
+
+            dms_refresh_mock.assert_called_once()
+            self.assertTrue(marker.exists())
+            self.assertFalse(backend.enrolling)
+            self.assertFalse(backend.claimed)
+            self.assertEqual(events[-1]["event"], "enroll_completed")
+            self.assertEqual(events[-1]["enrolled"], ["right-index-finger"])
+
+    def test_qml_ui_contract(self):
+        qml = (HERE / "TouchIdSetup.qml").read_text(encoding="utf-8")
+        for needle in (
+            "WlrLayershell.namespace",
+            'case "authorizing":',
+            "STEP 1 OF 2 · CENTER OF FINGER",
+            "STEP 2 OF 2 · EDGES & TIP",
+            "Lift Your Finger",
+            "Hold Steady",
+            "ridgeCanvas",
+        ):
+            self.assertIn(needle, qml)
 
 
 if __name__ == "__main__":
