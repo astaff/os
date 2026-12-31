@@ -27,19 +27,19 @@ done
 mkdir -p "$OUT_ROOT"
 T_START="$(date +%s)"
 
-# 1. NixOS toplevel + Stage 2 boot.bin
+# 1. Scrubbed OEM NixOS toplevel + Stage 2 boot.bin (never reads local host.json)
 t0="$(date +%s)"
 cd "$SCRIPT_DIR"
 nix build \
   --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
   --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
   -o "$OUT_ROOT/result-toplevel" \
-  path:.#nixosConfigurations.j616c.config.system.build.toplevel
+  path:.#nixosConfigurations.oem.config.system.build.toplevel
 nix build \
   --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
   --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
   --no-link --print-out-paths \
-  path:.#packages.aarch64-linux.boot-bin | xargs -I{} install -m644 {} "$OUT_ROOT/boot.bin"
+  path:.#packages.aarch64-linux.oem-boot-bin | xargs -I{} install -m644 {} "$OUT_ROOT/boot.bin"
 T_BUILD=$(( $(date +%s) - t0 ))
 
 # 2. Rootfs image

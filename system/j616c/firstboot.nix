@@ -55,14 +55,24 @@ let
       fi
     fi
 
-    # 3. Locate ESP (prefer DT chosen/asahi,efi-system-partition, else FAT32/ESP on same disk)
+    # 3. Locate ESP (prefer DT chosen/{aurora,asahi},efi-system-partition, else FAT32/ESP on same disk)
     ESP_DEV=""
-    if [ -r /proc/device-tree/chosen/asahi,efi-system-partition ]; then
-      ESP_UUID="$(tr -d '\0\n' < /proc/device-tree/chosen/asahi,efi-system-partition | tr '[:upper:]' '[:lower:]')"
-      if [ -n "$ESP_UUID" ] && [ -b "/dev/disk/by-partuuid/$ESP_UUID" ]; then
-        ESP_DEV="/dev/disk/by-partuuid/$ESP_UUID"
+    for prop in /proc/device-tree/chosen/aurora,efi-system-partition /proc/device-tree/chosen/asahi,efi-system-partition; do
+      if [ -r "$prop" ]; then
+        ESP_UUID="$(tr -d '\0\n' < "$prop" | tr '[:upper:]' '[:lower:]')"
+        if [ -n "$ESP_UUID" ]; then
+          if [ -b "/dev/disk/by-partuuid/$ESP_UUID" ]; then
+            ESP_DEV="/dev/disk/by-partuuid/$ESP_UUID"
+            break
+          fi
+          PROBE_DEV="$(blkid -t PARTUUID="$ESP_UUID" -o device 2>/dev/null | head -n1 || true)"
+          if [ -n "$PROBE_DEV" ] && [ -b "$PROBE_DEV" ]; then
+            ESP_DEV="$PROBE_DEV"
+            break
+          fi
+        fi
       fi
-    fi
+    done
     if [ -z "$ESP_DEV" ] && [ -n "''${DISK:-}" ]; then
       for p in /dev/"$DISK"p*; do
         [ -b "$p" ] || continue
@@ -75,6 +85,8 @@ let
     fi
 
     if [ -n "$ESP_DEV" ] && [ -b "$ESP_DEV" ]; then
+      modprobe nls_iso8859_1 2>/dev/null || true
+      modprobe vfat 2>/dev/null || true
       MNT="/run/os-firstboot-esp"
       mkdir -p "$MNT"
       if mount -t vfat "$ESP_DEV" "$MNT"; then

@@ -22,7 +22,7 @@ in
     before = [ "greetd.service" "display-manager.service" ];
     conflicts = [ "getty@tty1.service" ];
     unitConfig.ConditionPathExists = "!/var/lib/os/.oobe-done";
-    path = with pkgs; [ coreutils openssl shadow nixos-rebuild nix git bash util-linux systemd kbd ];
+    path = with pkgs; [ coreutils openssl shadow nixos-rebuild nix git bash util-linux systemd kbd tailscale ];
     environment.TERM = "xterm-256color";
     serviceConfig = {
       Type = "oneshot";

@@ -369,6 +369,14 @@ pub fn apply_oobe(
     let user_home = std::path::PathBuf::from(format!("/home/{username}"));
     let _ = seed_user_home_from_os_template(Path::new("/etc/os"), &user_home);
 
+    // Grant Tailscale operator access immediately so tailscale-systray works on
+    // the new user's very first login before any `nixos-rebuild switch`.
+    let _ = Command::new("tailscale")
+        .args(["set", &format!("--operator={username}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
     let mut chp = Command::new("chpasswd")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())

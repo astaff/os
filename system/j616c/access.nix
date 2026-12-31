@@ -61,12 +61,6 @@
   };
   systemd.targets.hibernate.enable = false;
   systemd.targets.hybrid-sleep.enable = false;
-  systemd.services.m4max-no-blank = {
-    description = "m4-max: never blank the console";
-    wantedBy = [ "multi-user.target" ];
-    serviceConfig.Type = "oneshot";
-    script = "echo 0 > /sys/module/kernel/parameters/consoleblank || true";
-  };
 
   # ── Panel & keyboard backlight (apple-panel-bl, apple::kbd_backlight) ──────
   # niri's brightness keys run `brightnessctl` as the user; brightnessctl's udev

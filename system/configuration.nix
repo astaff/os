@@ -90,8 +90,9 @@ in
   # asynchronously (~1.7s after wake) as a new wiphy/ifindex (phy0 -> phy1 -> ...).
   # iwd handles the new wiphy and auto-connects on its own, while DMS caches the
   # pre-sleep iwd D-Bus object path until restarted. Wait for brcmfmac + iwd to
-  # register the new Station object and restart DMS only when the path changed.
-  systemd.services.m4max-dms-wifi-resume = lib.mkIf (!isOem) {
+  # register the new Station object and restart DMS for any active user session
+  # (works on both OEM OOBE accounts and Home Manager accounts) when the path changed.
+  systemd.services.m4max-dms-wifi-resume = {
     description = "m4-max: refresh DMS after S2R Wi-Fi wiphy reprobe";
     wantedBy = [ "suspend.target" ];
     after = [ "suspend.target" ];
@@ -129,21 +130,28 @@ in
         exit 0
       fi
 
-      uid=$(id -u ${lib.escapeShellArg host.user} 2>/dev/null) || exit 0
-      [ -d "/run/user/$uid" ] || exit 0
-      if runuser -u ${lib.escapeShellArg host.user} -- env \
-        XDG_RUNTIME_DIR="/run/user/$uid" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-        systemctl --user is-active --quiet dms.service; then
-        runuser -u ${lib.escapeShellArg host.user} -- env \
-          XDG_RUNTIME_DIR="/run/user/$uid" \
-          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-          systemctl --user restart dms.service
-      fi
+      for rdir in /run/user/[0-9]*; do
+        [ -S "$rdir/bus" ] || continue
+        uid=''${rdir##*/}
+        case "$uid" in
+          *[!0-9]*|"") continue ;;
+        esac
+        [ "$uid" -ge 1000 ] || continue
+        user=$(id -nu "$uid" 2>/dev/null) || continue
+        if runuser -u "$user" -- env \
+          XDG_RUNTIME_DIR="$rdir" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
+          systemctl --user is-active --quiet dms.service; then
+          runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="$rdir" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
+            systemctl --user restart dms.service || true
+        fi
+      done
     '';
   };
 
-  services.udev.extraRules = lib.mkIf (!isOem) ''
+  services.udev.extraRules = ''
     ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="m4max-dms-wifi-resume.service"
   '';
 

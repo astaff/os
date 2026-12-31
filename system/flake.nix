@@ -53,8 +53,6 @@
         else
           { }
       );
-      isOem = (host.user or "") == "" || (host.user or "") == "user";
-
       nativePkgs = import nixpkgs { system = "aarch64-linux"; };
       auroraSources = lib.importJSON (inputs.nixos-aurora + "/sources.json");
 
@@ -71,38 +69,50 @@
         OS_AUDIO_WIREPLUMBER_PATH = cfg.systemd.user.services.wireplumber.environment.XDG_DATA_DIRS;
       };
 
-      desktopSystem = lib.nixosSystem {
-        specialArgs = { inherit inputs host; };
-        modules = [
-          ./j616c
-          ./configuration.nix
-          ./desktop.nix
-          ./graphics.nix
-          ./mac-keys.nix
-          ./j616c/sep.nix
-          ./j616c/disp.nix
-          ./j616c/daily.nix
-          home-manager.nixosModules.home-manager
-          {
-            home-manager = {
-              useGlobalPkgs = true;
-              useUserPackages = true;
-              backupFileExtension = "hm-bak";
-              extraSpecialArgs = { inherit inputs host; };
-              users = lib.optionalAttrs (!isOem) {
-                ${host.user}.imports = [ ./home.nix ];
+      mkSystem = hostCfg:
+        let
+          oem = (hostCfg.user or "") == "" || (hostCfg.user or "") == "user";
+        in
+        lib.nixosSystem {
+          specialArgs = { inherit inputs; host = hostCfg; };
+          modules = [
+            ./j616c
+            ./configuration.nix
+            ./desktop.nix
+            ./graphics.nix
+            ./mac-keys.nix
+            ./j616c/sep.nix
+            ./j616c/disp.nix
+            ./j616c/daily.nix
+            home-manager.nixosModules.home-manager
+            {
+              home-manager = {
+                useGlobalPkgs = true;
+                useUserPackages = true;
+                backupFileExtension = "hm-bak";
+                extraSpecialArgs = { inherit inputs; host = hostCfg; };
+                users = lib.optionalAttrs (!oem) {
+                  ${hostCfg.user}.imports = [ ./home.nix ];
+                };
               };
-            };
-          }
-        ];
-      };
+            }
+          ];
+        };
+
+      desktopSystem = mkSystem host;
+      # Scrubbed OEM configuration for installer images (`build-image.sh` / `build-all.sh`),
+      # isolated from any local gitignored `system/host.json`.
+      oemSystem = mkSystem defaults;
     in
     {
-      # Always expose `j616c` alongside `${host.hostname}` so
-      # `nixos-rebuild switch --flake ~/os/system#j616c` works after OOBE renames the host.
+      # Always expose `j616c` (local host) and `oem` (scrubbed installer target) alongside
+      # `${host.hostname}` so `nixos-rebuild switch --flake ~/os/system#j616c` works after OOBE.
       nixosConfigurations =
-        { j616c = desktopSystem; }
-        // lib.optionalAttrs (host.hostname != "j616c") {
+        {
+          j616c = desktopSystem;
+          oem = oemSystem;
+        }
+        // lib.optionalAttrs (host.hostname != "j616c" && host.hostname != "oem") {
           ${host.hostname} = desktopSystem;
         };
 
@@ -110,6 +120,7 @@
 
       packages.aarch64-linux = {
         boot-bin = desktopSystem.config.system.build.bootBin;
+        oem-boot-bin = oemSystem.config.system.build.bootBin;
         os-audio = nativePkgs.callPackage ./audio/package.nix {
           inherit (inputs.nixos-aurora.packages.aarch64-linux) pipewire;
         };

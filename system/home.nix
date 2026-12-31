@@ -127,6 +127,9 @@ in
       keep-open = true;
       save-position-on-quit = true;
       ytdl-format = "bestvideo[height<=?2160]+bestaudio/best";
+    } // lib.optionalAttrs hasGpu {
+      gpu-api = "opengl";
+      gpu-context = "wayland";
     };
     bindings = {
       # Cmd+F / Cmd+W arrive as Ctrl+F / Ctrl+W

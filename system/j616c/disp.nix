@@ -27,7 +27,7 @@ in
     description = "Probe the external display connectors at full width";
     wantedBy = [ "display-manager.service" ];
     before = [ "display-manager.service" "greetd.service" ];
-    after = [ "systemd-udev-trigger.service" "systemd-udev-settle.service" ];
+    after = [ "systemd-udev-trigger.service" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = fullProbe;

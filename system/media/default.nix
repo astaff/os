@@ -29,12 +29,4 @@ lib.mkIf ((host.graphics or "aurora") == "aurora") {
     SUBSYSTEM=="video4linux", ATTR{name}=="avd", GROUP="video", MODE="0660"
     SUBSYSTEM=="media", ATTR{model}=="avd", GROUP="video", MODE="0660"
   '';
-  home-manager.users = lib.optionalAttrs ((host.user or "") != "" && (host.user or "") != "user") {
-    ${host.user}.programs.mpv.config = {
-      vo = lib.mkForce "gpu-next";
-      gpu-api = "opengl";
-      gpu-context = "wayland";
-      hwdec = lib.mkForce "vaapi-copy";
-    };
-  };
 }

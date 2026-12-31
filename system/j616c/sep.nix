@@ -24,7 +24,7 @@ in
   systemd.services.j616c-sep-sleep = lib.mkIf (!enabled) {
     description = "Apple SEP: read-only attach for T6041 deep sleep (apple_sep)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "local-fs.target" "systemd-udev-settle.service" ];
+    after = [ "local-fs.target" "systemd-udev-trigger.service" ];
     unitConfig.ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
     serviceConfig = {
       Type = "oneshot";
@@ -36,7 +36,7 @@ in
   systemd.services.j616c-sep = lib.mkIf enabled {
     description = "Apple SEP: trusted keys and Touch ID (aurora-sep-load)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "local-fs.target" "systemd-udev-settle.service" ];
+    after = [ "local-fs.target" "systemd-udev-trigger.service" ];
     path = [ pkgs.kmod pkgs.keyutils pkgs.gnugrep ];
     unitConfig = {
       RequiresMountsFor = "/var/lib";

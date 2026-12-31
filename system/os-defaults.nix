@@ -240,6 +240,32 @@ let
 
   ghosttyConfigFile = pkgs.writeText "ghostty-config" ghosttyConfigText;
 
+  hasGpu = (host.graphics or "aurora") == "aurora";
+  mpvConfigFile = pkgs.writeText "mpv.conf" (
+    ''
+      profile=high-quality
+      vo=${if hasGpu then "gpu-next" else "dmabuf-wayland,wlshm"}
+      hwdec=${if hasGpu then "vaapi-copy" else "no"}
+      video-sync=${if hasGpu then "display-resample" else "audio"}
+      interpolation=${if hasGpu then "yes" else "no"}
+      tscale=oversample
+      osc=no
+      osd-bar=no
+      border=no
+      keep-open=yes
+      save-position-on-quit=yes
+      ytdl-format=bestvideo[height<=?2160]+bestaudio/best
+    ''
+    + lib.optionalString hasGpu ''
+      gpu-api=opengl
+      gpu-context=wayland
+    ''
+  );
+  mpvInputFile = pkgs.writeText "mpv-input.conf" ''
+    Ctrl+f cycle fullscreen
+    Ctrl+w quit
+  '';
+
   dmsPlugins = {
     sysDash = mkDmsPlugin "sysDash" ./dms-plugins/sysDash;
   };
@@ -250,6 +276,7 @@ let
       "$out/.local/state/dms" \
       "$out/.config/niri/dms" \
       "$out/.config/ghostty/themes" \
+      "$out/.config/mpv" \
       "$out/Pictures/Wallpapers"
 
     cp ${dmsSettingsJson} "$out/.config/dms/settings.json"
@@ -267,6 +294,9 @@ let
     cp ${ghosttyConfigFile} "$out/.config/ghostty/config"
     cp ${./ghostty-storm} "$out/.config/ghostty/themes/tokyonight-storm"
     cp ${./LICENSE-tokyonight} "$out/.config/ghostty/LICENSE-tokyonight"
+
+    cp ${mpvConfigFile} "$out/.config/mpv/mpv.conf"
+    cp ${mpvInputFile} "$out/.config/mpv/input.conf"
 
     cp ${./AGENTS.md} "$out/AGENTS.md"
   '';

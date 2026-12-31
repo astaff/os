@@ -14,7 +14,7 @@
 #   ./system/build-image.sh [options]
 #
 # Options:
-#   --system <path>          NixOS system toplevel (default: /run/current-system or builds flake)
+#   --system <path>          NixOS system toplevel (default: builds scrubbed nixosConfigurations.oem)
 #   --out <dir>              Output directory (default: ./build/os-image)
 #   --with-sources           Stage ~/os workspace (AGENTS.md, README.md, real upstream git clones: linux/mesa/aura/llama.cpp)
 #   --sources-cache <dir>    Cache dir for upstream git clones (default: ./build/src-cache)
@@ -81,13 +81,8 @@ need_tools
 t0=$(date +%s)
 
 if [[ -z "$SYSTEM" ]]; then
-  if [[ -L /run/current-system ]]; then
-    SYSTEM=$(readlink -f /run/current-system)
-    log "using running system toplevel: $SYSTEM"
-  else
-    log "building NixOS system toplevel from $SCRIPT_DIR#nixosConfigurations.j616c"
-    SYSTEM=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#nixosConfigurations.j616c.config.system.build.toplevel")
-  fi
+  log "building scrubbed OEM NixOS system toplevel from $SCRIPT_DIR#nixosConfigurations.oem"
+  SYSTEM=$(nix build --no-link --print-out-paths "path:$SCRIPT_DIR#nixosConfigurations.oem.config.system.build.toplevel")
 else
   SYSTEM=$(readlink -f "$SYSTEM")
 fi
@@ -145,7 +140,15 @@ if fw_dir.exists():
         for fn in files:
             assert not fn.startswith(("brcmfmac4388", "brcmbt4388", "isp_2224", "mesacal-", "msrk-")), f"Proprietary Apple blob in store firmware: {fn}"
 
-# 4. AI stack assertions
+# 4. OEM scrubbing & AI stack assertions (never ship personal host.json users/hostname/localtime)
+assert not (system_dir / "etc/hostname").exists(), (
+    f"{system_dir} has a static etc/hostname! Build nixosConfigurations.oem, not a personal host.json closure."
+)
+assert not (system_dir / "etc/localtime").exists(), (
+    f"{system_dir} has a static etc/localtime! Build nixosConfigurations.oem so os-firstboot can set timezone."
+)
+hm_units = list((system_dir / "etc/systemd/system").glob("home-manager-*.service"))
+assert not hm_units, f"{system_dir} embeds personal Home Manager unit(s): {hm_units}"
 llama_srv = system_dir / "sw/bin/llama-server"
 assert llama_srv.exists(), f"missing {llama_srv}!"
 print("[build-image] verification gates PASSED")
@@ -178,6 +181,8 @@ ln -s /nix/var/nix/profiles/system/init "$ST/sbin/init"
 log "staging clean /etc/nixos flake copy"
 tar -C "$SCRIPT_DIR" \
   --exclude='./host.json' \
+  --exclude='./result*' \
+  --exclude='./.direnv' \
   --exclude='./j616c/firmware' \
   --exclude='./j616c/sep-firmware' \
   --exclude='audio-tuning' \
