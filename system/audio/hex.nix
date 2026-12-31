@@ -57,6 +57,11 @@ in
 
   systemd.user.services.hex = {
     description = "Hex local voice dictation";
+    path = [
+      pkgs.pipewire
+      pkgs.xdg-utils
+      "/run/current-system/sw"
+    ];
     after = [ "graphical-session.target" ];
     partOf = [ "graphical-session.target" ];
     wantedBy = [ "graphical-session.target" ];

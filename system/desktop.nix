@@ -175,6 +175,10 @@ in
 
   systemd.user.services.udiskie = {
     description = "Automount external USB and Thunderbolt drives";
+    path = [
+      pkgs.xdg-utils
+      "/run/current-system/sw"
+    ];
     after = [ "graphical-session.target" ];
     partOf = [ "graphical-session.target" ];
     wantedBy = [ "graphical-session.target" ];
