@@ -279,6 +279,70 @@ let
     Ctrl+w quit
   '';
 
+  piCompat = {
+    maxTokensField = "max_tokens";
+    requiresReasoningContentOnAssistantMessages = true;
+    supportsDeveloperRole = false;
+    supportsReasoningEffort = true;
+    supportsStore = false;
+    supportsStrictMode = false;
+    supportsUsageInStreaming = true;
+    thinkingFormat = "openai";
+  };
+
+  piModelsJson = pkgs.writeText "pi-models.json" (builtins.toJSON {
+    "$schema" = "https://pi.dev/schemas/models.schema.json";
+    providers = {
+      llamacpp = {
+        name = "Local AI (Qwen4-35B-A3B · M4 Max AGX3 :8080)";
+        api = "openai-completions";
+        apiKey = "local";
+        baseUrl = "http://127.0.0.1:8080/v1";
+        compat = piCompat;
+        models = [
+          {
+            id = "qwen4";
+            name = "Qwen4-35B-A3B (M4 Max AGX3 + Blood · MTP + Vision · 32K)";
+            reasoning = true;
+            input = [ "text" "image" ];
+            contextWindow = 32768;
+            maxTokens = 16384;
+            cost = {
+              input = 0;
+              output = 0;
+              cacheRead = 0;
+              cacheWrite = 0;
+            };
+            compat = piCompat;
+            samplingParams = {
+              temperature = 0.7;
+              top_p = 0.95;
+            };
+            thinkingLevelMap = {
+              minimal = "low";
+              low = "low";
+              medium = "high";
+              high = "high";
+              xhigh = "xhigh";
+              max = "xhigh";
+            };
+          }
+        ];
+      };
+    };
+  });
+
+  piSettingsJson = pkgs.writeText "pi-settings.json" (builtins.toJSON {
+    "$schema" = "https://pi.dev/schemas/settings.schema.json";
+    defaultProvider = "llamacpp";
+    defaultModel = "qwen4";
+    defaultThinkingLevel = "medium";
+    enabledModels = [ "llamacpp/qwen4" ];
+    modelThinkingLevels = {
+      "llamacpp/qwen4" = "medium";
+    };
+  });
+
   dmsPlugins = {
     sysDash = mkDmsPlugin "sysDash" ./dms-plugins/sysDash;
   };
@@ -290,6 +354,7 @@ let
       "$out/.config/niri/dms" \
       "$out/.config/ghostty/themes" \
       "$out/.config/mpv" \
+      "$out/.pi/agent" \
       "$out/Pictures/Wallpapers"
 
     cp ${dmsSettingsJson} "$out/.config/dms/settings.json"
@@ -311,6 +376,9 @@ let
     cp ${mpvConfigFile} "$out/.config/mpv/mpv.conf"
     cp ${mpvInputFile} "$out/.config/mpv/input.conf"
 
+    cp ${piModelsJson} "$out/.pi/agent/models.json"
+    cp ${piSettingsJson} "$out/.pi/agent/settings.json"
+
     cp ${./AGENTS.md} "$out/AGENTS.md"
   '';
 in
@@ -324,5 +392,7 @@ in
     ghosttyConfigText
     niriConfigText
     niriOutputsFile
-    osTemplateTree;
+    osTemplateTree
+    piModelsJson
+    piSettingsJson;
 }

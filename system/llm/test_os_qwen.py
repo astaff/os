@@ -319,6 +319,39 @@ class WebUiVerificationAndBackendTests(unittest.TestCase):
             self.assertEqual(events[-1]["event"], "close")
             self.assertFalse(b.running)
 
+    def test_terminal_chat_attaches_to_server_base_without_duplicate_model_load(self):
+        with (
+            patch.object(q, "server_healthy", return_value=True),
+            patch.object(q, "service") as mock_service,
+            patch.object(q.os, "execvp") as mock_exec,
+        ):
+            q.chat_terminal(standalone=False)
+            mock_service.assert_not_called()
+            mock_exec.assert_called_once_with(
+                "llama-cli", ["llama-cli", "--server-base", q.SERVER_URL]
+            )
+
+        # If server is stopped, chat_terminal starts os-qwen-server.service first, then attaches
+        calls = {"n": 0}
+
+        def become_healthy(**_kw):
+            calls["n"] += 1
+            return calls["n"] >= 2
+
+        with (
+            patch.object(q, "server_healthy", side_effect=become_healthy),
+            patch.object(q, "service") as mock_service,
+            patch.object(q, "query_unit_props", return_value={"ActiveState": "active", "MemoryCurrent": "0"}),
+            patch.object(q, "query_unit_journal", return_value=""),
+            patch.object(q.time, "sleep"),
+            patch.object(q.os, "execvp") as mock_exec,
+        ):
+            q.chat_terminal(standalone=False)
+            mock_service.assert_called_once_with("start", q.SERVER_UNIT)
+            mock_exec.assert_called_once_with(
+                "llama-cli", ["llama-cli", "--server-base", q.SERVER_URL]
+            )
+
 
 class RealCurlResumeTest(unittest.TestCase):
     def test_interrupted_transfer_resumes_at_exact_byte_offset(self):

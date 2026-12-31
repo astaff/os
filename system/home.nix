@@ -198,6 +198,87 @@ DMS_MIGRATE_PY
     fi
   '';
 
+  # Seed writable Pi coding-agent defaults pointing at Local AI (`os-qwen-server`,
+  # 127.0.0.1:8080/v1, model `qwen4`, 32K context) and retire legacy inkling/128K entries
+  # while preserving any custom providers or settings added by the user.
+  home.activation.seedPiDefaults = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    pi_dir="$HOME/.pi/agent"
+    mkdir -p "$pi_dir"
+    if [ ! -f "$pi_dir/models.json" ]; then
+      install -m 644 ${osDefaults.piModelsJson} "$pi_dir/models.json"
+    else
+      ${pkgs.python3}/bin/python3 -B - "$pi_dir/models.json" "${osDefaults.piModelsJson}" <<'PI_MODELS_PY'
+import json, pathlib, sys
+
+dst = pathlib.Path(sys.argv[1])
+seed = json.loads(pathlib.Path(sys.argv[2]).read_text())
+try:
+    data = json.loads(dst.read_text())
+except Exception:
+    sys.exit(0)
+
+providers = data.setdefault("providers", {})
+cur = providers.get("llamacpp")
+legacy_ids = {"qwen4-35b-a3b-q8", "inkling-2-mini"}
+cur_ids = {m.get("id") for m in (cur or {}).get("models", []) if isinstance(m, dict)}
+if cur is None or (cur.get("baseUrl") == "http://127.0.0.1:8080/v1" and cur_ids & legacy_ids):
+    providers["llamacpp"] = seed["providers"]["llamacpp"]
+    tmp = dst.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(dst)
+PI_MODELS_PY
+    fi
+
+    if [ ! -f "$pi_dir/settings.json" ]; then
+      install -m 644 ${osDefaults.piSettingsJson} "$pi_dir/settings.json"
+    else
+      ${pkgs.python3}/bin/python3 -B - "$pi_dir/settings.json" <<'PI_SETTINGS_PY'
+import json, pathlib, sys
+
+dst = pathlib.Path(sys.argv[1])
+try:
+    data = json.loads(dst.read_text())
+except Exception:
+    sys.exit(0)
+
+changed = False
+legacy_models = {"qwen4-35b-a3b-q8", "inkling-2-mini"}
+if data.get("defaultProvider") == "llamacpp" and data.get("defaultModel") in legacy_models:
+    data["defaultModel"] = "qwen4"
+    changed = True
+
+enabled = data.get("enabledModels")
+if isinstance(enabled, list):
+    new_enabled = []
+    for item in enabled:
+        if item in ("llamacpp/qwen4-35b-a3b-q8", "llama.cpp/qwen4-35b-a3b-q8"):
+            item = "llamacpp/qwen4"
+        elif item in ("llamacpp/inkling-2-mini", "llama.cpp/inkling-2-mini"):
+            continue
+        if item not in new_enabled:
+            new_enabled.append(item)
+    if new_enabled != enabled:
+        data["enabledModels"] = new_enabled or ["llamacpp/qwen4"]
+        changed = True
+
+levels = data.get("modelThinkingLevels")
+if isinstance(levels, dict):
+    lvl = levels.get("llamacpp/qwen4-35b-a3b-q8") or levels.get("llamacpp/qwen4") or data.get("defaultThinkingLevel", "medium")
+    stale_keys = [k for k in levels if any(old in k for old in legacy_models)]
+    if stale_keys:
+        for k in stale_keys:
+            levels.pop(k, None)
+        levels["llamacpp/qwen4"] = lvl
+        changed = True
+
+if changed:
+    tmp = dst.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(dst)
+PI_SETTINGS_PY
+    fi
+  '';
+
   programs.swaylock.enable = true; # lock (Cmd+Ctrl+Q)
 
   home.pointerCursor = {

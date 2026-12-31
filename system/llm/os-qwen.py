@@ -304,11 +304,10 @@ def describe_model(root: Path) -> dict:
     if is_ud:
         base_bytes = sum(n for _, n in UD_SHARDS)
         quant = "UD-Q4_K_XL"
-        ctx = 16384
     else:
         base_bytes = sum(n for _, n, _ in FILES[:3])
         quant = "Q8_0"
-        ctx = 32768
+    ctx = 32768
     extra_bytes = (FILES[3][1] if mmproj else 0) + (
         1070000000 if draft_q4 else (FILES[4][1] if draft_q8 else 0)
     )
@@ -869,7 +868,7 @@ def launch(root: Path, serve: bool = False) -> None:
     is_ud = ud_ready(root) and not (root / FILES[0][0]).is_file()
     model_file = root / (UD_SHARDS[0][0] if is_ud else FILES[0][0])
     kv_type = "f16" if is_ud else "q8_0"
-    ctx_size = "16384" if is_ud else "32768"
+    ctx_size = "32768"
     args = [
         bin_name,
         "--offline",
@@ -918,6 +917,62 @@ def launch(root: Path, serve: bool = False) -> None:
     if serve:
         args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1"]
     os.execvp(args[0], args)
+
+
+def pause_on_tty_error(msg: str) -> None:
+    print(f"\nLocal AI error: {msg}", file=sys.stderr, flush=True)
+    if sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close…")
+        except EOFError:
+            pass
+
+
+def chat_terminal(standalone: bool = False) -> None:
+    """Attach interactive llama-cli TUI to the shared os-qwen-server (zero extra GPU RAM)."""
+    root = installed()
+    if not root:
+        pause_on_tty_error("Qwen4 weights are not installed yet. Open Local AI to download them first.")
+        raise SystemExit(1)
+
+    if standalone:
+        launch(root, serve=False)
+        return
+
+    if not server_healthy(timeout=0.8):
+        model = describe_model(root)
+        t0 = time.monotonic()
+        try:
+            service("start", SERVER_UNIT)
+        except sp.CalledProcessError as exc:
+            pause_on_tty_error(f"Could not start {SERVER_UNIT} (exit {exc.returncode}).")
+            raise SystemExit(1)
+
+        while not server_healthy(timeout=0.8):
+            props = query_unit_props(SERVER_UNIT)
+            state = props.get("ActiveState", "inactive")
+            mem_bytes = parse_memory_current(props.get("MemoryCurrent", ""))
+            inv_id = props.get("InvocationID", "")
+            journal = query_unit_journal(SERVER_UNIT, inv_id)
+            if state == "failed":
+                tail = clean_log_line(journal.splitlines()[-1]) if journal.strip() else "server exited"
+                pause_on_tty_error(f"{SERVER_UNIT} failed: {tail}")
+                raise SystemExit(1)
+            if time.monotonic() - t0 > 120:
+                pause_on_tty_error(f"Timed out waiting for {SERVER_UNIT} on {SERVER_URL}.")
+                raise SystemExit(1)
+            _step, _prog, headline, _line = parse_startup_progress(
+                journal, mem_bytes, model["target_ram_bytes"], False, False
+            )
+            mem_str = f" · {format_gib(mem_bytes)}" if mem_bytes > 0 else ""
+            elapsed = time.monotonic() - t0
+            sys.stdout.write(f"\r\033[K✦ {headline}{mem_str} [{elapsed:.1f}s]")
+            sys.stdout.flush()
+            time.sleep(0.35)
+        sys.stdout.write("\r\033[K")
+        sys.stdout.flush()
+
+    os.execvp("llama-cli", ["llama-cli", "--server-base", SERVER_URL])
 
 
 def can_use_quickshell() -> bool:
@@ -1038,6 +1093,7 @@ def main() -> None:
     )
     parser.add_argument("--welcome", action="store_true", help="Internal backend welcome mode")
     parser.add_argument("--manage", action="store_true", help="Open control panel without auto-closing")
+    parser.add_argument("--standalone", action="store_true", help="Load weights directly in llama-cli instead of attaching to os-qwen-server")
     parser.add_argument("--models-dir", type=Path, help="Target models root directory (e.g. /var/lib/models)")
     parser.add_argument("--from-dir", type=Path, help="Optional verified local directory containing Qwen4 Q8 GGUFs")
     args = parser.parse_args()
@@ -1065,11 +1121,13 @@ def main() -> None:
         print("Restarting os-qwen-server.service…")
     elif args.action == "status":
         print_status()
-    elif args.action in ("chat", "serve"):
+    elif args.action == "chat":
+        chat_terminal(standalone=args.standalone)
+    elif args.action == "serve":
         root = installed()
         if not root:
             raise SystemExit("Qwen4 weights are not installed yet. Run 'os-qwen' to download.")
-        launch(root, serve=(args.action == "serve"))
+        launch(root, serve=True)
     else:
         try:
             desktop(
