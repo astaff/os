@@ -203,6 +203,8 @@ mkdir -p "$OUT_DIR"
 # Keep the POSIX metadata stage tree on local ext4 so `--out` works seamlessly
 # on external exFAT SSDs (which lack POSIX symlinks and permission bits).
 ST="$(mktemp -d "${TMPDIR:-/var/tmp}/os-image-stage.XXXXXX")"
+# mktemp -d creates 0700; rootfs / MUST be 0755 so non-root services (dbus-broker, greeter, users) can traverse /
+chmod 0755 "$ST"
 QWEN_STAGE=""
 QWEN_SRC=""
 cleanup_stage() {
@@ -423,6 +425,8 @@ e2fsck -fn "$OUT_DIR/os-rootfs.img" > "$OUT_DIR/e2fsck.txt" 2>&1 || { cat "$OUT_
   || die "system-1-link mismatch inside image"
 debugfs -R 'stat /sbin/init' "$OUT_DIR/os-rootfs.img" 2>/dev/null | grep -q 'Fast link dest: "/nix/var/nix/profiles/system/init"' \
   || die "/sbin/init mismatch inside image"
+debugfs -R 'stat /' "$OUT_DIR/os-rootfs.img" 2>/dev/null | grep -q 'Mode:[[:space:]]*0755' \
+  || die "root directory (/) mode is not 0755 inside image"
 
 RAW_SHA=$(sha256sum "$OUT_DIR/os-rootfs.img" | cut -d' ' -f1)
 

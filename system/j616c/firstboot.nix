@@ -22,6 +22,8 @@ let
 
     log() { echo "<6>os-firstboot: $*" > /dev/kmsg 2>/dev/null || true; echo "os-firstboot: $*"; }
 
+    # Ensure root directory is world-traversable (0755) for non-root services (dbus-broker, greeter, users)
+    chmod 0755 /
     mkdir -p /var/lib/os/firmware
 
     # Ensure wireless-regdb is linked into /var/lib/os/firmware
