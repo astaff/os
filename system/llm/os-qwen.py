@@ -72,6 +72,7 @@ ASKED = LOCAL / "asked"
 DOWNLOAD_UNIT = "os-qwen-download.service"
 SERVER_UNIT = "os-qwen-server.service"
 SERVER_URL = "http://127.0.0.1:8080"
+DEFAULT_CTX = int(os.environ.get("OS_QWEN_CTX", "131072"))
 
 RETRYABLE_CURL_CODES = {5, 6, 7, 16, 18, 22, 28, 35, 52, 55, 56, 92}
 _LOG_PREFIX_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+[IWE]\s+\S+\s+")
@@ -307,7 +308,7 @@ def describe_model(root: Path) -> dict:
     else:
         base_bytes = sum(n for _, n, _ in FILES[:3])
         quant = "Q8_0"
-    ctx = 32768
+    ctx = DEFAULT_CTX
     extra_bytes = (FILES[3][1] if mmproj else 0) + (
         1070000000 if draft_q4 else (FILES[4][1] if draft_q8 else 0)
     )
@@ -868,7 +869,7 @@ def launch(root: Path, serve: bool = False) -> None:
     is_ud = ud_ready(root) and not (root / FILES[0][0]).is_file()
     model_file = root / (UD_SHARDS[0][0] if is_ud else FILES[0][0])
     kv_type = "f16" if is_ud else "q8_0"
-    ctx_size = "32768"
+    ctx_size = str(DEFAULT_CTX)
     args = [
         bin_name,
         "--offline",

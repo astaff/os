@@ -302,11 +302,11 @@ let
         models = [
           {
             id = "qwen4";
-            name = "Qwen4-35B-A3B (M4 Max AGX3 + Blood · MTP + Vision · 32K)";
+            name = "Qwen4-35B-A3B (M4 Max AGX3 + Blood · MTP + Vision · 128K)";
             reasoning = true;
             input = [ "text" "image" ];
-            contextWindow = 32768;
-            maxTokens = 16384;
+            contextWindow = 131072;
+            maxTokens = 32768;
             cost = {
               input = 0;
               output = 0;
