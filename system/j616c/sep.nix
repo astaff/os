@@ -23,17 +23,18 @@ let
     path = ../touchid/setup.py;
     name = "os-touch-id-setup.py";
   };
-  setupQml = builtins.path {
-    path = ../touchid/TouchIdSetup.qml;
-    name = "TouchIdSetup.qml";
-  };
+  # Place TouchIdSetup.qml inside its own store directory so Quickshell's QML
+  # directory scanner only indexes 1 file instead of walking /nix/store.
+  setupQmlDir = pkgs.runCommand "os-touch-id-qml" { } ''
+    install -Dm644 ${../touchid/TouchIdSetup.qml} "$out/TouchIdSetup.qml"
+  '';
   checkGreetdPy = builtins.path {
     path = ../touchid/check-greetd.py;
     name = "check-greetd.py";
   };
   osTouchId = pkgs.writeShellScriptBin "os-touch-id" ''
     export PATH="${lib.makeBinPath [ pkgs.quickshell config.programs.dux-shell.package pkgs.polkit pkgs.systemd pkgs.fprintd pkgs.coreutils ]}:$PATH"
-    export OS_TOUCHID_QML="${setupQml}"
+    export OS_TOUCHID_QML="${setupQmlDir}/TouchIdSetup.qml"
     exec ${touchIdPy}/bin/python3 -I -B ${setupPy} ${lib.optionalString useSudo "--sudo-enabled"} "$@"
   '';
 

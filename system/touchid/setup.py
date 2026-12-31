@@ -330,6 +330,27 @@ class TouchIdBackend:
         # Give Wayland 70 ms to unmap our overlay before PolkitAuthModal opens and grabs focus.
         self.GLib.timeout_add(70, _spawn_pkcheck)
 
+    def claim_with_retry(self, attempts: int = 25, delay_s: float = 0.1) -> None:
+        """Claim the Touch ID device, waiting briefly if pam_fprintd from Polkit
+        is still completing its ~630 ms post-match SEP template persistence.
+        """
+        last_exc: Exception | None = None
+        for i in range(attempts):
+            try:
+                self.dev.Claim(self.user)
+                self.claimed = True
+                return
+            except self.dbus.DBusException as exc:
+                last_exc = exc
+                name = exc.get_dbus_name() or ""
+                msg = str(exc).lower()
+                if ("alreadyinuse" in name.lower() or "already in use" in msg or "in progress" in msg) and i + 1 < attempts:
+                    time.sleep(delay_s)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
     def begin_enroll(self, finger: str, replace: bool = False) -> None:
         if finger not in FINGER_LABELS:
             finger = FINGER_SLOTS[0][0]
@@ -339,12 +360,12 @@ class TouchIdBackend:
                 return
             self.release_all()
             try:
+                # fprintd requires Claim(user) BEFORE DeleteEnrolledFinger as well as EnrollStart.
+                self.claim_with_retry()
                 if replace:
                     enrolled_now = list_enrolled(self.dev, self.user)
                     if finger in enrolled_now:
                         self.dev.DeleteEnrolledFinger(finger)
-                self.dev.Claim(self.user)
-                self.claimed = True
                 total = max(1, self.get_int_prop("num-enroll-stages", 37))
                 self.total_stages = total
                 self.edge_start = max(1, int(round(total * 0.60)))
@@ -377,9 +398,13 @@ class TouchIdBackend:
                 return
             self.release_all()
             try:
+                # fprintd requires Claim(user) BEFORE DeleteEnrolledFinger(finger).
+                self.claim_with_retry()
                 self.dev.DeleteEnrolledFinger(finger)
+                self.release_all()
                 refresh_dms_fprint()
             except Exception as exc:
+                self.release_all()
                 self.emit({"event": "error", "message": self._clean_dbus_err(exc)})
             self.send_overview(start_verify=True)
 

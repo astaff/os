@@ -217,6 +217,65 @@ class BackendStateMachineTests(unittest.TestCase):
             self.assertEqual(events[-1]["event"], "enroll_completed")
             self.assertEqual(events[-1]["enrolled"], ["right-index-finger"])
 
+    def test_redo_and_remove_claim_before_delete_and_retry_busy_sensor(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "offered"
+            backend, events, _glib = self._make_backend(marker)
+            call_order: list[str] = []
+
+            busy_err = backend.dbus.DBusException("Device already in use by another user")
+            busy_err.get_dbus_name = lambda: "net.reactivated.Fprint.Error.AlreadyInUse"
+
+            dev = MagicMock()
+            claim_attempts = {"n": 0}
+
+            def _claim(user: str) -> None:
+                claim_attempts["n"] += 1
+                if claim_attempts["n"] == 1:
+                    raise busy_err
+                call_order.append(f"Claim:{user}")
+
+            dev.Claim.side_effect = _claim
+            dev.DeleteEnrolledFinger.side_effect = lambda f: call_order.append(f"Delete:{f}")
+            dev.EnrollStart.side_effect = lambda f: call_order.append(f"EnrollStart:{f}")
+            dev.Release.side_effect = lambda: call_order.append("Release")
+
+            props = MagicMock()
+            props.Get.side_effect = lambda _iface, key: 37 if key == "num-enroll-stages" else False
+            backend.dev_path = "/dev0"
+            backend.dev = dev
+            backend.props = props
+
+            with (
+                patch.object(backend, "enroll_auth_cached", return_value=True),
+                patch.object(backend, "connect_device", return_value=True),
+                patch.object(ui, "list_enrolled", return_value=["right-index-finger"]),
+                patch.object(ui, "refresh_dms_fprint") as refresh_mock,
+                patch.object(ui.time, "sleep"),
+            ):
+                # 1. Test Remove (delete_finger): must retry AlreadyInUse, Claim BEFORE Delete, then Release
+                backend.delete_finger("right-index-finger")
+                self.assertEqual(
+                    call_order[:3],
+                    [f"Claim:{backend.user}", "Delete:right-index-finger", "Release"],
+                )
+                refresh_mock.assert_called_once()
+
+                # 2. Test Redo (begin_enroll with replace=True): must Claim BEFORE Delete AND EnrollStart
+                call_order.clear()
+                backend.release_all()
+                call_order.clear()
+                backend.begin_enroll("right-index-finger", replace=True)
+                self.assertEqual(
+                    call_order,
+                    [
+                        f"Claim:{backend.user}",
+                        "Delete:right-index-finger",
+                        "EnrollStart:right-index-finger",
+                    ],
+                )
+                self.assertEqual(events[-1]["event"], "enroll_started")
+
     def test_qml_ui_contract(self):
         qml = (HERE / "TouchIdSetup.qml").read_text(encoding="utf-8")
         for needle in (

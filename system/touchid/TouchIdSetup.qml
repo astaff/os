@@ -686,7 +686,10 @@ ShellRoot {
                                                 anchors.fill: parent
                                                 hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
-                                                onClicked: root.sendCmd({ cmd: "delete", finger: slotRow.modelData.id })
+                                                onClicked: {
+                                                    root.errorBanner = "";
+                                                    root.sendCmd({ cmd: "delete", finger: slotRow.modelData.id });
+                                                }
                                             }
                                         }
                                     }
