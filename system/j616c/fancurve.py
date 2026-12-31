@@ -25,6 +25,9 @@ CURVE_COOLDOWN_S = 90.0
 ATTR_WAIT = 90.0
 LEASE_REFRESH_MAX_S = 45.0
 LEASE_PARAM_PATH = '/sys/module/macsmc_hwmon/parameters/fan_lease_s'
+RAMP_DOWN_RPM_PER_S = 150.0
+READBACK_SETTLE_S = 3.0
+AUTO_SETTLE_S = 2.0
 TARGET_DRIFT_RPM = 150
 DESYNC_SAMPLES = 3
 RESYNC_COOLDOWN_S = 30.0
@@ -83,6 +86,15 @@ def curve_target(temp, fan_min, fan_max, manual):
         return 0
     frac = min(1.0, max(0.0, (temp - CURVE_ON_C) / (CURVE_MAX_C - CURVE_ON_C)))
     return max(fan_min, min(fan_max, int(round((fan_min + (fan_max - fan_min) * frac) / 50.0) * 50)))
+
+
+def smooth_downward_target(raw_want, cur_target, elapsed_s, fan_min):
+    """Follow upward demand immediately; decay downward at RAMP_DOWN_RPM_PER_S."""
+    if raw_want <= 0 or cur_target <= 0 or raw_want >= cur_target:
+        return raw_want
+    allowed_drop = RAMP_DOWN_RPM_PER_S * max(0.0, elapsed_s)
+    floor = max(fan_min, int(round((cur_target - allowed_drop) / 50.0) * 50))
+    return max(raw_want, floor)
 
 
 def desired_targets(temp, mono_now, minima, maxima, current, ctx):
@@ -192,6 +204,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
 
     current = {label: 0 for label in fans}
     last_write = {label: 0.0 for label in fans}
+    last_change = {label: 0.0 for label in fans}
+    last_auto = 0.0
     desync_streak = 0
     last_resync = None
     resync_count = 0
@@ -214,17 +228,32 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
             wants = desired_targets(temp, mono_now, minima, maxima, current, ctx)
             for label, fan in fans.items():
                 manual = current[label] > 0
-                want = wants[label]
+                want = smooth_downward_target(
+                    wants[label],
+                    current[label],
+                    mono_now - last_change[label],
+                    minima[label],
+                )
                 if want == 0 and manual:
                     res = write_target(fan, 0)
                     current[label] = 0
                     last_write[label] = 0.0
+                    last_change[label] = mono_now
+                    last_auto = mono_now
                     state['curve_writes'].append([now, label, 0, res])
                 elif want > 0:
+                    if (
+                        not manual
+                        and last_auto > 0.0
+                        and (mono_now - last_auto) < AUTO_SETTLE_S
+                        and temp is not None
+                        and temp < CURVE_URGENT_C
+                    ):
+                        continue
                     change_due = (
                         not manual
                         or abs(want - current[label]) >= CURVE_STEP
-                        or (want == minima[label] and current[label] != minima[label] and temp is not None and temp < CURVE_OFF_C)
+                        or (want == minima[label] and current[label] != minima[label])
                         or (want == maxima[label] and current[label] != maxima[label])
                     )
                     refresh_due = manual and (mono_now - last_write[label]) >= refresh_s
@@ -232,6 +261,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                         target_val = want if change_due else current[label]
                         res = write_target(fan, target_val)
                         if res == 'ok':
+                            if target_val != current[label]:
+                                last_change[label] = mono_now
                             current[label] = target_val
                             last_write[label] = mono_now
                         if change_due or res != 'ok':
@@ -239,11 +270,12 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 del state['curve_writes'][:-120]
 
             # Detect silent SMC override / lost manual lock (e.g. after a failed
-            # kernel relock or suspend/resume) when actual target drops below our
-            # requested target (ignoring upward SMC floor clamps) and force a reset.
+            # kernel relock or suspend/resume) once SMC readback has had
+            # READBACK_SETTLE_S to latch our last target change.
             actual_targets = {label: read_attr(f, 'target') for label, f in fans.items()}
             drifted = any(
                 current[label] > 0
+                and (mono_now - last_change[label]) >= READBACK_SETTLE_S
                 and actual_targets[label] is not None
                 and actual_targets[label] < current[label] - TARGET_DRIFT_RPM
                 for label in fans
@@ -260,6 +292,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                     res = write_target(fan, 0)
                     current[label] = 0
                     last_write[label] = 0.0
+                    last_change[label] = mono_now
+                    last_auto = mono_now
                     state['curve_writes'].append([now, label, 0, 'resync:' + res])
                 del state['curve_writes'][:-120]
                 ctx['hot_streak'] = CURVE_ENTER_SAMPLES
