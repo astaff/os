@@ -63,6 +63,7 @@ if [[ "$(uname -s)" != "Linux" ]]; then
 fi
 
 command -v mkfs.hfsplus >/dev/null 2>&1 || { echo "error: mkfs.hfsplus not found (use: nix shell nixpkgs#hfsprogs)" >&2; exit 1; }
+FSCK_HFSPLUS=$(type -P fsck.hfsplus) || { echo "error: fsck.hfsplus not found" >&2; exit 1; }
 command -v sha512sum >/dev/null 2>&1 || { echo "error: sha512sum not found" >&2; exit 1; }
 command -v unzip >/dev/null 2>&1 || { echo "error: unzip not found (use: nix shell nixpkgs#unzip)" >&2; exit 1; }
 
@@ -83,11 +84,15 @@ MNT_DIR="$WORK_DIR/mnt"
 STAGE_DIR="$WORK_DIR/stage"
 BUNDLE_STAGE="$STAGE_DIR/.bundle"
 PARTIAL=""
+CHECK_DEV=""
 
 cleanup() {
     set +e
     if mountpoint -q "$MNT_DIR" 2>/dev/null; then
         "${PRIV[@]}" umount "$MNT_DIR" || { echo "Still mounted at $MNT_DIR" >&2; return 1; }
+    fi
+    if [[ -n "$CHECK_DEV" ]]; then
+        "${PRIV[@]}" losetup -d "$CHECK_DEV" || { echo "Still attached at $CHECK_DEV" >&2; return 1; }
     fi
     if [[ -n "$PARTIAL" ]]; then rm -f "$PARTIAL"; fi
     rm -rf "$WORK_DIR"
@@ -153,16 +158,20 @@ PARTIAL="$(mktemp "$OUT_DIR/.$DMG_NAME.XXXXXX")"
 truncate -s "${IMG_MIB}M" "$PARTIAL"
 mkfs.hfsplus -v "NixOS on MacBook Pro M4" "$PARTIAL" >/dev/null
 
-# util-linux owns the loop device and detaches it on umount. Only the
-# filesystem operations need privileges. Cargo and signing run as the user.
+# mount owns the writable loop device and detaches it on umount.
 "${PRIV[@]}" mount -t hfsplus -o loop,rw,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
 "${PRIV[@]}" cp -R --preserve=mode,timestamps "$STAGE_DIR/." "$MNT_DIR/"
 "${PRIV[@]}" umount "$MNT_DIR"
-fsck.hfsplus -n "$PARTIAL"
-"${PRIV[@]}" mount -t hfsplus -o loop,ro,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
+# Linux fsck.hfsplus needs block-device ioctls. Keep the same read-only
+# mapping for the unmounted check and the subsequent mounted readback.
+CHECK_DEV=$("${PRIV[@]}" losetup --find --show --read-only "$PARTIAL")
+"${PRIV[@]}" "$FSCK_HFSPLUS" -n "$CHECK_DEV"
+"${PRIV[@]}" mount -t hfsplus -o ro,nosuid,nodev,noexec "$CHECK_DEV" "$MNT_DIR"
 "$OS_INSTALL_BIN" --verify-manifest "$MNT_DIR/.bundle"
 diff -qr "$STAGE_DIR/Install OS.app" "$MNT_DIR/Install OS.app"
 "${PRIV[@]}" umount "$MNT_DIR"
+"${PRIV[@]}" losetup -d "$CHECK_DEV"
+CHECK_DEV=""
 mv -T --no-clobber "$PARTIAL" "$DMG_PATH"
 [[ ! -e "$PARTIAL" ]] || { echo "output already exists: $DMG_PATH" >&2; exit 1; }
 PARTIAL=""
