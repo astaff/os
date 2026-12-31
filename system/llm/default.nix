@@ -202,7 +202,7 @@ in
           };
         };
         os-qwen-download = {
-          description = "Resumable background Qwen4-35B-A3B-Q8_0 downloader";
+          description = "Resumable background Qwen4-35B-A3B-UD-Q4_K_XL downloader";
           serviceConfig = {
             Type = "simple";
             ExecStart = "${osQwen}/bin/os-qwen worker";
@@ -213,7 +213,7 @@ in
           };
         };
         os-qwen-server = {
-          description = "Local Qwen4-35B-A3B-Q8_0 Server (127.0.0.1:8080, ggml-agx)";
+          description = "Local Qwen4-35B-A3B-UD-Q4_K_XL Server (127.0.0.1:8080, ggml-agx)";
           environment.GOMP_SPINCOUNT = "0";
           serviceConfig = {
             Type = "simple";

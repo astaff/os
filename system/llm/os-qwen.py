@@ -1,4 +1,4 @@
-"""Local AI (Qwen4-35B-A3B) consent downloader, offline staging, and Quickshell launcher."""
+"""Local AI (Qwen4-35B-A3B-UD-Q4_K_XL) consent downloader, offline staging, and Quickshell launcher."""
 from __future__ import annotations
 
 import argparse
@@ -18,25 +18,25 @@ import urllib.error
 import urllib.request
 
 BASE = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/"
+UNSLOTH_UD_BASE = (
+    "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+    "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-Q4_K_XL/"
+)
 PROFILE = "qwen4-35b-a3b"
 
-# Exact LFS byte counts and accepted SHA-256 digests (MTP accepts both the
-# current Hugging Face LFS revision and the verified Dec-2026 local release).
+# Primary release profile: Qwen4-35B-A3B-UD-Q4_K_XL + mmproj-Q8_0 + mtp-Q4_0 (38.3 GB total).
+# Exercised and benchmarked with agx-blood mixed Q4_K/Q5_K/Q6_K AGX3 GPU kernels (~110-117 tok/s,
+# 128K f16 KV cache in ~35 GiB unified memory).
 FILES: list[tuple[str, int, tuple[str, ...]]] = [
     (
-        "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
-        10948032,
-        ("b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",),
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        25096552544,
+        ("a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce",),
     ),
     (
-        "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
-        42619392576,
-        ("3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7",),
-    ),
-    (
-        "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
-        6373625248,
-        ("1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d",),
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        11520258240,
+        ("419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",),
     ),
     (
         "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
@@ -44,14 +44,23 @@ FILES: list[tuple[str, int, tuple[str, ...]]] = [
         ("a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491",),
     ),
     (
-        "mtp-Qwen4-35B-A3B-Q8_0.gguf",
-        2006806176,
-        (
-            "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
-            "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
-        ),
+        "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+        1087188640,
+        ("a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57",),
     ),
 ]
+FILE_URLS: dict[str, str] = {
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": UNSLOTH_UD_BASE
+    + "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": UNSLOTH_UD_BASE
+    + "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+}
+# Also accept the verified local agx-blood Q4_0 MTP build when staging from local storage.
+ALT_VARIANTS: dict[str, tuple[tuple[int, str], ...]] = {
+    "mtp-Qwen4-35B-A3B-Q4_0.gguf": (
+        (1069870752, "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"),
+    ),
+}
 TOTAL = sum(n for _, n, _ in FILES)
 GB = 10**9
 GIB = 1024**3
@@ -61,11 +70,17 @@ DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share
 LOCAL = Path(os.environ.get("OS_QWEN_LOCAL_DIR", str(DATA_HOME / "os-qwen" / PROFILE)))
 EXTRA_DIRS: list[Path] = [
     Path("/var/lib/models/qwen4-35b-a3b-ud"),
+    Path("/var/lib/models/qwen4-35b-a3b-q8"),
     Path.home() / "models",
 ]
 UD_SHARDS = (
     ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 25096552544),
     ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11520258240),
+)
+Q8_SHARDS = (
+    ("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", 10948032),
+    ("Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", 42619392576),
+    ("Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", 6373625248),
 )
 CONSENT = LOCAL / "requested"
 ASKED = LOCAL / "asked"
@@ -85,9 +100,23 @@ def size(p: Path) -> int:
         return 0
 
 
+def accepted_sizes(name: str, count: int) -> set[int]:
+    sizes = {count}
+    for alt_sz, _ in ALT_VARIANTS.get(name, ()):
+        sizes.add(alt_sz)
+    return sizes
+
+
+def file_url(name: str) -> str:
+    if BASE.startswith("http://127.0.0.1"):
+        return BASE + name
+    return FILE_URLS.get(name, BASE + name)
+
+
 def ready(root: Path) -> bool:
     return (root / "verified").is_file() and all(
-        (root / f).is_file() and size(root / f) == n for f, n, _ in FILES
+        (root / f).is_file() and size(root / f) in accepted_sizes(f, n)
+        for f, n, _ in FILES
     )
 
 
@@ -95,11 +124,15 @@ def ud_ready(root: Path) -> bool:
     return all((root / f).is_file() and size(root / f) == n for f, n in UD_SHARDS)
 
 
+def q8_ready(root: Path) -> bool:
+    return all((root / f).is_file() and size(root / f) == n for f, n in Q8_SHARDS)
+
+
 def installed() -> Path | None:
     for r in (SHARED, LOCAL):
         if ready(r):
             return r
-    return next((r for r in EXTRA_DIRS if ud_ready(r)), None)
+    return next((r for r in EXTRA_DIRS if ud_ready(r) or q8_ready(r)), None)
 
 
 def progress(root: Path) -> int:
@@ -124,11 +157,21 @@ def free_check(root: Path) -> None:
 
 
 def valid(p: Path, count: int, digests: tuple[str, ...]) -> bool:
-    if not p.is_file() or size(p) != count:
+    if not p.is_file():
+        return False
+    actual = size(p)
+    allowed: list[tuple[int, tuple[str, ...]]] = [(count, digests)]
+    for alt_sz, alt_sha in ALT_VARIANTS.get(p.name, ()):
+        allowed.append((alt_sz, (alt_sha,)))
+    matching_digests: set[str] = set()
+    for exp_sz, exp_digests in allowed:
+        if actual == exp_sz:
+            matching_digests.update(exp_digests)
+    if not matching_digests:
         return False
     with p.open("rb") as stream:
         got = hashlib.file_digest(stream, "sha256").hexdigest()
-    return got in digests
+    return got in matching_digests
 
 
 def verify_dir(src: Path) -> None:
@@ -190,7 +233,7 @@ def fetch(root: Path, background: bool = False, from_dir: Path | None = None) ->
                     "--show-error",
                     "--write-out",
                     "%{http_code}",
-                    BASE + name,
+                    file_url(name),
                 ]
                 reply = sp.run(cmd, stdout=sp.PIPE, text=True)
                 code = reply.returncode
@@ -298,19 +341,19 @@ def webui_ready(url: str | None = None, timeout: float = 1.5) -> tuple[bool, str
 
 
 def describe_model(root: Path) -> dict:
-    is_ud = ud_ready(root) and not (root / FILES[0][0]).is_file()
-    mmproj = (root / FILES[3][0]).is_file()
+    is_q8 = q8_ready(root) and not ud_ready(root)
+    mmproj = (root / "mmproj-Qwen4-35B-A3B-Q8_0.gguf").is_file()
     draft_q4 = (root / "mtp-Qwen4-35B-A3B-Q4_0.gguf").is_file()
-    draft_q8 = (root / FILES[4][0]).is_file()
-    if is_ud:
+    draft_q8 = (root / "mtp-Qwen4-35B-A3B-Q8_0.gguf").is_file()
+    if is_q8:
+        base_bytes = sum(n for _, n in Q8_SHARDS)
+        quant = "Q8_0"
+    else:
         base_bytes = sum(n for _, n in UD_SHARDS)
         quant = "UD-Q4_K_XL"
-    else:
-        base_bytes = sum(n for _, n, _ in FILES[:3])
-        quant = "Q8_0"
     ctx = DEFAULT_CTX
-    extra_bytes = (FILES[3][1] if mmproj else 0) + (
-        1070000000 if draft_q4 else (FILES[4][1] if draft_q8 else 0)
+    extra_bytes = (614194208 if mmproj else 0) + (
+        1087188640 if draft_q4 else (2006806176 if draft_q8 else 0)
     )
     total_bytes = base_bytes + extra_bytes
     return {
@@ -318,10 +361,10 @@ def describe_model(root: Path) -> dict:
         "quant": quant,
         "path": str(root),
         "weights_gb": round(total_bytes / GB, 1),
-        "target_ram_bytes": int(total_bytes * 1.08),
+        "target_ram_bytes": int(total_bytes * 0.96),
         "ctx": ctx,
         "has_vision": mmproj,
-        "has_mtp": draft_q4 or draft_q8 or is_ud,
+        "has_mtp": draft_q4 or draft_q8 or not is_q8,
     }
 
 
@@ -505,7 +548,7 @@ def active_download_shard(root: Path) -> str:
     for idx, (name, count, _digests) in enumerate(FILES, start=1):
         final = root / name
         part = root / (name + ".part")
-        if final.is_file() and size(final) == count:
+        if final.is_file() and size(final) in accepted_sizes(name, count):
             continue
         cur = max(size(final), size(part))
         return f"Shard {idx}/{len(FILES)} · {name} ({cur / GB:.2f} / {count / GB:.2f} GB)"
@@ -866,9 +909,9 @@ class LocalAiBackend:
 
 def launch(root: Path, serve: bool = False) -> None:
     bin_name = "llama-server" if serve else "llama-cli"
-    is_ud = ud_ready(root) and not (root / FILES[0][0]).is_file()
-    model_file = root / (UD_SHARDS[0][0] if is_ud else FILES[0][0])
-    kv_type = "f16" if is_ud else "q8_0"
+    is_q8 = q8_ready(root) and not ud_ready(root)
+    model_file = root / (Q8_SHARDS[0][0] if is_q8 else UD_SHARDS[0][0])
+    kv_type = "q8_0" if is_q8 else "f16"
     ctx_size = str(DEFAULT_CTX)
     args = [
         bin_name,
@@ -905,15 +948,15 @@ def launch(root: Path, serve: bool = False) -> None:
         "low",
         "--jinja",
     ]
-    mmproj = root / FILES[3][0]
+    mmproj = root / "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
     if mmproj.is_file():
         args += ["--mmproj", str(mmproj)]
     draft_q4 = root / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
-    draft_q8 = root / FILES[4][0]
+    draft_q8 = root / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
     draft = draft_q4 if draft_q4.is_file() else (draft_q8 if draft_q8.is_file() else None)
     if draft is not None:
         args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
-    elif is_ud:
+    elif not is_q8:
         args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
     if serve:
         args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1"]
@@ -1096,7 +1139,7 @@ def main() -> None:
     parser.add_argument("--manage", action="store_true", help="Open control panel without auto-closing")
     parser.add_argument("--standalone", action="store_true", help="Load weights directly in llama-cli instead of attaching to os-qwen-server")
     parser.add_argument("--models-dir", type=Path, help="Target models root directory (e.g. /var/lib/models)")
-    parser.add_argument("--from-dir", type=Path, help="Optional verified local directory containing Qwen4 Q8 GGUFs")
+    parser.add_argument("--from-dir", type=Path, help="Optional verified local directory containing Qwen4 UD-Q4_K_XL GGUFs")
     args = parser.parse_args()
 
     if args.action == "files":

@@ -37,10 +37,10 @@ ShellRoot {
 
     // Model & storage metadata
     property string modelTitle: "Qwen4-35B-A3B"
-    property string modelQuant: "Q8_0"
+    property string modelQuant: "UD-Q4_K_XL"
     property string modelPath: ""
-    property real weightsGb: 51.6
-    property int ctxTokens: 32768
+    property real weightsGb: 38.3
+    property int ctxTokens: 131072
     property bool hasVision: true
     property bool hasMtp: true
 
@@ -59,8 +59,8 @@ ShellRoot {
 
     // Download telemetry
     property real dlDoneGb: 0.0
-    property real dlTotalGb: 51.6
-    property real dlRemainingGb: 51.6
+    property real dlTotalGb: 38.3
+    property real dlRemainingGb: 38.3
     property real dlFreeGb: 0.0
     property bool dlSpaceOk: true
     property bool dlActive: false

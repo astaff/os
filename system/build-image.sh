@@ -19,8 +19,8 @@
 #   --with-sources           Stage ~/os workspace (AGENTS.md, README.md, real upstream git clones: linux/mesa/aura/llama.cpp)
 #   --sources-cache <dir>    Cache dir for upstream git clones (default: ./build/src-cache)
 #   --with-offline-sources   Pin devShell + offline-sources in /nix/store (implies --with-sources)
-#   --with-qwen4             Pre-bake verified 51.6 GB Qwen4-35B-A3B-Q8_0 weights into /var/lib/models/qwen4-35b-a3b
-#   --qwen4-dir <dir>        Local directory containing Qwen4-35B-A3B-Q8_0 GGUFs (implies --with-qwen4)
+#   --with-qwen4             Pre-bake verified 38.3 GB Qwen4-35B-A3B-UD-Q4_K_XL weights into /var/lib/models/qwen4-35b-a3b
+#   --qwen4-dir <dir>        Local directory containing Qwen4-35B-A3B-UD-Q4_K_XL GGUFs (implies --with-qwen4)
 #   --keep-raw               Keep uncompressed os-rootfs.img alongside os-rootfs.img.zst
 #   --stage1 <path>          Verify stage-1 bootloader (aura.bin / m1n1.macho)
 #   --boot-bin <path>        Verify stage-2 boot.bin
@@ -335,7 +335,7 @@ CLONE_PY
 fi
 
 if [[ "$WITH_QWEN4" == "1" && "$DRY_RUN" != "1" ]]; then
-  log "verifying Qwen4-35B-A3B-Q8_0 weights for /var/lib/models/qwen4-35b-a3b"
+  log "verifying Qwen4-35B-A3B-UD-Q4_K_XL weights for /var/lib/models/qwen4-35b-a3b"
   mkdir -p "$ST/var/lib/models/qwen4-35b-a3b"
   : > "$ST/var/lib/models/qwen4-35b-a3b/verified"
   chmod 755 "$ST/var/lib/models" "$ST/var/lib/models/qwen4-35b-a3b"
@@ -454,7 +454,7 @@ meta = {
   "build_seconds": $SECS,
 }
 if with_qwen:
-    meta["weights_model"] = "qwen4-35b-a3b-q8"
+    meta["weights_model"] = "qwen4-35b-a3b-ud-q4_k_xl"
 json.dump(meta, open(sys.argv[1], "w"), indent=2)
 open(sys.argv[1], "a").write("\n")
 PY
