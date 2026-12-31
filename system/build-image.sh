@@ -179,11 +179,13 @@ for launcher, qml_name in (("os-qwen", "LocalAi.qml"), ("os-touch-id", "TouchIdS
 llama_srv = system_dir / "sw/bin/llama-server"
 llama_srv_real = llama_srv.resolve()
 llama_pkg = llama_srv_real.parent.parent
-# Resolve wrapped .llama-server-wrapped binary and assert embedded Llama Chat UI assets exist
+# Assert embedded Llama Chat UI assets exist in libllama-server-impl.so (or monolithic binary)
+srv_impl_so = llama_pkg / "lib/libllama-server-impl.so"
 wrapped_srv = llama_pkg / "bin/.llama-server-wrapped"
-srv_bin_bytes = (wrapped_srv if wrapped_srv.is_file() else llama_srv_real).read_bytes()
+srv_ui_target = srv_impl_so if srv_impl_so.is_file() else (wrapped_srv if wrapped_srv.is_file() else llama_srv_real)
+srv_bin_bytes = srv_ui_target.read_bytes()
 assert b"manifest.webmanifest" in srv_bin_bytes and b"index.html" in srv_bin_bytes, (
-    f"{llama_srv} is missing embedded Llama Chat Web UI assets (GET / would return 404)!"
+    f"{srv_ui_target} is missing embedded Llama Chat Web UI assets (GET / would return 404)!"
 )
 agx_policy_so = llama_pkg / "lib/libagx_policy.so"
 assert agx_policy_so.is_file(), f"missing agx-blood policy library {agx_policy_so}!"
