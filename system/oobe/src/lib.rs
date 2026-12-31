@@ -557,8 +557,8 @@ mod tests {
 
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(etc_os.join(".config/ghostty")).unwrap();
-        fs::create_dir_all(etc_os.join(".config/DankMaterialShell")).unwrap();
-        fs::create_dir_all(etc_os.join(".local/state/DankMaterialShell")).unwrap();
+        fs::create_dir_all(etc_os.join(".config/dms")).unwrap();
+        fs::create_dir_all(etc_os.join(".local/state/dms")).unwrap();
 
         let store_cfg = store.join("ghostty-config");
         fs::write(&store_cfg, "theme = tokyonight-storm\n").unwrap();
@@ -572,13 +572,13 @@ mod tests {
         fs::copy(&store_cfg, etc_os.join(".config/ghostty/config")).unwrap();
 
         fs::write(
-            etc_os.join(".config/DankMaterialShell/settings.json"),
-            r#"{"customThemeFile":"/nix/store/fake-theme/theme.json"}"#,
+            etc_os.join(".config/dms/settings.json"),
+            r#"{"customThemeFile":"/etc/os/.config/dms/themes/tokyoNightStorm/theme.json"}"#,
         )
         .unwrap();
         fs::write(
-            etc_os.join(".local/state/DankMaterialShell/session.json"),
-            r#"{"wallpaperPath":"/nix/store/fake-wallpaper/art002e009288orig.jpg"}"#,
+            etc_os.join(".local/state/dms/session.json"),
+            r#"{"wallpaperPath":"/etc/os/Pictures/Wallpapers/art002e009288orig.jpg"}"#,
         )
         .unwrap();
 
@@ -597,13 +597,13 @@ mod tests {
         fs::write(&cfg_dst, "theme = custom\n").unwrap();
 
         let settings =
-            fs::read_to_string(target.join(".config/DankMaterialShell/settings.json")).unwrap();
-        assert!(settings.contains("/nix/store/fake-theme/theme.json"));
+            fs::read_to_string(target.join(".config/dms/settings.json")).unwrap();
+        assert!(settings.contains("/etc/os/.config/dms/themes/tokyoNightStorm/theme.json"));
         assert!(!settings.contains("/home/user/"));
 
         let session =
-            fs::read_to_string(target.join(".local/state/DankMaterialShell/session.json")).unwrap();
-        assert!(session.contains("/nix/store/fake-wallpaper/art002e009288orig.jpg"));
+            fs::read_to_string(target.join(".local/state/dms/session.json")).unwrap();
+        assert!(session.contains("/etc/os/Pictures/Wallpapers/art002e009288orig.jpg"));
         assert!(!session.contains("/home/user/"));
     }
 }

@@ -14,4 +14,4 @@
   - Declare one or more local model services under `services.localLlm.instances.<name>` in `system/llm/default.nix`.
 - **Audio & dictation:** PipeWire + WirePlumber (`os-audio` routing, six-speaker `speakerguardd v2`, opt-in Hex via `"hex": true` in `host.json`).
 - **Camera:** Upstream `apple-isp` hardware denoising + zero-copy Vulkan factory lens dewarp & temporal denoiser (`pw-isp-dewarp`).
-- **Desktop:** `niri` + Dux Shell (`programs.dux-shell`, `~/.config/niri/config.kdl`, `~/.config/DankMaterialShell/`), Ghostty (`~/.config/ghostty/config`), Chrome (with M4 SME dispatch shim), Zoom Web App (`zoom`).
+- **Desktop:** `niri` + Dux Shell (`programs.dux-shell`, `~/.config/niri/config.kdl`, `~/.config/dms/`), Ghostty (`~/.config/ghostty/config`), Chrome (with M4 SME dispatch shim), Zoom Web App (`zoom`).

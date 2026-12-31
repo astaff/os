@@ -2,8 +2,9 @@
 #   - /etc/os (seeded as real writable files into /home/<username> by os-oobe)
 #   - Home Manager (when a user later runs `nixos-rebuild switch` with their real username)
 #
-# Asset paths (wallpaperPath, customThemeFile) point directly into the Nix store so
-# there is zero `/home/<user>` path hardcoding anywhere.
+# Asset paths (wallpaperPath, customThemeFile, customPowerActionLock) point at
+# /etc/os and /run/current-system/sw/bin so there is zero `/home/<user>` path
+# hardcoding and writable user JSON files never hold stale `/nix/store` hashes across GC.
 { lib, pkgs, host }:
 let
   mkDmsPlugin = name: src: pkgs.runCommand "dms-plugin-${name}" { } ''
@@ -18,7 +19,7 @@ let
   dmsSettingsJson = pkgs.writeText "dms-settings.json" (builtins.toJSON {
     currentThemeName = "custom";
     currentThemeCategory = "registry";
-    customThemeFile = "${./dms-themes/tokyoNightStorm}/theme.json";
+    customThemeFile = "/etc/os/.config/dms/themes/tokyoNightStorm/theme.json";
     displayNameMode = "model";
     mouseNaturalScroll = true;
     touchpadTapToClick = false;
@@ -33,7 +34,7 @@ let
     };
     notificationHistoryEnabled = false;
     osdPowerProfileEnabled = true;
-    customPowerActionLock = "${lib.getExe pkgs.swaylock} -f";
+    customPowerActionLock = "/run/current-system/sw/bin/swaylock -f";
     dmsWindowsFloatingSeeded = [ "niri" ];
     barConfigs = [
       {
@@ -181,11 +182,22 @@ let
   });
 
   dmsSessionJson = pkgs.writeText "dms-session.json" (builtins.toJSON {
-    wallpaperPath = "${./assets/wallpapers/art002e009288orig.jpg}";
+    wallpaperPath = "/etc/os/Pictures/Wallpapers/art002e009288orig.jpg";
     nightModeEnabled = false;
     dockPins = { dock = [ ]; };
     configVersion = 7;
   });
+
+  defaultMimeApps = {
+    "text/html" = "google-chrome.desktop";
+    "application/xhtml+xml" = "google-chrome.desktop";
+    "x-scheme-handler/http" = "google-chrome.desktop";
+    "x-scheme-handler/https" = "google-chrome.desktop";
+    "x-scheme-handler/about" = "google-chrome.desktop";
+    "x-scheme-handler/unknown" = "google-chrome.desktop";
+    "x-scheme-handler/zoommtg" = "zoom-meetings.desktop";
+    "x-scheme-handler/zoomus" = "zoom-meetings.desktop";
+  };
 
   hexBindings = lib.optionalString (host.hex or false) (lib.concatStringsSep "\n    " [
     ''Ctrl+Shift+Space repeat=false hotkey-overlay-title="Hex: Toggle dictation" { spawn "hex" "dictation" "toggle"; }''
@@ -234,17 +246,20 @@ let
 
   osTemplateTree = pkgs.runCommand "os-etc-template" { } ''
     mkdir -p \
-      "$out/.config/DankMaterialShell" \
-      "$out/.local/state/DankMaterialShell" \
+      "$out/.config/dms/themes/tokyoNightStorm" \
+      "$out/.local/state/dms" \
       "$out/.config/niri/dms" \
-      "$out/.config/ghostty/themes"
+      "$out/.config/ghostty/themes" \
+      "$out/Pictures/Wallpapers"
 
-    cp ${dmsSettingsJson} "$out/.config/DankMaterialShell/settings.json"
-    cp ${dmsPluginSettingsJson} "$out/.config/DankMaterialShell/plugin_settings.json"
-    : > "$out/.config/DankMaterialShell/.firstlaunch"
-    printf 'true' > "$out/.config/DankMaterialShell/.changelog-2.1"
+    cp ${dmsSettingsJson} "$out/.config/dms/settings.json"
+    cp ${dmsPluginSettingsJson} "$out/.config/dms/plugin_settings.json"
+    cp -r ${./dms-themes/tokyoNightStorm}/. "$out/.config/dms/themes/tokyoNightStorm/"
+    : > "$out/.config/dms/.firstlaunch"
+    printf 'true' > "$out/.config/dms/.changelog-2.1"
 
-    cp ${dmsSessionJson} "$out/.local/state/DankMaterialShell/session.json"
+    cp ${dmsSessionJson} "$out/.local/state/dms/session.json"
+    cp ${./assets/wallpapers/art002e009288orig.jpg} "$out/Pictures/Wallpapers/art002e009288orig.jpg"
 
     cp ${niriConfigFile} "$out/.config/niri/config.kdl"
     cp ${niriOutputsFile} "$out/.config/niri/dms/outputs.kdl"
@@ -258,6 +273,7 @@ let
 in
 {
   inherit
+    defaultMimeApps
     dmsSettingsJson
     dmsPluginSettingsJson
     dmsSessionJson

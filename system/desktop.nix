@@ -123,8 +123,11 @@ in
   };
 
   # Single default user template directory (/etc/os) seeded into /home/<username>
-  # as real writable files by os-oobe on first boot.
+  # as real writable files by os-oobe on first boot, plus system-wide default MIME
+  # associations (/etc/xdg/mimeapps.list) so OOBE accounts open links in Chrome/Zoom
+  # rather than dux-shell's fallback dms-open.desktop picker.
   environment.etc."os".source = osDefaults.osTemplateTree;
+  xdg.mime.defaultApplications = osDefaults.defaultMimeApps;
 
   # System-wide user units (/etc/systemd/user/) so every user (including OOBE-created
   # accounts before any nixos-rebuild) gets night-light, Tailscale tray, and Rust stable.

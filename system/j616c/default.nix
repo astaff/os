@@ -77,8 +77,8 @@ in
   boot.kernelModules = [ "uhid" ];
   boot.kernelParams = [ "firmware_class.path=/var/lib/os/firmware" ];
 
-  # Keep flake input sources in the system closure so `os-oobe` can run
-  # `nixos-rebuild switch --offline --flake /etc/nixos#j616c` with zero network.
+  # Keep flake input sources in the system closure so post-install
+  # `nixos-rebuild switch --offline --flake ~/os/system#j616c` works with zero network.
   system.extraDependencies = [
     inputs.nixpkgs.outPath
     inputs.home-manager.outPath

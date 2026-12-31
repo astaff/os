@@ -17,27 +17,50 @@ in
   # System-wide agent guide for local/remote coding agents.
   home.file."AGENTS.md".source = ./AGENTS.md;
 
-  # Earthrise default wallpaper + Tokyo Night Storm theme + DankMaterialShell toolbar plugin.
+  # Earthrise default wallpaper + Tokyo Night Storm theme for Dux Shell (~/.config/dms).
   home.file."Pictures/Wallpapers/art002e009288orig.jpg".source = ./assets/wallpapers/art002e009288orig.jpg;
 
-  xdg.configFile."DankMaterialShell/themes/tokyoNightStorm" = {
+  xdg.configFile."dms/themes/tokyoNightStorm" = {
     source = ./dms-themes/tokyoNightStorm;
     recursive = true;
   };
 
-  # Seed writable DMS config/state on fresh installs (preserves later user edits).
+  # Cleanly transition legacy DankMaterialShell dirs/symlinks before HM linkGeneration
+  # (prevents `rmdir -p` in cleanOldGen from tripping over a `.config/DankMaterialShell -> dms` symlink).
+  home.activation.migrateDmsDirs = lib.hm.dag.entryBefore [ "checkLinkTargets" ] ''
+    for base in "$HOME/.config" "$HOME/.local/state"; do
+      if [ -d "$base/DankMaterialShell" ] && [ ! -L "$base/DankMaterialShell" ] && [ ! -e "$base/dms" ]; then
+        mv "$base/DankMaterialShell" "$base/dms"
+      fi
+      if [ -L "$base/DankMaterialShell" ]; then
+        rm -f "$base/DankMaterialShell"
+      fi
+    done
+  '';
+
+  # Seed writable DMS config/state on fresh installs (preserving user edits) and
+  # heal any stale `/nix/store/...` asset/locker hashes written by earlier seeds.
   home.activation.seedDmsDefaults = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-    dms_cfg="$HOME/.config/DankMaterialShell"
-    dms_state="$HOME/.local/state/DankMaterialShell"
+    dms_cfg="$HOME/.config/dms"
+    dms_state="$HOME/.local/state/dms"
     mkdir -p "$dms_cfg" "$dms_state"
     if [ ! -f "$dms_cfg/settings.json" ]; then
       install -m 644 ${osDefaults.dmsSettingsJson} "$dms_cfg/settings.json"
+    else
+      ${pkgs.gnused}/bin/sed -i \
+        -e 's|/nix/store/[a-z0-9]\{32\}-swaylock-[^"/]*/bin/swaylock|/run/current-system/sw/bin/swaylock|g' \
+        -e 's|/nix/store/[a-z0-9]\{32\}-tokyoNightStorm/theme\.json|/etc/os/.config/dms/themes/tokyoNightStorm/theme.json|g' \
+        "$dms_cfg/settings.json"
     fi
     if [ ! -f "$dms_cfg/plugin_settings.json" ]; then
       install -m 644 ${osDefaults.dmsPluginSettingsJson} "$dms_cfg/plugin_settings.json"
     fi
     if [ ! -f "$dms_state/session.json" ]; then
       install -m 644 ${osDefaults.dmsSessionJson} "$dms_state/session.json"
+    else
+      ${pkgs.gnused}/bin/sed -i \
+        -e 's|/nix/store/[a-z0-9]\{32\}-art002e009288orig\.jpg|/etc/os/Pictures/Wallpapers/art002e009288orig.jpg|g' \
+        "$dms_state/session.json"
     fi
     [ -e "$dms_cfg/.firstlaunch" ] || touch "$dms_cfg/.firstlaunch"
     [ -e "$dms_cfg/.changelog-2.1" ] || printf 'true' > "$dms_cfg/.changelog-2.1"
@@ -77,18 +100,10 @@ in
   xdg.configFile."ghostty/themes/tokyonight-storm".source = ./ghostty-storm;
   xdg.configFile."ghostty/LICENSE-tokyonight".source = ./LICENSE-tokyonight;
 
-  # Default browser & Zoom URL scheme handlers.
+  # Default browser & Zoom URL scheme handlers (shared with system-wide /etc/xdg/mimeapps.list).
   xdg.mimeApps = {
     enable = true;
-    defaultApplications = {
-      "text/html" = "google-chrome.desktop";
-      "x-scheme-handler/http" = "google-chrome.desktop";
-      "x-scheme-handler/https" = "google-chrome.desktop";
-      "x-scheme-handler/about" = "google-chrome.desktop";
-      "x-scheme-handler/unknown" = "google-chrome.desktop";
-      "x-scheme-handler/zoommtg" = "zoom-meetings.desktop";
-      "x-scheme-handler/zoomus" = "zoom-meetings.desktop";
-    };
+    defaultApplications = osDefaults.defaultMimeApps;
   };
 
   # ── Video: mpv with hardware decode (AVD VAAPI via media/default.nix) ───

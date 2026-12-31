@@ -6,7 +6,6 @@ lib.mkIf (host.waydroid or false) {
   # Android cannot load host kernel modules from its container mount namespace.
   boot.kernelModules = [
     "xfrm_user"
-    "xfrm_interface"
     "esp4"
     "esp6"
     "xt_policy"

@@ -5,7 +5,8 @@
 #   - Prompts for Machine Name (RFC-1123), Username (POSIX), and Password + Confirm
 #   - Merges into /etc/nixos/host.json (preserving all existing hardware keys)
 #   - Writes /var/lib/m4max/secrets/user-password.hash (0600)
-#   - Runs `nixos-rebuild switch --offline --flake /etc/nixos#j616c` + `chpasswd`
+#   - Seeds /home/<username> from /etc/os, creates the account + password (`chpasswd`),
+#     and relocates /etc/nixos into /home/<username>/os/system
 #   - Marks /var/lib/os/.oobe-done and exits 0 so greetd -> Niri + DMS starts immediately
 { config, lib, pkgs, ... }:
 let
