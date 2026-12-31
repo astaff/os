@@ -1,5 +1,5 @@
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -145,14 +145,13 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     }
 }
 
-fn run_tui(meta: &InstallMeta) -> io::Result<Option<(String, String, String)>> {
+fn run_tui(meta: &InstallMeta, form: &mut FormState) -> io::Result<(String, String, String)> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut form = FormState::new();
     let result = loop {
         terminal.draw(|f| {
             let full = f.area();
@@ -281,8 +280,29 @@ fn run_tui(meta: &InstallMeta) -> io::Result<Option<(String, String, String)>> {
         })?;
 
         if let Event::Key(key) = event::read()? {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                break None;
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    // Never exit OOBE on Ctrl+C (would hand off to tuigreet with
+                    // zero user accounts created); clear the active field instead.
+                    KeyCode::Char('c') => {
+                        let was_empty = form.active_mut().is_empty();
+                        form.active_mut().clear();
+                        form.error = if was_empty {
+                            Some("Complete first-boot setup to create your account.".into())
+                        } else {
+                            None
+                        };
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('w') => {
+                        form.active_mut().clear();
+                        form.error = None;
+                    }
+                    _ => {}
+                }
+                continue;
             }
             match key.code {
                 KeyCode::Tab | KeyCode::Down => {
@@ -306,7 +326,7 @@ fn run_tui(meta: &InstallMeta) -> io::Result<Option<(String, String, String)>> {
                         form.focus += 1;
                     } else {
                         match form.validate_all() {
-                            Ok((h, u)) => break Some((h, u, form.password.clone())),
+                            Ok((h, u)) => break (h, u, form.password.clone()),
                             Err(e) => form.error = Some(e),
                         }
                     }
@@ -316,9 +336,9 @@ fn run_tui(meta: &InstallMeta) -> io::Result<Option<(String, String, String)>> {
         }
     };
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
     Ok(result)
 }
 
@@ -332,30 +352,6 @@ fn main() -> ExitCode {
     };
 
     let meta = InstallMeta::load_or_default(&args.meta_path);
-
-    let (hostname, username, password) =
-        if let (Some(h), Some(u), Some(p)) = (args.hostname, args.user, args.password) {
-            (h, u, p)
-        } else if args.dry_run {
-            (
-                "j616c".to_string(),
-                "alice".to_string(),
-                "dryrun-pass".to_string(),
-            )
-        } else {
-            match run_tui(&meta) {
-                Ok(Some(vals)) => vals,
-                Ok(None) => {
-                    eprintln!("os-oobe: cancelled");
-                    return ExitCode::from(1);
-                }
-                Err(e) => {
-                    eprintln!("os-oobe: TUI error: {e}");
-                    return ExitCode::from(1);
-                }
-            }
-        };
-
     let cfg = ApplyConfig {
         host_json_path: &args.host_json_path,
         password_hash_path: &args.password_hash_path,
@@ -364,14 +360,59 @@ fn main() -> ExitCode {
         dry_run: args.dry_run,
     };
 
-    match apply_oobe(&cfg, &hostname, &username, &password, &meta) {
-        Ok(msg) => {
-            println!("{msg}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("os-oobe: {e}");
-            ExitCode::from(1)
+    if let (Some(h), Some(u), Some(p)) = (args.hostname, args.user, args.password) {
+        return match apply_oobe(&cfg, &h, &u, &p, &meta) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("os-oobe: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if args.dry_run {
+        return match apply_oobe(&cfg, "j616c", "alice", "dryrun-pass", &meta) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("os-oobe: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let mut form = FormState::new();
+    let mut tty_failures = 0u8;
+    loop {
+        match run_tui(&meta, &mut form) {
+            Ok((hostname, username, password)) => {
+                tty_failures = 0;
+                match apply_oobe(&cfg, &hostname, &username, &password, &meta) {
+                    Ok(msg) => {
+                        println!("{msg}");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        form.password.clear();
+                        form.confirm.clear();
+                        form.focus = 2;
+                        form.error = Some(e);
+                    }
+                }
+            }
+            Err(e) => {
+                tty_failures = tty_failures.saturating_add(1);
+                if tty_failures >= 5 {
+                    eprintln!("os-oobe: TUI error: {e}");
+                    return ExitCode::from(1);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
         }
     }
 }

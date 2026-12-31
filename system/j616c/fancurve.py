@@ -9,6 +9,7 @@ steps, holds quiet FxMn during brief dips, and hands control back to SMC after
 Standard library only; state written to tmpfs (/run/m4max-fancurve/state.json).
 """
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -17,6 +18,7 @@ import time
 
 CURVE_ON_C = 60.0
 CURVE_URGENT_C = 78.0
+EMERGENCY_C = 92.0
 CURVE_OFF_C = 55.0
 CURVE_MAX_C = 95.0
 CURVE_STEP = 200
@@ -25,6 +27,9 @@ CURVE_COOLDOWN_S = 90.0
 ATTR_WAIT = 90.0
 LEASE_REFRESH_MAX_S = 45.0
 LEASE_PARAM_PATH = '/sys/module/macsmc_hwmon/parameters/fan_lease_s'
+EMA_TAU_UP_S = 6.0
+EMA_TAU_DOWN_S = 10.0
+RAMP_UP_RPM_PER_S = 350.0
 RAMP_DOWN_RPM_PER_S = 150.0
 READBACK_SETTLE_S = 3.0
 AUTO_SETTLE_S = 2.0
@@ -88,13 +93,39 @@ def curve_target(temp, fan_min, fan_max, manual):
     return max(fan_min, min(fan_max, int(round((fan_min + (fan_max - fan_min) * frac) / 50.0) * 50)))
 
 
-def smooth_downward_target(raw_want, cur_target, elapsed_s, fan_min):
-    """Follow upward demand immediately; decay downward at RAMP_DOWN_RPM_PER_S."""
-    if raw_want <= 0 or cur_target <= 0 or raw_want >= cur_target:
+def smooth_temp(raw_temp, prev_ema, dt_s):
+    """Filter brief single-core micro-boost spikes with asymmetric heatpipe EMA,
+    bypassing immediately on sensor loss or EMERGENCY_C."""
+    if raw_temp is None:
+        return None
+    if raw_temp >= EMERGENCY_C or prev_ema is None or dt_s <= 0.0:
+        return raw_temp
+    tau = EMA_TAU_UP_S if raw_temp >= prev_ema else EMA_TAU_DOWN_S
+    alpha = 1.0 - math.exp(-min(dt_s, 30.0) / tau)
+    return prev_ema + alpha * (raw_temp - prev_ema)
+
+
+def smooth_target(raw_want, cur_target, elapsed_s, fan_min, fan_max, urgent=False):
+    """Rate-limit upward and downward fan RPM transitions for smooth acoustics,
+    bypassing upward rate limits under urgent/sensor-loss conditions."""
+    if raw_want <= 0:
+        return 0
+    if urgent and raw_want >= cur_target:
         return raw_want
-    allowed_drop = RAMP_DOWN_RPM_PER_S * max(0.0, elapsed_s)
-    floor = max(fan_min, int(round((cur_target - allowed_drop) / 50.0) * 50))
-    return max(raw_want, floor)
+    if cur_target <= 0:
+        init_cap = min(fan_max, int(round((fan_min + RAMP_UP_RPM_PER_S) / 50.0) * 50))
+        return min(raw_want, max(fan_min, init_cap))
+    if raw_want > cur_target:
+        up_dt = min(max(0.0, elapsed_s), 1.2)
+        allowed_rise = RAMP_UP_RPM_PER_S * max(1.0, up_dt)
+        ceil_val = min(fan_max, int(round((cur_target + allowed_rise) / 50.0) * 50))
+        return min(raw_want, max(cur_target, ceil_val))
+    if raw_want < cur_target:
+        down_dt = min(max(0.0, elapsed_s), 2.2)
+        allowed_drop = RAMP_DOWN_RPM_PER_S * down_dt
+        floor_val = max(fan_min, int(round((cur_target - allowed_drop) / 50.0) * 50))
+        return max(raw_want, floor_val)
+    return raw_want
 
 
 def desired_targets(temp, mono_now, minima, maxima, current, ctx):
@@ -220,19 +251,28 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     )
 
     ctx = {'hot_streak': 0, 'cool_since': None}
+    ema_temp = None
+    prev_mono = None
     try:
         while not stop:
-            temp = hottest_sensor(hwmon_root)
+            raw_temp = hottest_sensor(hwmon_root)
             now = round(uptime(uptime_file), 1)
             mono_now = time.monotonic()
+            dt_s = 0.0 if prev_mono is None else (mono_now - prev_mono)
+            prev_mono = mono_now
+            ema_temp = smooth_temp(raw_temp, ema_temp, dt_s)
+            temp = ema_temp
+            urgent = raw_temp is None or raw_temp >= EMERGENCY_C
             wants = desired_targets(temp, mono_now, minima, maxima, current, ctx)
             for label, fan in fans.items():
                 manual = current[label] > 0
-                want = smooth_downward_target(
+                want = smooth_target(
                     wants[label],
                     current[label],
                     mono_now - last_change[label],
                     minima[label],
+                    maxima[label],
+                    urgent=urgent,
                 )
                 if want == 0 and manual:
                     res = write_target(fan, 0)
@@ -246,8 +286,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                         not manual
                         and last_auto > 0.0
                         and (mono_now - last_auto) < AUTO_SETTLE_S
-                        and temp is not None
-                        and temp < CURVE_URGENT_C
+                        and not urgent
+                        and (temp is None or temp < CURVE_URGENT_C)
                     ):
                         continue
                     change_due = (
@@ -303,6 +343,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
             state.update(
                 uptime=now,
                 hot_c=round(temp, 2) if temp is not None else None,
+                raw_hot_c=round(raw_temp, 2) if raw_temp is not None else None,
                 targets=dict(current),
                 actual_targets=actual_targets,
                 speeds=speeds,
@@ -310,7 +351,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 resyncs=resync_count,
             )
             atomic_json(state_path, state)
-            time.sleep(1.0 if (any_manual or (temp is not None and temp >= CURVE_OFF_C)) else 2.0)
+            time.sleep(1.0 if (any_manual or urgent or (temp is not None and temp >= CURVE_OFF_C)) else 2.0)
     finally:
         handback = {}
         for label, fan in fans.items():

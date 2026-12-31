@@ -1,6 +1,6 @@
 {
   "user": "user",
-  "hostname": "os",
+  "hostname": "j616c",
   "locale": "en_US.UTF-8",
   "language": "en_US.UTF-8",
   "keyboard": "us",
@@ -13,5 +13,6 @@
   "audioAopAutoProtect": true,
   "audioRouting": true,
   "hex": false,
+  "sepTouchId": false,
   "waydroid": false
 }

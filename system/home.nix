@@ -25,8 +25,9 @@ in
     recursive = true;
   };
 
-  # Cleanly transition legacy DankMaterialShell dirs/symlinks before HM linkGeneration
-  # (prevents `rmdir -p` in cleanOldGen from tripping over a `.config/DankMaterialShell -> dms` symlink).
+  # Cleanly transition legacy DankMaterialShell dirs/symlinks and unmodified `/etc/os`
+  # OOBE file seeds before HM checkLinkTargets (prevents `.hm-bak` clutter on an OOBE
+  # user's first `nixos-rebuild switch`, while still backing up any user-modified files).
   home.activation.migrateDmsDirs = lib.hm.dag.entryBefore [ "checkLinkTargets" ] ''
     for base in "$HOME/.config" "$HOME/.local/state"; do
       if [ -d "$base/DankMaterialShell" ] && [ ! -L "$base/DankMaterialShell" ] && [ ! -e "$base/dms" ]; then
@@ -34,6 +35,22 @@ in
       fi
       if [ -L "$base/DankMaterialShell" ]; then
         rm -f "$base/DankMaterialShell"
+      fi
+    done
+    for rel in \
+      AGENTS.md \
+      Pictures/Wallpapers/art002e009288orig.jpg \
+      .config/niri/config.kdl \
+      .config/ghostty/config \
+      .config/ghostty/themes/tokyonight-storm \
+      .config/ghostty/LICENSE-tokyonight \
+      .config/mpv/mpv.conf \
+      .config/mpv/input.conf \
+      .config/dms/themes/tokyoNightStorm/theme.json \
+      .config/dms/themes/tokyoNightStorm/preview-dark.svg \
+      .config/dms/themes/tokyoNightStorm/preview-light.svg; do
+      if [ -f "$HOME/$rel" ] && [ ! -L "$HOME/$rel" ] && [ -f "/etc/os/$rel" ] && cmp -s "$HOME/$rel" "/etc/os/$rel"; then
+        rm -f "$HOME/$rel"
       fi
     done
   '';

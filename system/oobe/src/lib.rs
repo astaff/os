@@ -370,7 +370,14 @@ pub fn apply_oobe(
     let _ = seed_user_home_from_os_template(Path::new("/etc/os"), &user_home);
 
     // Grant Tailscale operator access immediately so tailscale-systray works on
-    // the new user's very first login before any `nixos-rebuild switch`.
+    // the new user's very first login (and across reboots via tailscaled.state)
+    // before any `nixos-rebuild switch`. Ensure tailscaled is started first so
+    // /run/tailscale/tailscaled.sock is listening.
+    let _ = Command::new("systemctl")
+        .args(["start", "tailscaled.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = Command::new("tailscale")
         .args(["set", &format!("--operator={username}")])
         .stdout(Stdio::null())

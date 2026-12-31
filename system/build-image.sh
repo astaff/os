@@ -60,7 +60,9 @@ done
 
 need_tools() {
   local missing=0
-  for t in mke2fs e2fsck debugfs bsdtar zstd python3; do
+  local tools=(mke2fs e2fsck debugfs bsdtar zstd python3)
+  [[ "$WITH_SOURCES" == "1" ]] && tools+=(git)
+  for t in "${tools[@]}"; do
     if ! command -v "$t" >/dev/null 2>&1; then
       missing=1
       break
@@ -68,7 +70,7 @@ need_tools() {
   done
   if [[ "$missing" == "1" ]]; then
     exec nix shell --inputs-from "$SCRIPT_DIR" \
-      nixpkgs#e2fsprogs nixpkgs#libarchive nixpkgs#zstd nixpkgs#python3 \
+      nixpkgs#e2fsprogs nixpkgs#libarchive nixpkgs#zstd nixpkgs#python3 nixpkgs#git \
       -c "$0" "${ORIG_ARGS[@]}"
   fi
 }
@@ -203,15 +205,16 @@ if [[ "$WITH_OFFLINE" == "1" ]]; then
 fi
 
 # Stage ~/os workspace (moved into /home/<user>/os by os-oobe on first boot):
-#   - AGENTS.md & README.md
+#   - AGENTS.md & README.md (always included so ~/os is complete even without --with-sources)
 #   - src/{linux,mesa,aura,llama.cpp}: real shallow upstream git clones at exact pinned commits
+mkdir -p "$ST/var/lib/os/workspace"
+[[ -f "$OS_ROOT/AGENTS.md" ]] && cp "$OS_ROOT/AGENTS.md" "$ST/var/lib/os/workspace/AGENTS.md"
+[[ -f "$OS_ROOT/README.md" ]] && cp "$OS_ROOT/README.md" "$ST/var/lib/os/workspace/README.md"
+
 if [[ "$WITH_SOURCES" == "1" ]]; then
   mkdir -p "$ST/var/lib/os/workspace/src" "$SOURCES_CACHE"
-  [[ -f "$OS_ROOT/AGENTS.md" ]] && cp "$OS_ROOT/AGENTS.md" "$ST/var/lib/os/workspace/AGENTS.md"
-  [[ -f "$OS_ROOT/README.md" ]] && cp "$OS_ROOT/README.md" "$ST/var/lib/os/workspace/README.md"
 
-  AURORA_FLAKE=$(nix flake metadata --json "path:$SCRIPT_DIR" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["locks"]["nodes"]["nixos-aurora"]["locked"]["rev"])')
-  AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.j616c.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
+  AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.oem.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
 
   python3 - "$SCRIPT_DIR" "$AURORA_SOURCES/sources.json" "$SOURCES_CACHE" "$ST/var/lib/os/workspace/src" <<'CLONE_PY'
 import json, pathlib, re, shutil, subprocess, sys
@@ -264,6 +267,12 @@ else
   chmod 644 "$ST/nix/var/nix/m4max-registration"
   log "closure has $(wc -l < "$OUT_DIR/paths") store paths"
 fi
+
+# Final stage-tree secret/identity hygiene gate before packing ext4 image
+[[ ! -e "$ST/etc/machine-id" ]] || die "stage tree must not contain /etc/machine-id"
+[[ ! -e "$ST/var/lib/iwd" ]] || die "stage tree must not contain /var/lib/iwd"
+[[ ! -e "$ST/var/lib/m4max/secrets/user-password.hash" ]] || die "stage tree must not contain user-password.hash"
+[[ -z "$(find "$ST/var/lib/m4max/ssh" -mindepth 1 -print -quit 2>/dev/null)" ]] || die "stage tree must not contain pre-generated SSH host keys"
 
 # Build combined pax tar for mke2fs -d in-place (avoids doubling 11+ GiB on disk)
 log "packing rootfs archive"

@@ -194,6 +194,13 @@ PY
     modprobe brcmfmac || true
     modprobe hci_bcm4377 || true
     modprobe apple_isp || true
+    if [ -d /sys/module/dockchannel_hid ] \
+      && [ -f /var/lib/os/firmware/apple/tpmtfw-j616c.bin ] \
+      && ! grep -qs 'Apple MTP multi-touch' /sys/class/input/input*/name 2>/dev/null; then
+      log "reloading dockchannel_hid to attach newly imported MTP trackpad firmware"
+      modprobe -r dockchannel_hid 2>/dev/null || true
+      modprobe dockchannel_hid || true
+    fi
     for addr in 0000:01:00.0 0000:01:00.1; do
       if [ -d "/sys/bus/pci/devices/$addr" ] && [ ! -e "/sys/bus/pci/devices/$addr/driver" ]; then
         printf '%s' "$addr" > /sys/bus/pci/drivers_probe 2>/dev/null || true
