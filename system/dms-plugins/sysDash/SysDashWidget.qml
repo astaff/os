@@ -372,7 +372,7 @@ PluginComponent {
             return;
         sysLoading = true;
         sysWatchdog.restart();
-        Proc.runCommand(sysCmdId, ["@python3@", "-I", sysScriptPath], (stdout, exitCode) => {
+        Proc.runCommand(sysCmdId, ["@python3@", "-I", "-B", sysScriptPath], (stdout, exitCode) => {
             sysWatchdog.stop();
             sysLoading = false;
             let parsed = null;
@@ -401,7 +401,7 @@ PluginComponent {
             return;
         quotaLoading = true;
         quotaWatchdog.restart();
-        Proc.runCommand(quotaCmdId, ["@python3@", "-I", quotaScriptPath], (stdout, exitCode) => {
+        Proc.runCommand(quotaCmdId, ["@python3@", "-I", "-B", quotaScriptPath], (stdout, exitCode) => {
             quotaWatchdog.stop();
             quotaLoading = false;
             let parsed = null;
@@ -437,7 +437,7 @@ PluginComponent {
     function checkCredStamp() {
         if (quotaLoading)
             return;
-        Proc.runCommand(stampCmdId, ["@python3@", "-I", quotaScriptPath, "--cred-stamp"], (stdout, exitCode) => {
+        Proc.runCommand(stampCmdId, ["@python3@", "-I", "-B", quotaScriptPath, "--cred-stamp"], (stdout, exitCode) => {
             if (exitCode !== 0)
                 return;
             const stamp = (stdout || "").trim();

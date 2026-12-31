@@ -7,9 +7,17 @@
 # hardcoding and writable user JSON files never hold stale `/nix/store` hashes across GC.
 { lib, pkgs, host }:
 let
+  cleanPluginSrc = src: lib.cleanSourceWith {
+    inherit src;
+    filter = name: _type:
+      let b = baseNameOf (toString name);
+      in !(lib.elem b [ "__pycache__" ".direnv" ] || lib.hasSuffix ".pyc" b);
+  };
+
   mkDmsPlugin = name: src: pkgs.runCommand "dms-plugin-${name}" { } ''
-    cp -r ${src} $out
+    cp -r ${cleanPluginSrc src} $out
     chmod -R u+w $out
+    rm -rf "$out/__pycache__"
     for f in "$out"/*.qml; do
       [ -f "$f" ] || continue
       substituteInPlace "$f" --replace-quiet "@python3@" "${pkgs.python3}/bin/python3"

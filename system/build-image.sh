@@ -164,6 +164,12 @@ hm_units = list((system_dir / "etc/systemd/system").glob("home-manager-*.service
 assert not hm_units, f"{system_dir} embeds personal Home Manager unit(s): {hm_units}"
 llama_srv = system_dir / "sw/bin/llama-server"
 assert llama_srv.exists(), f"missing {llama_srv}!"
+llama_pkg = llama_srv.resolve().parent.parent
+for agx_so in (llama_pkg / "lib").glob("libggml-agx.so*"):
+    if agx_so.is_file() and not agx_so.is_symlink():
+        so_bytes = agx_so.read_bytes()
+        assert b"/home/" not in so_bytes, f"{agx_so} leaks build-host /home/ path!"
+        assert b"aurora_icd.aarch64.json" in so_bytes, f"{agx_so} missing mesa-aurora ICD path!"
 print("[build-image] verification gates PASSED")
 VERIFY_PY
 
@@ -198,9 +204,11 @@ tar -C "$SCRIPT_DIR" \
   --exclude='./.direnv' \
   --exclude='./j616c/firmware' \
   --exclude='./j616c/sep-firmware' \
+  --exclude='./j616c/isp-dewarp/build' \
   --exclude='audio-tuning' \
   --exclude='./oobe/target' \
-  --exclude='*/__pycache__' \
+  --exclude='__pycache__' \
+  --exclude='*.pyc' \
   -cf - . | tar -C "$ST/etc/nixos" -xf -
 cp "$SCRIPT_DIR/host.example.json" "$ST/etc/nixos/host.json"
 
@@ -228,13 +236,14 @@ if [[ "$WITH_SOURCES" == "1" ]]; then
 
   AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.oem.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
 
-  python3 - "$SCRIPT_DIR" "$AURORA_SOURCES/sources.json" "$SOURCES_CACHE" "$ST/var/lib/os/workspace/src" <<'CLONE_PY'
+  python3 - "$SCRIPT_DIR" "$OS_ROOT" "$AURORA_SOURCES/sources.json" "$SOURCES_CACHE" "$ST/var/lib/os/workspace/src" <<'CLONE_PY'
 import json, pathlib, re, shutil, subprocess, sys
 
 script_dir = pathlib.Path(sys.argv[1])
-aurora_sources = json.loads(pathlib.Path(sys.argv[2]).read_text())
-cache_dir = pathlib.Path(sys.argv[3])
-dst_root = pathlib.Path(sys.argv[4])
+os_root = pathlib.Path(sys.argv[2])
+aurora_sources = json.loads(pathlib.Path(sys.argv[3]).read_text())
+cache_dir = pathlib.Path(sys.argv[4])
+dst_root = pathlib.Path(sys.argv[5])
 
 txt = (script_dir / "llama-cpp-source.nix").read_text()
 llama_owner = re.search(r'owner\s*=\s*"([^"]+)"', txt).group(1)
@@ -255,16 +264,35 @@ for name, url, rev in specs:
         if cpath.exists():
             shutil.rmtree(cpath)
         cpath.mkdir(parents=True)
-        print(f"[build-image] cloning {name} ({url} @ {rev[:12]})", file=sys.stderr, flush=True)
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=cpath, check=True)
         subprocess.run(["git", "remote", "add", "origin", url], cwd=cpath, check=True)
-        subprocess.run(["git", "fetch", "--depth", "1", "origin", rev], cwd=cpath, check=True)
+        local_repo = os_root / "src" / name
+        fetched_local = False
+        if (local_repo / ".git").exists():
+            has_rev = subprocess.run(
+                ["git", "-C", str(local_repo), "cat-file", "-e", f"{rev}^{{commit}}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+            if has_rev:
+                print(f"[build-image] staging {name} @ {rev[:12]} from local {local_repo} (origin -> {url})", file=sys.stderr, flush=True)
+                subprocess.run(["git", "fetch", "-q", "--depth", "1", f"file://{local_repo.resolve()}", rev], cwd=cpath, check=True)
+                fetched_local = True
+        if not fetched_local:
+            print(f"[build-image] cloning {name} ({url} @ {rev[:12]})", file=sys.stderr, flush=True)
+            subprocess.run(["git", "fetch", "--depth", "1", "origin", rev], cwd=cpath, check=True)
         subprocess.run(["git", "checkout", "-q", "-B", "main", "FETCH_HEAD"], cwd=cpath, check=True)
+        (cpath / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
         marker.write_text(rev + "\n")
     else:
+        (cpath / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
         print(f"[build-image] reusing cached git clone {name} @ {rev[:12]}", file=sys.stderr, flush=True)
     dst = dst_root / name
-    shutil.copytree(cpath, dst, symlinks=True, ignore=shutil.ignore_patterns(".pinned-rev"))
+    shutil.copytree(cpath, dst, symlinks=True, ignore=shutil.ignore_patterns(".pinned-rev", "FETCH_HEAD"))
+    for gf in (dst / ".git").rglob("*"):
+        if gf.is_file() and not gf.is_symlink():
+            gbytes = gf.read_bytes()
+            assert b"file://" not in gbytes and b"/home/" not in gbytes, f"{gf} leaked local path!"
 CLONE_PY
 fi
 
@@ -286,6 +314,7 @@ fi
 [[ ! -e "$ST/var/lib/iwd" ]] || die "stage tree must not contain /var/lib/iwd"
 [[ ! -e "$ST/var/lib/m4max/secrets/user-password.hash" ]] || die "stage tree must not contain user-password.hash"
 [[ -z "$(find "$ST/var/lib/m4max/ssh" -mindepth 1 -print -quit 2>/dev/null)" ]] || die "stage tree must not contain pre-generated SSH host keys"
+[[ -z "$(find "$ST/etc/nixos" \( -name '__pycache__' -o -name '*.pyc' \) -print -quit 2>/dev/null)" ]] || die "stage tree /etc/nixos must not contain __pycache__ or .pyc files"
 
 # Build combined pax tar for mke2fs -d in-place (avoids doubling 11+ GiB on disk)
 log "packing rootfs archive"

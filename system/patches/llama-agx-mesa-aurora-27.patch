@@ -1,0 +1,219 @@
+Align ggml-agx Borealis Vulkan compiler service with mesa-aurora 27.0:
+- Support aurora_icd.aarch64.json / libvulkan_aurora.so via Nix vulkan-loader and strip developer /home paths.
+- Handle mesa-aurora 27.0 hk_shader_serialize trailing first_fan_variant word (uint32 0)
+  in locate_code_tail(), requiring a preceding agx_shader_info header ({stage==5, binary_size==cs}
+  at [0x580..0x1000] bytes before code_hdr_off) so main_size inside agx_shader_info is never
+  mistaken for code_size.
+- Calibrate exact push_offset_bytes (0x368 = 872 B on mesa-aurora 27.0) via two-point (8B vs 16B)
+  hk_shader_root_descriptor_size probing when AGX_MESA_DEBUG=nopreamble omits agx3_uniform_dma spans,
+  and support mesa-aurora 27.0 nr_gprs / agx3_staging_halfs / agx3_staging_known offsets.
+- Bump AGXBIN_VERSION and SPIR-V / GLSL pre-fork cache schema tags so legacy binaries never collide.
+
+--- a/ggml/src/ggml-agx/agx-compiler.cpp
++++ b/ggml/src/ggml-agx/agx-compiler.cpp
+@@ -762,7 +762,7 @@
+         info.chip_id,
+         info.gpu_hal_generation,
+         flags_bits,
+-        0x41475833u, // cache schema v3 (Wave 10 norobust + -O0 default)
++        0x41475835u, // cache schema v5 (mesa-aurora 27.0 root push 0x368)
+     };
+     h1 = fnv1a_64(meta, sizeof(meta), h1);
+     h2 = fnv1a_64(meta, sizeof(meta), h2);
+@@ -1041,7 +1041,7 @@
+ 
+ struct agx_borealis_abi {
+     bool     calibrated         = false;
+-    uint32_t push_offset_bytes  = 0x338u; // empirically verified on ca90d8c; recalibrated live
++    uint32_t push_offset_bytes  = 0x368u; // mesa-aurora 27.0 offsetof(hk_root_descriptor_table, push); recalibrated live
+     // Relative offsets inside `struct agx_shader_info`:
+     size_t   dma_count_rel      = 0x459u;
+     size_t   dma_array_rel      = 0x45cu;
+@@ -1051,12 +1051,12 @@
+     size_t   main_size_rel      = 0x4ccu; // uint32_t main_size
+     size_t   preamble_size_rel  = 0x4d0u; // uint32_t preamble_size
+     size_t   has_preamble_rel   = 0x4d4u; // uint8_t  has_preamble
+-    size_t   nr_gprs_rel        = 0x53eu; // uint16_t nr_gprs
+-    size_t   staging_halfs_rel  = 0x542u; // uint16_t agx3_staging_halfs
+-    size_t   staging_known_rel  = 0x544u; // uint8_t  agx3_staging_known
+-    size_t   wg_size_rel        = 0x558u; // uint16_t workgroup_size[3]
+-    size_t   rodata_rel         = 0x564u; // struct agx_rodata (offset, base_uniform, size_16)
+-    size_t   stats_rel          = 0x56cu; // struct agx2_stats
++    size_t   nr_gprs_rel        = 0x554u; // uint16_t nr_gprs
++    size_t   staging_halfs_rel  = 0x558u; // uint16_t agx3_staging_halfs
++    size_t   staging_known_rel  = 0x55au; // uint8_t  agx3_staging_known
++    size_t   wg_size_rel        = 0x568u; // uint16_t workgroup_size[3]
++    size_t   rodata_rel         = 0x578u; // struct agx_rodata (offset, base_uniform, size_16)
++    size_t   stats_rel          = 0x580u; // struct agx2_stats
+     // Offset of hk_shader_info::agx3_uses_root relative to info_off (negative, before root_descriptor_size)
+     int64_t  uses_root_delta    = 0;
+     int64_t  root_uniform_delta = 0;
+@@ -1314,32 +1314,44 @@
+                              uint32_t & out_code_size,
+                              uint32_t & out_data_size) {
+     const size_t n = blob.size();
+-    if (n < 64) {
++    if (n < 0x580u + 16u) {
+         return false;
+     }
+-    // Scan backward from n - 8 for `[code_size, data_size]` where
+-    // `off + 8 + code_size + data_size == n`.
+-    // Prefer an exact match with `expected_code_size` (from VK_KHR_pipeline_executable_properties)
+-    // or a plausible code_size (>= 4, multiple of 2, ending with AGX3 STOP `0e 00 00 00` or near end).
++    // Locate the first compiled compute variant's `[code_size, data_size][code...][data...]`
++    // preceded by `agx_shader_info` (`{stage == 5, binary_size == cs}` 0x580..0x1000 bytes
++    // earlier) and followed either by EOF (legacy Mesa) or `uint32_t first_fan_variant == 0`
++    // (mesa-aurora 27.0+). Requiring `span >= 0x580` prevents `agx_shader_info::main_size`
++    // (at +0x4cc) from ever matching as a false header.
++    auto has_matching_info = [&](size_t hdr_off, uint32_t cs) -> bool {
++        const size_t max_back = std::min<size_t>(hdr_off - 4u, 4096u);
++        for (size_t span = 0x580u; span <= max_back; span += 4u) {
++            const size_t ioff = hdr_off - span;
++            if (rd_u32(blob.data() + ioff) == 5u && rd_u32(blob.data() + ioff + 4u) == cs) {
++                return true;
++            }
++        }
++        return false;
++    };
+     size_t fallback_off = 0;
+     uint32_t fallback_cs = 0, fallback_ds = 0;
+-    for (size_t off = n - 8; off >= 64; --off) {
++    for (size_t off = 0x580u; off + 8u <= n; ++off) {
+         const uint32_t cs = rd_u32(blob.data() + off);
+         const uint32_t ds = rd_u32(blob.data() + off + 4);
+-        if (cs >= 4u && cs <= n && ds <= n && (off + 8u + cs + ds == n)) {
++        const size_t end  = off + 8u + static_cast<size_t>(cs) + static_cast<size_t>(ds);
++        const bool tail_ok = (end == n) || (end + 4u <= n && rd_u32(blob.data() + end) == 0u);
++        if (cs >= 4u && (cs % 2u == 0u) && cs <= n && ds <= 1048576u && tail_ok && has_matching_info(off, cs)) {
+             if (expected_code_size != 0 && cs == expected_code_size) {
+                 out_hdr_off   = off;
+                 out_code_size = cs;
+                 out_data_size = ds;
+                 return true;
+             }
+-            if (fallback_off == 0 && (cs % 2u == 0u)) {
++            if (fallback_off == 0) {
+                 fallback_off = off;
+                 fallback_cs  = cs;
+                 fallback_ds  = ds;
+             }
+         }
+-        if (off == 64) break;
+     }
+     if (fallback_off != 0) {
+         out_hdr_off   = fallback_off;
+@@ -1358,7 +1370,7 @@
+                                    size_t & out_info_off) {
+     // Search backward from code_hdr_off (agx_shader_info is ~1500..2200 bytes long).
+     const size_t min_off = (code_hdr_off > 4096u) ? (code_hdr_off - 4096u) : 64u;
+-    for (size_t off = code_hdr_off - 8u; off >= min_off; off -= 4u) {
++    for (size_t off = (code_hdr_off > 0x580u ? code_hdr_off - 0x580u : code_hdr_off - 8u); off >= min_off; off -= 4u) {
+         const uint32_t stg = rd_u32(blob.data() + off);
+         const uint32_t bsz = rd_u32(blob.data() + off + 4u);
+         if (stg == 5u && bsz == code_size) {
+@@ -1450,13 +1462,57 @@
+         }
+     }
+ 
++    // When `AGX_MESA_DEBUG=nopreamble` compiles without `agx3_uniform_dma` spans,
++    // `hk_shader_root_descriptor_size` (`info_off - 4`) equals `ALIGN_POT(push_off + N, 16)`.
++    // Comparing N=8 vs N=16 disambiguates 16B-aligned (`rds_8 == rds_16` -> `rds_16 - 16`)
++    // from 8B-aligned (`rds_8 + 16 == rds_16` -> `rds_8 - 8`, e.g. 0x368 on mesa-aurora 27.0).
++    bool found_push = found_dma;
++    if (!found_push && info_off >= 4u) {
++        const uint32_t rds_16 = rd_u32(blob.data() + info_off - 4u);
++        if (rds_16 >= 0x100u + 16u && rds_16 <= 4096u && (rds_16 % 16u == 0u)) {
++            static const char * kCalibGlsl8 = R"GLSL(
++#version 450
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer OutBuf { uint data[]; };
++layout(push_constant) uniform PC { uint64_t out_addr; } pc;
++void main() { OutBuf(pc.out_addr).data[gl_LocalInvocationIndex] = 1u; }
++)GLSL";
++            agx_compile_opts opts8{};
++            opts8.push_constant_bytes = 8u;
++            std::vector<uint32_t> spv8;
++            std::string err8;
++            std::vector<uint8_t> blob8;
++            size_t hdr8 = 0, ioff8 = 0;
++            uint32_t cs8 = 0, ds8 = 0;
++            if (run_glsl_to_spirv(kCalibGlsl8, "", opts8, spv8, err8) &&
++                extract_shader_ext_blob(vk, spv8.data(), spv8.size(), "main", 8u, blob8) &&
++                locate_code_tail(blob8, 0u, hdr8, cs8, ds8) &&
++                locate_agx_shader_info(blob8, hdr8, cs8, ioff8) &&
++                ioff8 >= 4u) {
++                const uint32_t rds_8 = rd_u32(blob8.data() + ioff8 - 4u);
++                if (rds_8 + 16u == rds_16) {
++                    vk.abi.push_offset_bytes = rds_8 - 8u;
++                    found_push = true;
++                } else if (rds_8 == rds_16) {
++                    vk.abi.push_offset_bytes = rds_16 - 16u;
++                    found_push = true;
++                }
++            }
++        }
++    }
++
+     // 2. Locate `workgroup_size[3] == {32, 1, 1}`
+     for (size_t rel = vk.abi.main_size_rel; rel + 6 <= (code_hdr_off - info_off); rel += 2) {
+         const uint8_t * p = blob.data() + info_off + rel;
+         if (rd_u16(p) == 32u && rd_u16(p + 2) == 1u && rd_u16(p + 4) == 1u) {
+             vk.abi.wg_size_rel = rel;
+-            // `agx3_staging_known` sits 20 bytes before `workgroup_size`, `agx3_staging_halfs` 22 bytes before, `nr_gprs` 26 bytes before.
+-            if (rel >= 26u && blob[info_off + rel - 20u] == 1u) {
++            if (rel >= 20u && blob[info_off + rel - 14u] == 1u) {
++                vk.abi.nr_gprs_rel       = rel - 20u;
++                vk.abi.staging_halfs_rel = rel - 16u;
++                vk.abi.staging_known_rel = rel - 14u;
++            } else if (rel >= 26u && blob[info_off + rel - 20u] == 1u) {
+                 vk.abi.nr_gprs_rel       = rel - 26u;
+                 vk.abi.staging_halfs_rel = rel - 22u;
+                 vk.abi.staging_known_rel = rel - 20u;
+@@ -1477,7 +1533,7 @@
+         }
+     }
+ 
+-    vk.abi.calibrated = found_dma;
++    vk.abi.calibrated = found_push;
+     AGX_LOG_INFO("Borealis ABI calibrated: push_offset=0x%x (%u B), dma_rel=0x%zx, wg_rel=0x%zx, stats_rel=0x%zx",
+                  vk.abi.push_offset_bytes, vk.abi.push_offset_bytes,
+                  vk.abi.dma_array_rel, vk.abi.wg_size_rel, vk.abi.stats_rel);
+@@ -1490,7 +1546,7 @@
+     // Point Vulkan loader directly at Borealis Asahi ICD if not overridden
+     if (!std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
+         const char * default_icds[] = {
+-            "/home/astaff/llama/mesa-retest-20261125/install/share/vulkan/icd.d/asahi_icd.aarch64.json",
++            "/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json",
+             "/run/opengl-driver/share/vulkan/icd.d/asahi_icd.aarch64.json",
+         };
+         for (const char * icd_json : default_icds) {
+@@ -1548,7 +1604,8 @@
+     if (const char * env_icd = std::getenv("AGX_VULKAN_ICD_LIB"); env_icd && env_icd[0]) {
+         vk_candidates.push_back(env_icd);
+     }
+-    vk_candidates.push_back("/home/astaff/llama/mesa-retest-20261125/install/lib/libvulkan_asahi.so");
++    vk_candidates.push_back("@VULKAN_LOADER_LIB@");
++    vk_candidates.push_back("/run/opengl-driver/lib/libvulkan_aurora.so");
+     vk_candidates.push_back("libvulkan.so.1");
+     vk_candidates.push_back("/run/current-system/sw/lib/libvulkan.so.1");
+     vk_candidates.push_back("/run/opengl-driver/lib/libvulkan_asahi.so");
+@@ -1781,7 +1838,7 @@
+ };
+ 
+ constexpr uint32_t AGXBIN_MAGIC   = 0x33584741u; // "AGX3"
+-constexpr uint32_t AGXBIN_VERSION = 4u;
++constexpr uint32_t AGXBIN_VERSION = 5u;
+ 
+ static bool save_agxbin(const std::string & path,
+                         const agx_kernel & k,
+@@ -2163,7 +2220,7 @@
+         info.chip_id,
+         info.gpu_hal_generation,
+         flags_bits,
+-        0x41475847u, // GLSL pre-fork cache schema v1 ("AGXG")
++        0x41475849u, // GLSL pre-fork cache schema v3 (mesa-aurora 27.0 root push 0x368)
+     };
+     h1 = fnv1a_64(meta, sizeof(meta), h1);
+     h2 = fnv1a_64(meta, sizeof(meta), h2);

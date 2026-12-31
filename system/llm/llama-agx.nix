@@ -9,6 +9,7 @@
 , fetchFromGitHub
 , libdrm
 , curl
+, vulkan-loader
 , llamaSrc ? (let pin = import ../llama-cpp-source.nix; in fetchFromGitHub { inherit (pin) owner repo rev hash; })
 }:
 
@@ -28,7 +29,15 @@ stdenv.mkDerivation {
     glslang
     libdrm
     curl
+    vulkan-loader
   ];
+
+  patches = [ ../patches/llama-agx-mesa-aurora-27.patch ];
+
+  postPatch = ''
+    substituteInPlace ggml/src/ggml-agx/agx-compiler.cpp \
+      --replace-fail '@VULKAN_LOADER_LIB@' '${vulkan-loader}/lib/libvulkan.so.1'
+  '';
 
   cmakeFlags = [
     "-DGGML_AGX=ON"
@@ -48,6 +57,18 @@ stdenv.mkDerivation {
           --set-default GGML_AGX_KERNEL_DIR "$out/share/ggml-agx/kernels"
       fi
     done
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    "$out/bin/llama-cli" --version >/dev/null
+    "$out/bin/llama-server" --version >/dev/null
+    test -x "$out/bin/llama-bench"
+    ! grep -qa '/home/astaff' "$out/lib/libggml-agx.so"*
+    grep -qa 'aurora_icd.aarch64.json' "$out/lib/libggml-agx.so"*
+    grep -qa 'libvulkan_aurora.so' "$out/lib/libggml-agx.so"*
+    runHook postInstallCheck
   '';
 
   meta = with lib; {

@@ -15,7 +15,12 @@
 stdenv.mkDerivation {
   pname = "pw-isp-dewarp";
   version = "1.0.0";
-  src = ./.;
+  src = lib.cleanSourceWith {
+    src = ./.;
+    filter = name: _type:
+      let b = baseNameOf (toString name);
+      in !(lib.elem b [ "build" ".direnv" ] || lib.hasPrefix "result" b);
+  };
 
   nativeBuildInputs = [
     meson
