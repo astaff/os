@@ -33,7 +33,13 @@ let
         exec ${pkgs.bashInteractive}/bin/bash -l
       fi
     ''}
-    exec niri-session "$@"
+    # Keep VT1 pitch-black and route niri-session's stdout/stderr (e.g. systemd's
+    # orange `Calling import-environment without a list of variable names is deprecated.`
+    # warning) into journald instead of flashing on fbcon before niri acquires KMS.
+    if [ -t 1 ]; then
+      printf '\033[2J\033[H\033[?25l'
+    fi
+    exec ${pkgs.systemd}/bin/systemd-cat -t niri-session niri-session "$@"
   '';
 in
 {

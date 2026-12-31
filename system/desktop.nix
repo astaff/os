@@ -161,6 +161,7 @@ in
     description = "Default rustup to the latest stable Rust";
     wantedBy = [ "default.target" ];
     after = [ "network-online.target" ];
+    unitConfig.ConditionUser = "!@system";
     serviceConfig = {
       Type = "oneshot";
       ExecStart = toString (pkgs.writeShellScript "rustup-default-stable" ''
