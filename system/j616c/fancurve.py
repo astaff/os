@@ -32,7 +32,10 @@ EMA_TAU_DOWN_S = 10.0
 RAMP_UP_RPM_PER_S = 350.0
 RAMP_DOWN_RPM_PER_S = 150.0
 READBACK_SETTLE_S = 3.0
-AUTO_SETTLE_S = 2.0
+AUTO_SETTLE_S = 6.0
+ERROR_BACKOFF_BASE_S = 15.0
+ERROR_BACKOFF_MAX_S = 60.0
+MAX_SENSOR_MISSES = 2
 TARGET_DRIFT_RPM = 150
 DESYNC_SAMPLES = 3
 RESYNC_COOLDOWN_S = 30.0
@@ -236,7 +239,14 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     current = {label: 0 for label in fans}
     last_write = {label: 0.0 for label in fans}
     last_change = {label: 0.0 for label in fans}
-    last_auto = 0.0
+    # Start with a full post-AUTO settle window so a daemon restart right after
+    # SIGTERM handback (Ftst=0) lets the M4 Max SMC finish re-entering SYSTEM (3)
+    # before any manual Ftst=1 takeover is attempted.
+    last_auto = time.monotonic()
+    backoff_until = 0.0
+    error_streak = 0
+    sensor_misses = 0
+    last_valid_raw = None
     desync_streak = 0
     last_resync = None
     resync_count = 0
@@ -255,7 +265,15 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     prev_mono = None
     try:
         while not stop:
-            raw_temp = hottest_sensor(hwmon_root)
+            raw_sample = hottest_sensor(hwmon_root)
+            if raw_sample is None:
+                sensor_misses += 1
+                raw_temp = last_valid_raw if (last_valid_raw is not None and sensor_misses <= MAX_SENSOR_MISSES) else None
+            else:
+                sensor_misses = 0
+                last_valid_raw = raw_sample
+                raw_temp = raw_sample
+
             now = round(uptime(uptime_file), 1)
             mono_now = time.monotonic()
             dt_s = 0.0 if prev_mono is None else (mono_now - prev_mono)
@@ -263,59 +281,97 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
             ema_temp = smooth_temp(raw_temp, ema_temp, dt_s)
             temp = ema_temp
             urgent = raw_temp is None or raw_temp >= EMERGENCY_C
-            wants = desired_targets(temp, mono_now, minima, maxima, current, ctx)
-            for label, fan in fans.items():
-                manual = current[label] > 0
-                want = smooth_target(
-                    wants[label],
-                    current[label],
-                    mono_now - last_change[label],
-                    minima[label],
-                    maxima[label],
-                    urgent=urgent,
-                )
-                if want == 0 and manual:
-                    res = write_target(fan, 0)
-                    current[label] = 0
-                    last_write[label] = 0.0
-                    last_change[label] = mono_now
-                    last_auto = mono_now
-                    state['curve_writes'].append([now, label, 0, res])
-                elif want > 0:
-                    if (
-                        not manual
-                        and last_auto > 0.0
-                        and (mono_now - last_auto) < AUTO_SETTLE_S
-                        and not urgent
-                        and (temp is None or temp < CURVE_URGENT_C)
-                    ):
-                        continue
-                    change_due = (
-                        not manual
-                        or abs(want - current[label]) >= CURVE_STEP
-                        or (want == minima[label] and current[label] != minima[label])
-                        or (want == maxima[label] and current[label] != maxima[label])
-                    )
-                    refresh_due = manual and (mono_now - last_write[label]) >= refresh_s
-                    if change_due or refresh_due:
-                        target_val = want if change_due else current[label]
-                        res = write_target(fan, target_val)
-                        if res == 'ok':
-                            if target_val != current[label]:
-                                last_change[label] = mono_now
-                            current[label] = target_val
-                            last_write[label] = mono_now
-                        if change_due or res != 'ok':
-                            state['curve_writes'].append([now, label, target_val, res])
-                del state['curve_writes'][:-120]
 
+            any_manual = any(v > 0 for v in current.values())
+            if not any_manual and raw_temp is not None and raw_temp < CURVE_OFF_C:
+                error_streak = 0
+                backoff_until = 0.0
+
+            pre_targets = {label: read_attr(f, 'target') for label, f in fans.items()}
+            wants = desired_targets(temp, mono_now, minima, maxima, current, ctx)
+
+            in_backoff = (not any_manual) and (mono_now < backoff_until)
+            smc_already_higher = (
+                not any_manual
+                and any(wants[l] > 0 for l in fans)
+                and all(pre_targets[l] is not None and pre_targets[l] >= wants[l] for l in fans)
+            )
+
+            if not in_backoff and not smc_already_higher:
+                for label, fan in fans.items():
+                    manual = current[label] > 0
+                    call_mono = time.monotonic()
+                    want = smooth_target(
+                        wants[label],
+                        current[label],
+                        call_mono - last_change[label],
+                        minima[label],
+                        maxima[label],
+                        urgent=urgent,
+                    )
+                    if want == 0 and manual:
+                        res = write_target(fan, 0)
+                        post_mono = time.monotonic()
+                        current[label] = 0
+                        last_write[label] = 0.0
+                        last_change[label] = post_mono
+                        last_auto = post_mono
+                        state['curve_writes'].append([round(uptime(uptime_file), 1), label, 0, res])
+                    elif want > 0:
+                        if not manual and last_auto > 0.0 and (call_mono - last_auto) < AUTO_SETTLE_S:
+                            continue
+                        change_due = (
+                            not manual
+                            or abs(want - current[label]) >= CURVE_STEP
+                            or (want == minima[label] and current[label] != minima[label])
+                            or (want == maxima[label] and current[label] != maxima[label])
+                        )
+                        refresh_due = manual and (call_mono - last_write[label]) >= refresh_s
+                        if change_due or refresh_due:
+                            target_val = want if change_due else current[label]
+                            res = write_target(fan, target_val)
+                            post_mono = time.monotonic()
+                            if res == 'ok':
+                                error_streak = 0
+                                backoff_until = 0.0
+                                if target_val != current[label]:
+                                    last_change[label] = post_mono
+                                current[label] = target_val
+                                last_write[label] = post_mono
+                                if change_due:
+                                    state['curve_writes'].append([round(uptime(uptime_file), 1), label, target_val, res])
+                            else:
+                                state['curve_writes'].append([round(uptime(uptime_file), 1), label, target_val, res])
+                                error_streak += 1
+                                backoff_s = min(
+                                    ERROR_BACKOFF_MAX_S,
+                                    ERROR_BACKOFF_BASE_S * (2 ** min(error_streak - 1, 2)),
+                                )
+                                # Release any sibling fan so Ftst returns to 0 and Apple's SMC
+                                # thermal loop runs uninterrupted during backoff.
+                                for other_label, other_fan in fans.items():
+                                    if current[other_label] > 0:
+                                        r2 = write_target(other_fan, 0)
+                                        current[other_label] = 0
+                                        last_write[other_label] = 0.0
+                                        last_change[other_label] = time.monotonic()
+                                        state['curve_writes'].append(
+                                            [round(uptime(uptime_file), 1), other_label, 0, 'backoff:' + r2]
+                                        )
+                                done_mono = time.monotonic()
+                                last_auto = done_mono
+                                backoff_until = done_mono + backoff_s
+                                break
+                    del state['curve_writes'][:-120]
+
+            post_loop_mono = time.monotonic()
             # Detect silent SMC override / lost manual lock (e.g. after a failed
             # kernel relock or suspend/resume) once SMC readback has had
             # READBACK_SETTLE_S to latch our last target change.
             actual_targets = {label: read_attr(f, 'target') for label, f in fans.items()}
             drifted = any(
                 current[label] > 0
-                and (mono_now - last_change[label]) >= READBACK_SETTLE_S
+                and (post_loop_mono - last_change[label]) >= READBACK_SETTLE_S
                 and actual_targets[label] is not None
                 and actual_targets[label] < current[label] - TARGET_DRIFT_RPM
                 for label in fans
@@ -324,24 +380,25 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 desync_streak += 1
             else:
                 desync_streak = 0
-            if desync_streak >= DESYNC_SAMPLES and (last_resync is None or (mono_now - last_resync) >= RESYNC_COOLDOWN_S):
-                last_resync = mono_now
+            if desync_streak >= DESYNC_SAMPLES and (last_resync is None or (post_loop_mono - last_resync) >= RESYNC_COOLDOWN_S):
+                last_resync = post_loop_mono
                 desync_streak = 0
                 resync_count += 1
                 for label, fan in fans.items():
                     res = write_target(fan, 0)
                     current[label] = 0
                     last_write[label] = 0.0
-                    last_change[label] = mono_now
-                    last_auto = mono_now
-                    state['curve_writes'].append([now, label, 0, 'resync:' + res])
+                    last_change[label] = time.monotonic()
+                    last_auto = last_change[label]
+                    state['curve_writes'].append([round(uptime(uptime_file), 1), label, 0, 'resync:' + res])
                 del state['curve_writes'][:-120]
                 ctx['hot_streak'] = CURVE_ENTER_SAMPLES
 
             speeds = {label: read_attr(f, 'input') for label, f in fans.items()}
             any_manual = any(v > 0 for v in current.values())
+            rem_backoff = max(0.0, backoff_until - time.monotonic()) if not any_manual else 0.0
             state.update(
-                uptime=now,
+                uptime=round(uptime(uptime_file), 1),
                 hot_c=round(temp, 2) if temp is not None else None,
                 raw_hot_c=round(raw_temp, 2) if raw_temp is not None else None,
                 targets=dict(current),
@@ -349,9 +406,10 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 speeds=speeds,
                 manual=any_manual,
                 resyncs=resync_count,
+                smc_backoff_s=round(rem_backoff, 1),
             )
             atomic_json(state_path, state)
-            time.sleep(1.0 if (any_manual or urgent or (temp is not None and temp >= CURVE_OFF_C)) else 2.0)
+            time.sleep(2.0 if rem_backoff > 0.0 else (1.0 if (any_manual or urgent or (temp is not None and temp >= CURVE_OFF_C)) else 2.0))
     finally:
         handback = {}
         for label, fan in fans.items():
