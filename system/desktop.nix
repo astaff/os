@@ -52,6 +52,34 @@ in
   ];
 
   programs.niri.enable = true;
+
+  # Quickshell can miss hicolor on a fresh profile and then guess an SVG
+  # relative to Exec, which often lives in a different store output. Expose
+  # the merged app icons in Qt's unthemed fallback, preserving existing files.
+  environment.extraSetup = ''
+    pixmaps="$out/share/pixmaps"
+    mkdir -p "$pixmaps"
+    for icon in "$out"/share/icons/hicolor/{scalable,256x256,128x128,96x96,64x64,48x48,32x32,24x24,16x16}/apps/*.{svg,png}; do
+      [ -f "$icon" ] || continue
+      name=$(basename "$icon")
+      stem="$pixmaps/''${name%.*}"
+      if [ ! -e "$stem.svg" ] && [ ! -e "$stem.png" ]; then
+        ln -s "$icon" "$pixmaps/$name"
+      fi
+    done
+    # Orca uses different names for its desktop ID, window class and icon.
+    for alias in com.orcaslicer.OrcaSlicer orca-slicer; do
+      if [ -f "$pixmaps/OrcaSlicer.png" ] && [ ! -e "$pixmaps/$alias.png" ]; then
+        ln -s OrcaSlicer.png "$pixmaps/$alias.png"
+      fi
+    done
+    # Zenity ships an icon but omits the key in its hidden helper entry.
+    zenity="$out/share/applications/org.gnome.Zenity.desktop"
+    if [ -f "$zenity" ] && ! grep -q '^Icon=' "$zenity"; then
+      sed -i '/^\[Desktop Entry\]$/a Icon=zenity' "$zenity"
+    fi
+  '';
+
   programs.dux-shell = {
     enable = true;
     plugins.sysDash.src = osDefaults.dmsPlugins.sysDash;
@@ -261,6 +289,13 @@ in
     browser
     zoomWebApp
     ghostty
+    (pkgs.runCommandLocal "desktop-symbolic-icons" { } ''
+      icons=${pkgs.adwaita-icon-theme}/share/icons/Adwaita/symbolic
+      mkdir -p "$out/share/pixmaps"
+      ln -s "$icons/devices/auth-fingerprint-symbolic.svg" "$out/share/pixmaps/auth-fingerprint.svg"
+      ln -s "$icons/legacy/utilities-terminal-symbolic.svg" "$out/share/pixmaps/utilities-terminal.svg"
+      ln -s "$icons/categories/applications-system-symbolic.svg" "$out/share/pixmaps/"
+    '')
     vscode
     orca-slicer
     (mpv.override {

@@ -10,6 +10,22 @@ let
     lib.optionalAttrs softwareEgl { NIRI_ALLOW_SOFTWARE_EGL = "1"; }
     // lib.optionalAttrs (host.gbmSoftware or false) { GBM_ALWAYS_SOFTWARE = "1"; };
 
+  # Keep the packaged login-shell and shutdown logic. Import only desktop
+  # variables into the user manager instead of the deprecated blanket import.
+  loginVariables = lib.concatStringsSep " " [
+    "PATH" "LANG" "SSH_AUTH_SOCK" "XDG_DATA_DIRS" "XDG_CONFIG_DIRS"
+    "XDG_SESSION_ID" "XDG_SEAT" "XDG_VTNR" "XDG_SESSION_CLASS"
+    "XDG_SESSION_DESKTOP" "XDG_SESSION_TYPE" "XDG_CURRENT_DESKTOP"
+    "QT_QPA_PLATFORM" "QT_QPA_PLATFORMTHEME" "QT_QPA_PLATFORMTHEME_QT6"
+    "NIXOS_OZONE_WL" "XCURSOR_THEME" "XCURSOR_SIZE"
+  ];
+  niriSession = pkgs.runCommandLocal "niri-login-session" { } ''
+    substitute ${pkgs.niri}/bin/niri-session "$out" \
+      --replace-fail 'systemctl --user import-environment' \
+        'systemctl --user import-environment ${loginVariables}'
+    chmod +x "$out"
+  '';
+
   niriSessionGuarded = pkgs.writeShellScriptBin "niri-session-guarded" ''
     set -u
     ${lib.optionalString (!softwareEgl) ''
@@ -33,13 +49,11 @@ let
         exec ${pkgs.bashInteractive}/bin/bash -l
       fi
     ''}
-    # Keep VT1 pitch-black and route niri-session's stdout/stderr (e.g. systemd's
-    # orange `Calling import-environment without a list of variable names is deprecated.`
-    # warning) into journald instead of flashing on fbcon before niri acquires KMS.
+    # Keep session diagnostics in the journal until Niri acquires KMS.
     if [ -t 1 ]; then
       printf '\033[2J\033[H\033[?25l'
     fi
-    exec ${pkgs.systemd}/bin/systemd-cat -t niri-session niri-session "$@"
+    exec ${pkgs.systemd}/bin/systemd-cat -t niri-session ${niriSession} "$@"
   '';
 in
 {

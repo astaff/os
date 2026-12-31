@@ -53,7 +53,15 @@ let
   '';
 in
 {
-  environment.systemPackages = [ hexPkg ];
+  # Make the tray mark available before the shell caches icon lookups on
+  # first login. Hex otherwise writes it into the user's data dir at runtime.
+  environment.systemPackages = [
+    hexPkg
+    (pkgs.runCommandLocal "hex-tray-icon" { } ''
+      install -Dm644 ${inputs.hex}/resources/linux/tray-symbolic.svg \
+        "$out/share/icons/hicolor/scalable/apps/anomaly.hex-symbolic.svg"
+    '')
+  ];
 
   systemd.user.services.hex = {
     description = "Hex local voice dictation";

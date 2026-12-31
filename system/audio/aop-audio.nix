@@ -86,10 +86,11 @@ in {
     wantedBy = [ "pipewire.service" ];
     path = tools;
   };
-  systemd.user.services.speakerguardd-v2-ready = {
-    wantedBy = [ "graphical-session-pre.target" ];
-    path = tools;
-  };
+  # Start audio in parallel with Niri. The optional wait-ready job only
+  # delays desktop presentation. Keep graph-user before PipeWire and the
+  # supervisor, kernel limits and seat checks in charge of speaker safety.
+  systemd.user.services.speakerguardd-v2-ready.wantedBy = lib.mkForce [ ];
+  systemd.user.services.niri.wants = [ "pipewire.service" ];
 
   systemd.services.aurora-speaker-upgrade = {
     after = [ "os-firstboot.service" ];
