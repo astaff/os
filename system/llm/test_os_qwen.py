@@ -1,7 +1,10 @@
-"""Unit & local HTTP resume tests for os-qwen (`python3 -B -m unittest discover -s system/llm`)."""
+"""Unit, state-machine, and local HTTP tests for os-qwen (`python3 -B -m unittest discover -s system/llm`)."""
+import gzip
 import hashlib
 import http.server
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import socketserver
@@ -27,7 +30,8 @@ class ConsentAndRecoveryTests(unittest.TestCase):
         self.p_extra = patch.object(q, "EXTRA_DIRS", [])
         self.p_consent = patch.object(q, "CONSENT", root / "local/requested")
         self.p_asked = patch.object(q, "ASKED", root / "local/asked")
-        for p in (self.p_shared, self.p_local, self.p_extra, self.p_consent, self.p_asked):
+        self.p_qs = patch.object(q, "can_use_quickshell", return_value=False)
+        for p in (self.p_shared, self.p_local, self.p_extra, self.p_consent, self.p_asked, self.p_qs):
             p.start()
             self.addCleanup(p.stop)
         self.service = patch.object(q, "service").start()
@@ -113,6 +117,207 @@ class ConsentAndRecoveryTests(unittest.TestCase):
             self.assertIn(str(ud_dir / "mtp-Qwen4-35B-A3B-Q4_0.gguf"), cmd)
             self.assertIn("0xffe0", cmd)
             self.assertIn("2048", cmd)
+
+
+class WebUiVerificationAndBackendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.ud_dir = root / "models"
+        self.ud_dir.mkdir()
+        (self.ud_dir / "s1.gguf").write_bytes(b"1234")
+        (self.ud_dir / "s2.gguf").write_bytes(b"56789")
+        self.patches = [
+            patch.object(q, "SHARED", root / "shared"),
+            patch.object(q, "LOCAL", root / "local"),
+            patch.object(q, "CONSENT", root / "local/requested"),
+            patch.object(q, "ASKED", root / "local/asked"),
+            patch.object(q, "UD_SHARDS", (("s1.gguf", 4), ("s2.gguf", 5))),
+            patch.object(q, "EXTRA_DIRS", [self.ud_dir]),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_webui_ready_rejects_json_404_and_accepts_gzipped_html(self):
+        mode = {"root": "404_json"}
+        seen_accept_encoding: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"ok"}')
+                    return
+                seen_accept_encoding.append(self.headers.get("Accept-Encoding", ""))
+                if mode["root"] == "404_json":
+                    body = b'{"error":{"message":"File Not Found","type":"not_found_error","code":404}}'
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif mode["root"] == "200_json":
+                    body = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    raw_html = b"<!doctype html><html><head><title>Llama Chat</title></head><body>ok</body></html>"
+                    gz = gzip.compress(raw_html)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(gz)))
+                    self.end_headers()
+                    self.wfile.write(gz)
+
+        class ReusableTCPServer(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        with ReusableTCPServer(("127.0.0.1", 0), Handler) as srv:
+            port = srv.server_address[1]
+            url = f"http://127.0.0.1:{port}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with patch.object(q, "SERVER_URL", url), patch.object(q, "spawn_detached") as mock_spawn:
+                    self.assertTrue(q.server_healthy(url))
+                    ok, err = q.webui_ready(url)
+                    self.assertFalse(ok)
+                    self.assertIn("404", err)
+                    # spawn_chat_window MUST refuse to open Chrome onto a 404 page
+                    chat_ok, chat_err = q.spawn_chat_window()
+                    self.assertFalse(chat_ok)
+                    self.assertIn("404", chat_err)
+                    mock_spawn.assert_not_called()
+
+                    mode["root"] = "200_json"
+                    ok2, _ = q.webui_ready(url)
+                    self.assertFalse(ok2)
+
+                    mode["root"] = "200_gzip_html"
+                    ok3, err3 = q.webui_ready(url)
+                    self.assertTrue(ok3, err3)
+                    self.assertTrue(any("gzip" in h for h in seen_accept_encoding))
+
+                    with patch.object(q, "find_chrome", return_value="/usr/bin/google-chrome-stable"):
+                        mock_spawn.return_value = True
+                        chat_ok2, chat_err2 = q.spawn_chat_window()
+                        self.assertTrue(chat_ok2, chat_err2)
+                        mock_spawn.assert_called_once_with(
+                            ["/usr/bin/google-chrome-stable", f"--app={url}"]
+                        )
+            finally:
+                srv.shutdown()
+
+    def test_parse_startup_progress_tracks_all_four_gpu_stages(self):
+        s1, p1, h1, _ = q.parse_startup_progress(
+            "[ggml-agx] Opened Apple M4 Max (G16C B1, 40c AGX3)",
+            0,
+            40_000_000_000,
+            False,
+            False,
+        )
+        self.assertEqual(s1, 1)
+        self.assertGreaterEqual(p1, 0.15)
+        self.assertIn("AGX3", h1)
+
+        s2, p2, _h2, _ = q.parse_startup_progress(
+            "[ggml-agx] Opened Apple M4 Max\n0.00.007.340 I srv load_model: loading model '/models/qwen4.gguf'",
+            20_000_000_000,
+            40_000_000_000,
+            False,
+            False,
+        )
+        self.assertEqual(s2, 2)
+        self.assertGreater(p2, 0.45)
+        self.assertLess(p2, 0.80)
+
+        s3, p3, _h3, _ = q.parse_startup_progress(
+            "load_model: loading model\nloading draft model 'mtp.gguf'\nloaded multimodal model 'mmproj.gguf'",
+            38_000_000_000,
+            40_000_000_000,
+            False,
+            False,
+        )
+        self.assertEqual(s3, 3)
+        self.assertGreaterEqual(p3, 0.82)
+
+        s4, p4, _h4, _ = q.parse_startup_progress(
+            "model loaded\nlistening on http://127.0.0.1:8080",
+            40_000_000_000,
+            40_000_000_000,
+            True,
+            False,
+        )
+        self.assertEqual(s4, 4)
+        self.assertGreaterEqual(p4, 0.94)
+
+        s5, p5, _h5, _ = q.parse_startup_progress("listening on", 40_000_000_000, 40_000_000_000, True, True)
+        self.assertEqual(s5, 4)
+        self.assertEqual(p5, 1.0)
+
+    def test_backend_self_heals_stale_404_server_and_stops_cleanly(self):
+        buf = io.StringIO()
+        with (
+            patch.object(q.sys, "stdout", buf),
+            patch.object(q, "service") as mock_service,
+            patch.object(q, "query_unit_props", return_value={"ActiveState": "active", "MemoryCurrent": str(48 * q.GIB)}),
+            patch.object(q, "query_unit_journal", return_value="listening on http://127.0.0.1:8080"),
+            patch.object(q, "server_healthy", return_value=True),
+            patch.object(q, "webui_ready", return_value=(False, "HTTP 404")),
+        ):
+            b = q.LocalAiBackend(welcome=False, manage=True)
+            b.bootstrap()
+            mock_service.assert_called_once_with("restart", q.SERVER_UNIT)
+
+            mock_service.reset_mock()
+            b.handle_cmd(json.dumps({"cmd": "stop_server"}))
+            mock_service.assert_called_once_with("stop", q.SERVER_UNIT)
+
+    def test_backend_cold_start_auto_opens_when_webui_becomes_ready(self):
+        buf = io.StringIO()
+        state = {"active": "inactive", "healthy": False, "ui_ok": False}
+
+        def fake_props(_unit):
+            return {"ActiveState": state["active"], "MemoryCurrent": str(24 * q.GIB)}
+
+        with (
+            patch.object(q.sys, "stdout", buf),
+            patch.object(q, "service") as mock_service,
+            patch.object(q, "query_unit_props", side_effect=fake_props),
+            patch.object(q, "query_unit_journal", return_value="load_model: loading model"),
+            patch.object(q, "server_healthy", side_effect=lambda **_kw: state["healthy"]),
+            patch.object(q, "webui_ready", side_effect=lambda **_kw: (state["ui_ok"], "")),
+            patch.object(q, "spawn_chat_window", return_value=(True, "")) as mock_chat,
+            patch.object(q.time, "sleep"),
+        ):
+            b = q.LocalAiBackend(welcome=False, manage=False)
+            b.bootstrap()
+            mock_service.assert_called_once_with("start", q.SERVER_UNIT)
+
+            state["active"] = "active"
+            b.tick()
+            events = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(events[-1]["view"], "starting")
+            mock_chat.assert_not_called()
+
+            state["healthy"] = True
+            state["ui_ok"] = True
+            b.tick()
+            mock_chat.assert_called_once()
+            events = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(events[-1]["event"], "close")
+            self.assertFalse(b.running)
 
 
 class RealCurlResumeTest(unittest.TestCase):

@@ -10,6 +10,9 @@
 , python3
 , glslang
 , fetchFromGitHub
+, fetchNpmDeps
+, nodejs_latest
+, npmHooks
 , libdrm
 , curl
 , vulkan-loader
@@ -33,6 +36,8 @@ stdenv.mkDerivation {
   nativeBuildInputs = [
     cmake
     ninja
+    nodejs_latest
+    npmHooks.npmConfigHook
     pkg-config
     makeWrapper
     patchelf
@@ -40,6 +45,17 @@ stdenv.mkDerivation {
     blood
     glslang
   ];
+
+  npmRoot = "ui/apps/chat";
+  npmDepsHash = "sha256-7xZK5hFUsVuhStLH+LHDaJWPwanbfkTY6pPrvuYLyLs=";
+  npmDeps = fetchNpmDeps {
+    name = "llama-cpp-agx-e46a94b1-npm-deps";
+    src = llamaSrc;
+    preBuild = ''
+      pushd ui/apps/chat
+    '';
+    hash = "sha256-7xZK5hFUsVuhStLH+LHDaJWPwanbfkTY6pPrvuYLyLs=";
+  };
 
   buildInputs = [
     glslang
@@ -66,6 +82,12 @@ stdenv.mkDerivation {
   '';
 
   preConfigure = ''
+    echo "=== Building embedded Llama Chat Web UI (ui/apps/chat/dist) ==="
+    pushd ui/apps/chat
+    LLAMA_BUILD_NUMBER=9800 npm run build
+    test -f dist/index.html
+    popd
+
     export XDG_CACHE_HOME="$TMPDIR/blood-cache"
     export AGB_STAGE="$TMPDIR/agx-blood-stage"
     mkdir -p "$AGB_STAGE"
@@ -126,6 +148,8 @@ stdenv.mkDerivation {
     "-DLLAMA_BUILD_TESTS=OFF"
     "-DLLAMA_BUILD_EXAMPLES=OFF"
     "-DLLAMA_BUILD_SERVER=ON"
+    "-DLLAMA_BUILD_NUMBER=9800"
+    "-DLLAMA_BUILD_COMMIT=e46a94b1"
     "-DGGML_NATIVE=OFF"
   ];
 
@@ -180,6 +204,8 @@ stdenv.mkDerivation {
     ! grep -qa "$TMPDIR" "$out/lib/libggml-agx.so"* "$out/lib/libagx_policy.so"
     grep -qa 'aurora_icd.aarch64.json' "$out/lib/libggml-agx.so"*
     grep -qa 'libvulkan_aurora.so' "$out/lib/libggml-agx.so"*
+    grep -q '^#define LLAMA_UI_HAS_ASSETS 1$' ui/apps/chat/ui.h
+    grep -q '"index.html"' ui/apps/chat/ui.cpp
     runHook postInstallCheck
   '';
 

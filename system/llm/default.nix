@@ -131,17 +131,26 @@ let
     name = "os-qwen.py";
   };
 
+  # Place LocalAi.qml inside its own store directory so Quickshell's QML
+  # directory scanner only indexes 1 file instead of walking /nix/store.
+  osQwenQmlDir = pkgs.runCommand "os-qwen-qml" { } ''
+    install -Dm644 ${./LocalAi.qml} "$out/LocalAi.qml"
+  '';
+
   osQwen = pkgs.writeShellApplication {
     name = "os-qwen";
     runtimeInputs = [
       cfg.package
+      pkgs.quickshell
+      pkgs.niri
       pkgs.curl
       pkgs.ghostty
-      pkgs.zenity
       pkgs.libnotify
       pkgs.systemd
+      pkgs.coreutils
     ];
     text = ''
+      export OS_QWEN_QML="${osQwenQmlDir}/LocalAi.qml"
       exec ${pkgs.python3}/bin/python3 -I -B ${osQwenPy} "$@"
     '';
   };
@@ -184,6 +193,7 @@ in
           after = [ "graphical-session.target" ];
           partOf = [ "graphical-session.target" ];
           wantedBy = [ "graphical-session.target" ];
+          path = [ "/run/current-system/sw" ];
           unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
           serviceConfig = {
             Type = "simple";
