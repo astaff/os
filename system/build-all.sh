@@ -5,7 +5,8 @@
 #
 # Usage:
 #   ./system/build-all.sh [options]
-#     --out <dir>            Output root (default: ./build/release)
+#     --out <dir>            Output bundle directory (default: ./build/release)
+#     --stage1 <path>        Optional Stage 1 m1n1.macho to verify and bundle alongside boot.bin
 #     --sources-cache <dir>  Reuse local git clones for ~/os/src/{linux,mesa,aura,llama.cpp}
 #     --with-qwen4           Pre-bake verified 51.6 GB Qwen4-35B-A3B-Q8_0 weights into the image
 #     --qwen4-dir <dir>      Local directory containing Qwen4-35B-A3B-Q8_0 GGUFs (implies --with-qwen4)
@@ -15,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 OUT_ROOT="$ROOT_DIR/build/release"
+STAGE1_PATH=""
 SOURCES_CACHE=""
 WITH_QWEN4=0
 QWEN4_DIR=""
@@ -22,10 +24,11 @@ QWEN4_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT_ROOT="$2"; shift 2 ;;
+    --stage1) STAGE1_PATH="$2"; shift 2 ;;
     --sources-cache) SOURCES_CACHE="$2"; shift 2 ;;
     --with-qwen4) WITH_QWEN4=1; shift ;;
     --qwen4-dir) WITH_QWEN4=1; QWEN4_DIR="$2"; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -47,6 +50,12 @@ if [ -n "$SOURCES_CACHE" ]; then
   esac
   mkdir -p "$SOURCES_CACHE"
 fi
+if [ -n "$STAGE1_PATH" ]; then
+  STAGE1_PATH="$(realpath -e -- "$STAGE1_PATH")"
+  STAGE1_TMP="$(mktemp "${TMPDIR:-/var/tmp}/m1n1-stage1.XXXXXX")"
+  trap 'rm -f "$STAGE1_TMP"' EXIT
+  cp -f "$STAGE1_PATH" "$STAGE1_TMP"
+fi
 mkdir -p "$OUT_ROOT"
 T_START="$(date +%s)"
 
@@ -63,45 +72,29 @@ OEM_BOOT="$(nix build \
   --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
   --no-link --print-out-paths \
   path:.#packages.aarch64-linux.oem-boot-bin)"
-install -m644 "$OEM_BOOT" "$OUT_ROOT/boot.bin"
 T_BUILD=$(( $(date +%s) - t0 ))
 
-# 2. Rootfs image + release manifest
+# 2. Flat bundle directory (boot.bin, [m1n1.macho], os-rootfs.img.zst, os-rootfs.json, SHA256SUMS)
+#    matching `make-dmg.sh --bundle-dir <dir>` on macOS.
 t0="$(date +%s)"
-IMG_ARGS=(--system "$OEM_TOP" --boot-bin "$OUT_ROOT/boot.bin" --with-sources)
+IMG_ARGS=(--system "$OEM_TOP" --boot-bin "$OEM_BOOT" --with-sources)
+[ -n "$STAGE1_PATH" ] && IMG_ARGS+=(--stage1 "$STAGE1_TMP")
 [ -n "$SOURCES_CACHE" ] && IMG_ARGS+=(--sources-cache "$SOURCES_CACHE")
 [ "$WITH_QWEN4" = "1" ] && IMG_ARGS+=(--with-qwen4)
 [ -n "$QWEN4_DIR" ] && IMG_ARGS+=(--qwen4-dir "$QWEN4_DIR")
-"$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --out "$OUT_ROOT/rootfs"
-rm -f "$OUT_ROOT/result-toplevel"
+"$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --out "$OUT_ROOT"
 
-BOOT_SHA="$(sha256sum "$OUT_ROOT/boot.bin" | cut -d' ' -f1)"
-BOOT_BYTES="$(stat -c '%s' "$OUT_ROOT/boot.bin")"
-python3 - "$OUT_ROOT/rootfs/os-rootfs.json" "$OUT_ROOT/manifest.json" "$BOOT_BYTES" "$BOOT_SHA" <<'PY'
-import json, sys
-from pathlib import Path
-
-rfs = json.loads(Path(sys.argv[1]).read_text())
-manifest = {
-    "toplevel": rfs["toplevel"],
-    "boot_bin": "boot.bin",
-    "boot_bin_bytes": int(sys.argv[3]),
-    "boot_bin_sha256": sys.argv[4],
-    "rootfs_zst": "rootfs/" + rfs["zst_file"],
-    "rootfs_zst_bytes": rfs["zst_bytes"],
-    "rootfs_zst_sha256": rfs["zst_sha256"],
-    "rootfs_raw_bytes": rfs["raw_bytes"],
-    "rootfs_raw_sha256": rfs["raw_sha256"],
-    "qwen4_bundled": rfs.get("qwen4_bundled", False),
-    "hex_bundled": rfs.get("hex_bundled", True),
-    "touchid_enabled": rfs.get("touchid_enabled", True),
-    "label": rfs["label"],
-}
-Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + "\n")
-PY
+install -m644 "$OEM_BOOT" "$OUT_ROOT/boot.bin"
+SUM_FILES=(boot.bin)
+if [ -n "$STAGE1_PATH" ]; then
+  install -m644 "$STAGE1_TMP" "$OUT_ROOT/m1n1.macho"
+  SUM_FILES+=(m1n1.macho)
+fi
+SUM_FILES+=(os-rootfs.img.zst os-rootfs.json)
 (
   cd "$OUT_ROOT"
-  sha256sum boot.bin manifest.json rootfs/os-rootfs.json rootfs/os-rootfs.img.zst > SHA256SUMS
+  sha256sum "${SUM_FILES[@]}" > SHA256SUMS
+  sha256sum -c SHA256SUMS
 )
 T_ROOTFS=$(( $(date +%s) - t0 ))
 

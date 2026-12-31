@@ -168,11 +168,23 @@ assert not (system_dir / "etc/localtime").exists(), (
 )
 hm_units = list((system_dir / "etc/systemd/system").glob("home-manager-*.service"))
 assert not hm_units, f"{system_dir} embeds personal Home Manager unit(s): {hm_units}"
-for req_bin in ("llama-server", "hex", "os-qwen", "os-touch-id", "os-lock"):
+for req_bin in ("llama-server", "llama-cli", "hex", "os-qwen", "os-touch-id", "os-lock", "pi"):
     assert (system_dir / "sw/bin" / req_bin).exists(), f"missing {system_dir / 'sw/bin' / req_bin}!"
 assert (system_dir / "etc/systemd/system/aurora-sep.service").exists(), "missing aurora-sep.service in OEM system!"
+assert (system_dir / "etc/os/.pi/agent/models.json").is_file(), "missing /etc/os/.pi/agent/models.json seed!"
+assert (system_dir / "etc/os/.pi/agent/settings.json").is_file(), "missing /etc/os/.pi/agent/settings.json seed!"
+for launcher, qml_name in (("os-qwen", "LocalAi.qml"), ("os-touch-id", "TouchIdSetup.qml")):
+    txt = (system_dir / "sw/bin" / launcher).read_text()
+    assert qml_name in txt, f"{launcher} missing Quickshell {qml_name} wiring!"
 llama_srv = system_dir / "sw/bin/llama-server"
-llama_pkg = llama_srv.resolve().parent.parent
+llama_srv_real = llama_srv.resolve()
+llama_pkg = llama_srv_real.parent.parent
+# Resolve wrapped .llama-server-wrapped binary and assert embedded Llama Chat UI assets exist
+wrapped_srv = llama_pkg / "bin/.llama-server-wrapped"
+srv_bin_bytes = (wrapped_srv if wrapped_srv.is_file() else llama_srv_real).read_bytes()
+assert b"manifest.webmanifest" in srv_bin_bytes and b"index.html" in srv_bin_bytes, (
+    f"{llama_srv} is missing embedded Llama Chat Web UI assets (GET / would return 404)!"
+)
 agx_policy_so = llama_pkg / "lib/libagx_policy.so"
 assert agx_policy_so.is_file(), f"missing agx-blood policy library {agx_policy_so}!"
 assert b"/home/" not in agx_policy_so.read_bytes(), f"{agx_policy_so} leaks build-host /home/ path!"
@@ -424,7 +436,8 @@ fi
 SECS=$(( $(date +%s) - t0 ))
 python3 - "$OUT_DIR/os-rootfs.json" <<PY
 import json, sys
-json.dump({
+with_qwen = $([[ "$WITH_QWEN4" == "1" ]] && echo "True" || echo "False")
+meta = {
   "label": "os",
   "toplevel": "$SYSTEM",
   "raw_bytes": $IMG_BYTES,
@@ -432,13 +445,18 @@ json.dump({
   "zst_file": "os-rootfs.img.zst",
   "zst_bytes": $ZST_BYTES,
   "zst_sha256": "$ZST_SHA",
-  "offline_sources_included": $([[ "$WITH_OFFLINE" == "1" ]] && echo "True" || echo "False"),
-  "qwen4_bundled": $([[ "$WITH_QWEN4" == "1" ]] && echo "True" || echo "False"),
+  "weights_included": with_qwen,
+  "qwen4_bundled": with_qwen,
   "hex_bundled": True,
   "touchid_enabled": True,
+  "offline_sources_included": $([[ "$WITH_OFFLINE" == "1" ]] && echo "True" || echo "False"),
   "dry_run": $([[ "$DRY_RUN" == "1" ]] && echo "True" || echo "False"),
   "build_seconds": $SECS,
-}, open(sys.argv[1], "w"), indent=2)
+}
+if with_qwen:
+    meta["weights_model"] = "qwen4-35b-a3b-q8"
+json.dump(meta, open(sys.argv[1], "w"), indent=2)
+open(sys.argv[1], "a").write("\n")
 PY
 
 log "DONE in ${SECS}s: $OUT_DIR/os-rootfs.img.zst ($((ZST_BYTES / 1048576)) MiB, sha256=$ZST_SHA)"
