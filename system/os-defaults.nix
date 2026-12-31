@@ -42,7 +42,12 @@ let
     };
     notificationHistoryEnabled = false;
     osdPowerProfileEnabled = true;
-    customPowerActionLock = "/run/current-system/sw/bin/swaylock -f";
+    customPowerActionLock = "";
+    enableFprint = host.sepTouchId or true;
+    lockBeforeSuspend = true;
+    loginctlLockIntegration = true;
+    acLockTimeout = 300;
+    batteryLockTimeout = 300;
     dmsWindowsFloatingSeeded = [ "niri" ];
     barConfigs = [
       {
@@ -207,7 +212,7 @@ let
     "x-scheme-handler/zoomus" = "zoom-meetings.desktop";
   };
 
-  hexBindings = lib.optionalString (host.hex or false) (lib.concatStringsSep "\n    " [
+  hexBindings = lib.optionalString (host.hex or true) (lib.concatStringsSep "\n    " [
     ''Ctrl+Shift+Space repeat=false hotkey-overlay-title="Hex: Toggle dictation" { spawn "hex" "dictation" "toggle"; }''
     ''Alt+Shift+V repeat=false hotkey-overlay-title="Hex: Paste last dictation" { spawn "hex" "paste-last"; }''
   ]);

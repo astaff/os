@@ -8,8 +8,6 @@ let
   hasGpu = (host.graphics or "aurora") == "aurora";
 in
 {
-  imports = lib.optional (host.hex or false) ./audio/hex.nix;
-
   home.username = host.user;
   home.homeDirectory = "/home/${host.user}";
   home.stateVersion = "26.05";
@@ -64,10 +62,43 @@ in
     if [ ! -f "$dms_cfg/settings.json" ]; then
       install -m 644 ${osDefaults.dmsSettingsJson} "$dms_cfg/settings.json"
     else
-      ${pkgs.gnused}/bin/sed -i \
-        -e 's|/nix/store/[a-z0-9]\{32\}-swaylock-[^"/]*/bin/swaylock|/run/current-system/sw/bin/swaylock|g' \
-        -e 's|/nix/store/[a-z0-9]\{32\}-tokyoNightStorm/theme\.json|/etc/os/.config/dms/themes/tokyoNightStorm/theme.json|g' \
-        "$dms_cfg/settings.json"
+      ${pkgs.python3}/bin/python3 -B - "$dms_cfg/settings.json" "${if (host.sepTouchId or true) then "1" else "0"}" <<'DMS_MIGRATE_PY'
+import json, pathlib, re, sys
+
+p = pathlib.Path(sys.argv[1])
+want_fprint = sys.argv[2] == "1"
+try:
+    data = json.loads(p.read_text())
+except Exception:
+    sys.exit(0)
+
+changed = False
+theme = data.get("customThemeFile", "")
+if isinstance(theme, str) and re.match(r"^/nix/store/[a-z0-9]{32}-tokyoNightStorm/theme\.json$", theme):
+    data["customThemeFile"] = "/etc/os/.config/dms/themes/tokyoNightStorm/theme.json"
+    changed = True
+
+lock_cmd = data.get("customPowerActionLock", "")
+if isinstance(lock_cmd, str) and "swaylock" in lock_cmd:
+    data["customPowerActionLock"] = ""
+    data.setdefault("loginctlLockIntegration", True)
+    data["lockBeforeSuspend"] = True
+    if want_fprint:
+        data["enableFprint"] = True
+    if data.get("acLockTimeout", 0) == 0:
+        data["acLockTimeout"] = 300
+    if data.get("batteryLockTimeout", 0) == 0:
+        data["batteryLockTimeout"] = 300
+    changed = True
+elif want_fprint and "enableFprint" not in data:
+    data["enableFprint"] = True
+    changed = True
+
+if changed:
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(p)
+DMS_MIGRATE_PY
     fi
     if [ ! -f "$dms_cfg/plugin_settings.json" ]; then
       install -m 644 ${osDefaults.dmsPluginSettingsJson} "$dms_cfg/plugin_settings.json"

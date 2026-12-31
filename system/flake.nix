@@ -43,8 +43,9 @@
         audioAop = true;
         audioAopAutoProtect = true;
         audioRouting = true;
-        hex = false;
-        sepTouchId = false;
+        hex = true;
+        sepTouchId = true;
+        touchIdSudo = true;
         waydroid = false;
       };
       hasHostJson = builtins.pathExists ./host.json;
@@ -175,6 +176,8 @@
           inherit (self.packages.aarch64-linux) os-audio;
         };
         isp-dewarp = self.packages.aarch64-linux.isp-dewarp;
+        touchid = nativePkgs.callPackage ./touchid/checks.nix { };
+        llm = nativePkgs.callPackage ./llm/checks.nix { };
       };
     };
 }

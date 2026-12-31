@@ -32,9 +32,11 @@
     '';
   };
 
-  # Never automount the ESP or any macOS APFS/ISC/Recovery partition.
+  # Never automount the internal ESP or any built-in Apple NVMe partition
+  # (APFS/ISC/Recovery/Boot), while keeping external USB and Thunderbolt/USB4
+  # PCIe NVMe SSDs (transport=="pcie") visible to udisks2 for desktop automounting.
   systemd.generators."systemd-gpt-auto-generator" = "/dev/null";
   services.udev.extraRules = ''
-    SUBSYSTEM=="block", KERNEL=="nvme*n*p*", ENV{ID_FS_LABEL}!="os", ENV{UDISKS_IGNORE}="1"
+    SUBSYSTEM=="block", SUBSYSTEMS=="nvme", ATTRS{transport}=="apple-nvme", ENV{ID_FS_LABEL}!="os", ENV{UDISKS_IGNORE}="1"
   '';
 }

@@ -49,7 +49,13 @@ window-rule {
     exclude app-id="^com\\.danklinux\\.dms$"
     exclude app-id="^dev\\.duxlabs\\.shell"
     exclude app-id="^anomaly\\.hex$"
+    exclude app-id="^(zenity|org\\.gnome\\.Zenity)$"
     open-maximized true
+}
+
+window-rule {
+    match app-id="^(zenity|org\\.gnome\\.Zenity)$"
+    open-floating true
 }
 
 // Wifi / bluetooth / audio TUIs float like macOS popovers
@@ -65,7 +71,7 @@ binds {
     Super+Space hotkey-overlay-title="Spotlight: DMS launcher" { spawn "dms" "ipc" "call" "spotlight" "toggle"; }
     Ctrl+Space repeat=false hotkey-overlay-title="Switch keyboard layout" { switch-layout "next"; }
     Super+Q repeat=false hotkey-overlay-title="Quit (close window)" { close-window; }
-    Super+Ctrl+Q hotkey-overlay-title="Lock screen" { spawn "swaylock" "-f"; }
+    Super+Ctrl+Q hotkey-overlay-title="Lock screen" { spawn "os-lock"; }
     // m4-max: no "quit" binds: when niri exits the panel is powered down, which
     // crashes the DCP firmware (black screen until a reboot). Restart instead.
     Super+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }

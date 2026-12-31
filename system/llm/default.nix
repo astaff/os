@@ -125,6 +125,26 @@ let
     };
 
   enabledInstances = lib.filterAttrs (_: v: v.enable) cfg.instances;
+
+  osQwenPy = builtins.path {
+    path = ./os-qwen.py;
+    name = "os-qwen.py";
+  };
+
+  osQwen = pkgs.writeShellApplication {
+    name = "os-qwen";
+    runtimeInputs = [
+      cfg.package
+      pkgs.curl
+      pkgs.ghostty
+      pkgs.zenity
+      pkgs.libnotify
+      pkgs.systemd
+    ];
+    text = ''
+      exec ${pkgs.python3}/bin/python3 -I -B ${osQwenPy} "$@"
+    '';
+  };
 in
 {
   options.services.localLlm = {
@@ -143,7 +163,56 @@ in
   };
 
   config = {
-    environment.systemPackages = [ cfg.package ];
-    systemd.user.services = lib.mapAttrs' mkService enabledInstances;
+    environment.systemPackages = [
+      cfg.package
+      osQwen
+      (pkgs.makeDesktopItem {
+        name = "os-qwen";
+        desktopName = "Local AI";
+        comment = "Download, pause, or chat offline with Qwen4 on this Mac";
+        icon = "utilities-terminal";
+        exec = "${osQwen}/bin/os-qwen";
+        categories = [ "Utility" "Development" ];
+      })
+    ];
+
+    systemd.user.services =
+      (lib.mapAttrs' mkService enabledInstances)
+      // {
+        os-qwen-welcome = {
+          description = "Offer optional local Qwen4 download at first desktop login";
+          after = [ "graphical-session.target" ];
+          partOf = [ "graphical-session.target" ];
+          wantedBy = [ "graphical-session.target" ];
+          unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${osQwen}/bin/os-qwen welcome";
+            Restart = "no";
+          };
+        };
+        os-qwen-download = {
+          description = "Resumable background Qwen4-35B-A3B-Q8_0 downloader";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${osQwen}/bin/os-qwen worker";
+            Nice = 10;
+            UMask = "0077";
+            Restart = "on-abnormal";
+            RestartSec = 15;
+          };
+        };
+        os-qwen-server = {
+          description = "Local Qwen4-35B-A3B-Q8_0 Server (127.0.0.1:8080, ggml-agx)";
+          environment.GOMP_SPINCOUNT = "0";
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${pkgs.util-linux}/bin/taskset --cpu-list 0,5-15 ${osQwen}/bin/os-qwen serve";
+            SuccessExitStatus = "0 143";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+        };
+      };
   };
 }

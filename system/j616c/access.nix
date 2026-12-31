@@ -2,6 +2,48 @@
 { lib, pkgs, ... }:
 {
   # ── sshd: key + user password auth, port 22 open on the LAN ──────────────
+  # 15-minute per-terminal sudo ticket cache, revoked automatically on screen
+  # lock and before entering sleep.
+  security.sudo.extraConfig = ''
+    Defaults timestamp_timeout=15
+    Defaults timestamp_type=tty
+  '';
+
+  systemd.services.os-clear-sudo-on-sleep = {
+    description = "Revoke cached sudo tickets before sleep";
+    wantedBy = [ "sleep.target" ];
+    before = [ "sleep.target" ];
+    serviceConfig.Type = "oneshot";
+    script = ''
+      if [ -d /run/sudo/ts ]; then
+        ${pkgs.findutils}/bin/find /run/sudo/ts -mindepth 1 -maxdepth 1 -exec ${pkgs.coreutils}/bin/rm -rf -- {} +
+      fi
+    '';
+  };
+
+  systemd.user.services.os-clear-sudo-on-lock = {
+    description = "Revoke cached sudo tickets whenever the session locks";
+    after = [ "graphical-session.target" ];
+    partOf = [ "graphical-session.target" ];
+    wantedBy = [ "graphical-session.target" ];
+    unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
+    serviceConfig = {
+      ExecStart = toString (pkgs.writeShellScript "os-clear-sudo-on-lock" ''
+        set -u
+        ${pkgs.glib}/bin/gdbus monitor --system --dest org.freedesktop.login1 2>/dev/null | \
+        while IFS= read -r line; do
+          case "$line" in
+            *"'LockedHint': <true>"*)
+              /run/wrappers/bin/sudo -K 2>/dev/null || true
+              ;;
+          esac
+        done
+      '');
+      Restart = "on-failure";
+      RestartSec = 3;
+    };
+  };
+
   services.openssh = {
     enable = true;
     openFirewall = true;

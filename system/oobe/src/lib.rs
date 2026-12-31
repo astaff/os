@@ -412,13 +412,20 @@ pub fn apply_oobe(
         .map(|s| s.success())
         .unwrap_or(false);
     if !user_exists {
+        let mut groups = String::from("wheel,video,audio,render,input,uinput");
+        if fs::read_to_string("/etc/group")
+            .map(|g| g.lines().any(|l| l.starts_with("sep-key:")))
+            .unwrap_or(false)
+        {
+            groups.push_str(",sep-key");
+        }
         let add_status = Command::new("useradd")
             .args([
                 "-m",
                 "-g",
                 "users",
                 "-G",
-                "wheel,video,audio,render,input,uinput",
+                &groups,
                 "-s",
                 "/run/current-system/sw/bin/zsh",
                 &username,

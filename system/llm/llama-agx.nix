@@ -65,7 +65,7 @@ stdenv.mkDerivation {
     "$out/bin/llama-cli" --version >/dev/null
     "$out/bin/llama-server" --version >/dev/null
     test -x "$out/bin/llama-bench"
-    ! grep -qa '/home/astaff' "$out/lib/libggml-agx.so"*
+    ! grep -qa '/home/' "$out/lib/libggml-agx.so"*
     grep -qa 'aurora_icd.aarch64.json' "$out/lib/libggml-agx.so"*
     grep -qa 'libvulkan_aurora.so' "$out/lib/libggml-agx.so"*
     runHook postInstallCheck

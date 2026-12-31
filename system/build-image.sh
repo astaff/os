@@ -19,6 +19,8 @@
 #   --with-sources           Stage ~/os workspace (AGENTS.md, README.md, real upstream git clones: linux/mesa/aura/llama.cpp)
 #   --sources-cache <dir>    Cache dir for upstream git clones (default: ./build/src-cache)
 #   --with-offline-sources   Pin devShell + offline-sources in /nix/store (implies --with-sources)
+#   --with-qwen4             Pre-bake verified 51.6 GB Qwen4-35B-A3B-Q8_0 weights into /var/lib/models/qwen4-35b-a3b
+#   --qwen4-dir <dir>        Local directory containing Qwen4-35B-A3B-Q8_0 GGUFs (implies --with-qwen4)
 #   --keep-raw               Keep uncompressed os-rootfs.img alongside os-rootfs.img.zst
 #   --stage1 <path>          Verify stage-1 bootloader (aura.bin / m1n1.macho)
 #   --boot-bin <path>        Verify stage-2 boot.bin
@@ -34,6 +36,8 @@ OUT_DIR="$OS_ROOT/build/os-image"
 WITH_SOURCES=0
 SOURCES_CACHE="$OS_ROOT/build/src-cache"
 WITH_OFFLINE=0
+WITH_QWEN4=0
+QWEN4_DIR=""
 KEEP_RAW=0
 STAGE1_PATH=""
 BOOT_BIN_PATH=""
@@ -46,12 +50,14 @@ while [[ $# -gt 0 ]]; do
     --with-sources) WITH_SOURCES=1; shift ;;
     --sources-cache) WITH_SOURCES=1; SOURCES_CACHE="$2"; shift 2 ;;
     --with-offline-sources) WITH_OFFLINE=1; WITH_SOURCES=1; shift ;;
+    --with-qwen4) WITH_QWEN4=1; shift ;;
+    --qwen4-dir) WITH_QWEN4=1; QWEN4_DIR="$2"; shift 2 ;;
     --keep-raw) KEEP_RAW=1; shift ;;
     --stage1) STAGE1_PATH="$2"; shift 2 ;;
     --boot-bin) BOOT_BIN_PATH="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,25p' "$0"
+      sed -n '2,27p' "$0"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -60,7 +66,7 @@ done
 
 need_tools() {
   local missing=0
-  local tools=(mke2fs e2fsck debugfs bsdtar zstd python3)
+  local tools=(mke2fs e2fsck debugfs tar bsdtar zstd python3)
   [[ "$WITH_SOURCES" == "1" ]] && tools+=(git)
   for t in "${tools[@]}"; do
     if ! command -v "$t" >/dev/null 2>&1; then
@@ -70,7 +76,7 @@ need_tools() {
   done
   if [[ "$missing" == "1" ]]; then
     exec nix shell --inputs-from "$SCRIPT_DIR" \
-      nixpkgs#e2fsprogs nixpkgs#libarchive nixpkgs#zstd nixpkgs#python3 nixpkgs#git \
+      nixpkgs#e2fsprogs nixpkgs#gnutar nixpkgs#libarchive nixpkgs#zstd nixpkgs#python3 nixpkgs#git \
       -c "$0" "${ORIG_ARGS[@]}"
   fi
 }
@@ -162,8 +168,10 @@ assert not (system_dir / "etc/localtime").exists(), (
 )
 hm_units = list((system_dir / "etc/systemd/system").glob("home-manager-*.service"))
 assert not hm_units, f"{system_dir} embeds personal Home Manager unit(s): {hm_units}"
+for req_bin in ("llama-server", "hex", "os-qwen", "os-touch-id", "os-lock"):
+    assert (system_dir / "sw/bin" / req_bin).exists(), f"missing {system_dir / 'sw/bin' / req_bin}!"
+assert (system_dir / "etc/systemd/system/aurora-sep.service").exists(), "missing aurora-sep.service in OEM system!"
 llama_srv = system_dir / "sw/bin/llama-server"
-assert llama_srv.exists(), f"missing {llama_srv}!"
 llama_pkg = llama_srv.resolve().parent.parent
 for agx_so in (llama_pkg / "lib").glob("libggml-agx.so*"):
     if agx_so.is_file() and not agx_so.is_symlink():
@@ -174,8 +182,23 @@ print("[build-image] verification gates PASSED")
 VERIFY_PY
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/stage"
-ST="$OUT_DIR/stage"
+mkdir -p "$OUT_DIR"
+# Keep the POSIX metadata stage tree on local ext4 so `--out` works seamlessly
+# on external exFAT SSDs (which lack POSIX symlinks and permission bits).
+ST="$(mktemp -d "${TMPDIR:-/var/tmp}/os-image-stage.XXXXXX")"
+QWEN_STAGE=""
+QWEN_SRC=""
+cleanup_stage() {
+  local rc=$?
+  if [[ -n "$ST" && -d "$ST" ]]; then
+    rm -rf "$ST"
+  fi
+  if [[ -n "$QWEN_STAGE" && -d "$QWEN_STAGE" ]]; then
+    rm -rf "$QWEN_STAGE"
+  fi
+  return "$rc"
+}
+trap cleanup_stage EXIT
 
 # Standard NixOS + `os` directory layout
 mkdir -p \
@@ -296,6 +319,28 @@ for name, url, rev in specs:
 CLONE_PY
 fi
 
+if [[ "$WITH_QWEN4" == "1" && "$DRY_RUN" != "1" ]]; then
+  log "verifying Qwen4-35B-A3B-Q8_0 weights for /var/lib/models/qwen4-35b-a3b"
+  mkdir -p "$ST/var/lib/models/qwen4-35b-a3b"
+  : > "$ST/var/lib/models/qwen4-35b-a3b/verified"
+  chmod 755 "$ST/var/lib/models" "$ST/var/lib/models/qwen4-35b-a3b"
+  chmod 644 "$ST/var/lib/models/qwen4-35b-a3b/verified"
+  QWEN4_DIR="${QWEN4_DIR:-${OS_QWEN4_DIR:-}}"
+  if [[ -n "$QWEN4_DIR" ]]; then
+    QWEN4_DIR="$(realpath -m -- "$QWEN4_DIR")"
+  fi
+  if [[ -n "$QWEN4_DIR" ]] && python3 -I -B "$SCRIPT_DIR/llm/os-qwen.py" verify --from-dir "$QWEN4_DIR"; then
+    QWEN_SRC="$QWEN4_DIR"
+  else
+    QWEN_STAGE="$OUT_DIR/.qwen-stage"
+    mkdir -p "$QWEN_STAGE"
+    STAGE_ARGS=(stage --models-dir "$QWEN_STAGE")
+    [[ -n "$QWEN4_DIR" ]] && STAGE_ARGS+=(--from-dir "$QWEN4_DIR")
+    python3 -I -B "$SCRIPT_DIR/llm/os-qwen.py" "${STAGE_ARGS[@]}"
+    QWEN_SRC="$QWEN_STAGE/qwen4-35b-a3b"
+  fi
+fi
+
 if [[ "$DRY_RUN" == "1" ]]; then
   log "dry-run mode: skipping /nix/store paths (building metadata-only ext4 smoke image)"
   : > "$OUT_DIR/paths"
@@ -323,6 +368,19 @@ log "packing rootfs archive"
   tar --numeric-owner --owner=0 --group=0 --format=pax --exclude='./nix/store' -cf "$OUT_DIR/rootfs.tar" .
   tar --numeric-owner --owner=0 --group=30000 --format=pax --no-recursion -rf "$OUT_DIR/rootfs.tar" ./nix/store
 )
+rm -rf "$ST"
+ST=""
+
+if [[ -n "$QWEN_SRC" ]]; then
+  mapfile -t QWEN_FILES < <(python3 -I -B "$SCRIPT_DIR/llm/os-qwen.py" files)
+  tar -C "$QWEN_SRC" --numeric-owner --owner=0 --group=0 --mode=0644 --format=pax \
+    --transform='s|^|./var/lib/models/qwen4-35b-a3b/|' \
+    -rf "$OUT_DIR/rootfs.tar" "${QWEN_FILES[@]}"
+  if [[ -n "$QWEN_STAGE" ]]; then
+    rm -rf "$QWEN_STAGE"
+    QWEN_STAGE=""
+  fi
+fi
 
 if [[ -s "$OUT_DIR/paths" ]]; then
   sed 's|^/|./|' "$OUT_DIR/paths" > "$OUT_DIR/paths.rel"
@@ -330,15 +388,15 @@ if [[ -s "$OUT_DIR/paths" ]]; then
   rm -f "$OUT_DIR/paths.rel"
 fi
 
-# Size ext4 image tightly (tar size * 1.18 + 256 MiB headroom, rounded up to 4 MiB)
+# Size ext4 image tightly (18% metadata headroom for standard closures, capped to
+# 5% + 2 GiB when bundling 51.6 GB of flat GGUF shards, plus 256 MiB rounded to 4 MiB)
 TAR_BYTES=$(stat -c '%s' "$OUT_DIR/rootfs.tar")
-IMG_BYTES=$(python3 -c "import math; b = int($TAR_BYTES * 1.18) + 268435456; print(math.ceil(b / 4194304) * 4194304)")
+IMG_BYTES=$(python3 -c "import math; t = $TAR_BYTES; slack = min(int(t * 0.18), int(t * 0.05) + 2147483648); b = t + slack + 268435456; print(math.ceil(b / 4194304) * 4194304)")
 log "creating ext4 image LABEL=os ($((IMG_BYTES / 1048576)) MiB)"
 
 truncate -s "$IMG_BYTES" "$OUT_DIR/os-rootfs.img"
 mke2fs -q -F -t ext4 -L os -b 4096 -E root_owner=0:0 -d "$OUT_DIR/rootfs.tar" "$OUT_DIR/os-rootfs.img"
-rm -f "$OUT_DIR/rootfs.tar" "$ST/nix/var/nix/m4max-registration"
-rm -rf "$ST"
+rm -f "$OUT_DIR/rootfs.tar"
 
 log "running e2fsck -fn"
 e2fsck -fn "$OUT_DIR/os-rootfs.img" > "$OUT_DIR/e2fsck.txt" 2>&1 || { cat "$OUT_DIR/e2fsck.txt"; die "e2fsck failed"; }
@@ -372,6 +430,9 @@ json.dump({
   "zst_bytes": $ZST_BYTES,
   "zst_sha256": "$ZST_SHA",
   "offline_sources_included": $([[ "$WITH_OFFLINE" == "1" ]] && echo "True" || echo "False"),
+  "qwen4_bundled": $([[ "$WITH_QWEN4" == "1" ]] && echo "True" || echo "False"),
+  "hex_bundled": True,
+  "touchid_enabled": True,
   "dry_run": $([[ "$DRY_RUN" == "1" ]] && echo "True" || echo "False"),
   "build_seconds": $SECS,
 }, open(sys.argv[1], "w"), indent=2)

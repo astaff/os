@@ -12,7 +12,7 @@ in
   # Aurora's binary cache is added by `aurora.hardware.substituter` in j616c/default.nix.
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "root" "@wheel" ];
+    trusted-users = [ "root" ];
     auto-optimise-store = true;
     extra-substituters = [ "https://cache.numtide.com" ];
     extra-trusted-public-keys = [
@@ -65,7 +65,9 @@ in
     ${host.user} = {
       isNormalUser = true;
       shell = pkgs.zsh;
-      extraGroups = [ "wheel" ] ++ lib.optionals (!host.installMedia) [ "video" "audio" "render" "input" "uinput" ];
+      extraGroups = [ "wheel" ]
+        ++ lib.optionals (!host.installMedia) ([ "video" "audio" "render" "input" "uinput" ]
+          ++ lib.optional (host.sepTouchId or true) "sep-key");
       hashedPasswordFile = lib.mkIf (!host.installMedia) "/var/lib/m4max/secrets/user-password.hash";
     };
   };
@@ -85,75 +87,6 @@ in
   };
   systemd.network.wait-online.enable = false;
   services.resolved.enable = true;
-
-  # T6041 S2R deep sleep drops the PCIe link, so the BCM4388 reprobes
-  # asynchronously (~1.7s after wake) as a new wiphy/ifindex (phy0 -> phy1 -> ...).
-  # iwd handles the new wiphy and auto-connects on its own, while DMS caches the
-  # pre-sleep iwd D-Bus object path until restarted. Wait for brcmfmac + iwd to
-  # register the new Station object and restart DMS for any active user session
-  # (works on both OEM OOBE accounts and Home Manager accounts) when the path changed.
-  systemd.services.m4max-dms-wifi-resume = {
-    description = "m4-max: refresh DMS after S2R Wi-Fi wiphy reprobe";
-    wantedBy = [ "suspend.target" ];
-    after = [ "suspend.target" ];
-    serviceConfig.Type = "simple";
-    path = [ pkgs.coreutils pkgs.systemd pkgs.util-linux ];
-    script = ''
-      set -u
-      state_file=/run/m4max-dms-wifi-path
-      prev=$(cat "$state_file" 2>/dev/null || true)
-
-      cur=""
-      phy_idx=""
-      i=0
-      while [ "$i" -lt 60 ]; do
-        if [ -e /sys/class/net/wlan0/phy80211 ] && [ -r /sys/class/net/wlan0/ifindex ]; then
-          phy=$(basename "$(readlink -f /sys/class/net/wlan0/phy80211)" 2>/dev/null || true)
-          phy_idx=''${phy#phy}
-          ifidx=$(cat /sys/class/net/wlan0/ifindex 2>/dev/null || true)
-          if [ -n "$phy_idx" ] && [ -n "$ifidx" ]; then
-            obj="/net/connman/iwd/$phy_idx/$ifidx"
-            if busctl --no-pager get-property net.connman.iwd "$obj" net.connman.iwd.Station State >/dev/null 2>&1; then
-              cur="$obj"
-              break
-            fi
-          fi
-        fi
-        sleep 0.25
-        i=$((i + 1))
-      done
-
-      [ -n "$cur" ] || exit 0
-      printf '%s\n' "$cur" > "$state_file"
-
-      if [ "$cur" = "$prev" ] || { [ -z "$prev" ] && [ "$phy_idx" = "0" ]; }; then
-        exit 0
-      fi
-
-      for rdir in /run/user/[0-9]*; do
-        [ -S "$rdir/bus" ] || continue
-        uid=''${rdir##*/}
-        case "$uid" in
-          *[!0-9]*|"") continue ;;
-        esac
-        [ "$uid" -ge 1000 ] || continue
-        user=$(id -nu "$uid" 2>/dev/null) || continue
-        if runuser -u "$user" -- env \
-          XDG_RUNTIME_DIR="$rdir" \
-          DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
-          systemctl --user is-active --quiet dms.service; then
-          runuser -u "$user" -- env \
-            XDG_RUNTIME_DIR="$rdir" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/bus" \
-            systemctl --user restart dms.service || true
-        fi
-      done
-    '';
-  };
-
-  services.udev.extraRules = ''
-    ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="m4max-dms-wifi-resume.service"
-  '';
 
   environment.systemPackages = with pkgs; [ git curl vim python3 ];
 }

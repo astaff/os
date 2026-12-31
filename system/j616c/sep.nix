@@ -1,56 +1,164 @@
-# Optional Apple SEP / Touch ID support (disabled by default).
-# Enable in host.json with:
-#   "sepTouchId": true
-#   (and optional "sepXartStartSector": <your Mac's gigalocker start sector>)
-# Factory Touch ID sensor firmware stays outside git in /var/lib/os/firmware/apple/.
-{ lib, pkgs, inputs, host, ... }:
+# Apple SEP / Touch ID biometric support for J616c (enabled by default).
+#
+# Policy (matching macOS):
+#   - First login after reboot (`tuigreet` / `greetd`): password required (`requirePasswordAfterBoot = true`).
+#   - First desktop login: non-blocking `os-touch-id --welcome` enrollment offer.
+#   - Screen unlock (Dux Shell built-in `WlSessionLock`): Touch ID (`dankshell-fprint`) or password (`dankshell`, re-arms SEP lockout).
+#   - `sudo` & Polkit: Touch ID or password (`touchIdSudo`, default true).
+#
+# Set `"sepTouchId": false` in `host.json` to fall back to read-only `keystore_only=1` SEP attach.
+{ config, lib, pkgs, inputs, host, ... }:
 let
-  enabled = host.sepTouchId or false;
+  enabled = host.sepTouchId or true;
+  useSudo = host.touchIdSudo or true;
   xartSector = host.sepXartStartSector or null;
-  auroraSep = inputs.nixos-aurora.packages.${pkgs.stdenv.hostPlatform.system}.sep;
+  aurora = inputs.nixos-aurora;
+  sepPkgs = aurora.nixosConfigurations.aurora-minimal.pkgs;
+
+  touchIdPy = pkgs.python3.withPackages (ps: [ ps.dbus-python ]);
+  setupPy = builtins.path {
+    path = ../touchid/setup.py;
+    name = "os-touch-id-setup.py";
+  };
+  checkGreetdPy = builtins.path {
+    path = ../touchid/check-greetd.py;
+    name = "check-greetd.py";
+  };
+  osTouchId = pkgs.writeShellScriptBin "os-touch-id" ''
+    export PATH="${lib.makeBinPath [ pkgs.zenity pkgs.systemd pkgs.fprintd pkgs.coreutils ]}:$PATH"
+    exec ${touchIdPy}/bin/python3 -I -B ${setupPy} ${lib.optionalString useSudo "--sudo-enabled"} "$@"
+  '';
+
+  # Reuse login's post-password `pam_aurora_touchid` re-arm rules for lock screens
+  # so a successful password unlock clears any Touch ID sensor lockout while keeping
+  # `fprintAuth = false` on the password stack (Dux Shell runs fingerprint auth in
+  # parallel via `/etc/pam.d/dankshell-fprint`).
+  lockPam = name:
+    let
+      loginAuth = config.security.pam.services.login.rules.auth;
+      unix = config.security.pam.services.${name}.rules.auth.unix;
+      afterPassword = rule: offset: {
+        inherit (rule) modulePath control;
+        inherit (unix) enable;
+        order = unix.order + offset;
+      };
+    in
+    {
+      fprintAuth = false;
+      allowNullPassword = false;
+      rules.auth = {
+        unix.control = lib.mkForce loginAuth.unix.control;
+        aurora-touchid-rearm = afterPassword loginAuth.aurora-touchid-rearm 1;
+        aurora-touchid-rearm-done = afterPassword loginAuth.aurora-touchid-rearm-done 2;
+      };
+    };
 in
 {
-  # Prevent automatic early loading of apple_sep when Touch ID is enabled
-  # (j616c-sep.service loads it explicitly via aurora-sep-load once /var/lib is up).
-  # When Touch ID is disabled, load apple_sep in read-only keystore_only=1 mode so
-  # T6041 deep sleep has the SEP enclave registered without persistent xART state.
-  boot.blacklistedKernelModules = lib.optionals enabled [ "apple_sep" ];
-  boot.extraModprobeConfig =
-    lib.optionalString (!enabled) "options apple_sep keystore_only=1\n"
-    + lib.optionalString (enabled && xartSector != null) "options apple_sep xart_start_sector=${toString xartSector}\n";
+  imports = lib.optionals enabled [ (aurora + "/modules/sep.nix") ];
 
-  environment.systemPackages = lib.optionals enabled [ auroraSep pkgs.keyutils ];
+  config = lib.mkMerge [
+    (lib.mkIf (!enabled) {
+      boot.extraModprobeConfig = "options apple_sep keystore_only=1\n";
 
-  systemd.services.j616c-sep-sleep = lib.mkIf (!enabled) {
-    description = "Apple SEP: read-only attach for T6041 deep sleep (apple_sep)";
-    wantedBy = [ "multi-user.target" ];
-    after = [ "local-fs.target" "systemd-udev-trigger.service" ];
-    unitConfig.ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
-    serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-      ExecStart = "${pkgs.kmod}/bin/modprobe apple_sep keystore_only=1";
-    };
-  };
+      systemd.services.j616c-sep-sleep = {
+        description = "Apple SEP: read-only attach for T6041 deep sleep (apple_sep)";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "local-fs.target" "systemd-udev-trigger.service" ];
+        unitConfig.ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.kmod}/bin/modprobe apple_sep keystore_only=1";
+        };
+      };
+    })
 
-  systemd.services.j616c-sep = lib.mkIf enabled {
-    description = "Apple SEP: trusted keys and Touch ID (aurora-sep-load)";
-    wantedBy = [ "multi-user.target" ];
-    after = [ "local-fs.target" "systemd-udev-trigger.service" ];
-    path = [ pkgs.kmod pkgs.keyutils pkgs.gnugrep ];
-    unitConfig = {
-      RequiresMountsFor = "/var/lib";
-      ConditionPathExists = "/dev/disk/by-partlabel/iBootSystemContainer";
-    };
-    serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-      ExecStartPre = [
-        "${pkgs.util-linux}/bin/blockdev --setrw /dev/disk/by-partlabel/iBootSystemContainer"
-        "${pkgs.kmod}/bin/modprobe --ignore-install spi_apple"
+    (lib.mkIf enabled {
+      aurora.sep.requirePasswordAfterBoot = true;
+      aurora.sep.greeterFingerprint.enable = false;
+
+      boot.extraModprobeConfig =
+        lib.optionalString (xartSector != null) "options apple_sep xart_start_sector=${toString xartSector}\n";
+
+      nixpkgs.overlays = [
+        (_final: _prev: {
+          inherit (sepPkgs)
+            aurora-sep
+            aurora-xart
+            aurora-sep-sk
+            aurora-sep-host-state
+            fprintd
+            libfprint;
+          # PAM_SERVICE stays "greetd" through `auth substack login` on NixOS.
+          # Admit local root-owned greetd to end post-boot password wait before
+          # first enrollment while keeping remote logins, sudo, and sshd excluded.
+          aurora-touchid-rearm = sepPkgs.aurora-touchid-rearm.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace touchid-rearm/aurora-touchid-rearm.c \
+                --replace-fail '"plasmalogin", "login", NULL,' '"plasmalogin", "greetd", "login", NULL,'
+            '';
+            postCheck = (old.postCheck or "") + ''
+              PYTHONPATH="$PWD/touchid-rearm/tests" python3 -B ${checkGreetdPy}
+            '';
+          });
+        })
       ];
-      ExecStart = "${auroraSep}/libexec/aurora-sep-load";
-      TimeoutStartSec = 180;
-    };
-  };
+
+      # Expose `fprintd-list` and `/run/current-system/sw/lib/security/pam_fprintd.so`
+      # so Dux Shell's built-in lock screen capability probe (`lockFingerprintReady`) succeeds.
+      environment.pathsToLink = [ "/lib/security" ];
+      environment.systemPackages = [
+        pkgs.fprintd
+        pkgs.keyutils
+        osTouchId
+        (pkgs.makeDesktopItem {
+          name = "os-touch-id";
+          desktopName = "Set up Touch ID";
+          comment = "Enroll or add a fingerprint for screen unlock and sudo";
+          exec = "${osTouchId}/bin/os-touch-id";
+          icon = "auth-fingerprint";
+          categories = [ "Settings" "Security" ];
+        })
+      ];
+
+      # Order SEP bring-up after os-firstboot (/var/lib/os/firmware) and explicitly
+      # load `spi_apple` (`--ignore-install` bypasses j616c/default.nix's modalias guard)
+      # and ensure `iBootSystemContainer` is writable for xART session records.
+      systemd.services.aurora-touchid-setup.after = [ "os-firstboot.service" ];
+      systemd.services.aurora-sep = {
+        after = [ "os-firstboot.service" "systemd-udev-trigger.service" ];
+        serviceConfig.ExecStartPre = lib.mkBefore [
+          "${pkgs.util-linux}/bin/blockdev --setrw /dev/disk/by-partlabel/iBootSystemContainer"
+          "${pkgs.kmod}/bin/modprobe --ignore-install spi_apple"
+        ];
+      };
+
+      security.pam.services = {
+        sudo.fprintAuth = lib.mkForce useSudo;
+        polkit-1.fprintAuth = lib.mkForce true;
+        greetd.fprintAuth = lib.mkForce false;
+        dankshell = lockPam "dankshell";
+        swaylock = lockPam "swaylock";
+      };
+
+      # Parallel fingerprint PAM service for Dux Shell's built-in WlSessionLock
+      # (`DMS_POLICY_DISABLE_CUSTOM_LOCK_PAM=1`), backed by Aurora's patched fprintd.
+      environment.etc."pam.d/dankshell-fprint".text = ''
+        auth required ${pkgs.fprintd}/lib/security/pam_fprintd.so max-tries=1 timeout=90
+      '';
+
+      systemd.user.services.os-touch-id-welcome = {
+        description = "Offer optional Touch ID enrollment at first desktop login";
+        after = [ "graphical-session.target" ];
+        partOf = [ "graphical-session.target" ];
+        wantedBy = [ "graphical-session.target" ];
+        unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
+        serviceConfig = {
+          Type = "simple";
+          ExecStart = "${osTouchId}/bin/os-touch-id --welcome";
+          Restart = "no";
+        };
+      };
+    })
+  ];
 }

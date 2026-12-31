@@ -15,7 +15,9 @@ let
     patch -p1 -d "$out/share/wireplumber/scripts/device" < ${../patches/wireplumber-bluez-autoswitch-no-off.patch}
   '';
 in {
-  imports = lib.optional aop ./aop-audio.nix;
+  imports =
+    lib.optional aop ./aop-audio.nix
+    ++ lib.optional (host.hex or true) ./hex.nix;
 
   security.rtkit.enable = true;
   # Prevent libpulse clients from autospawning pkgs.pulseaudio when pipewire-pulse

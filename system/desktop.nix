@@ -16,6 +16,13 @@ let
 
   zoomWebApp = pkgs.callPackage ./zoom.nix { };
   osDefaults = import ./os-defaults.nix { inherit lib pkgs host; };
+  osLock = pkgs.writeShellScriptBin "os-lock" ''
+    /run/wrappers/bin/sudo -K 2>/dev/null || true
+    if ${lib.getExe config.programs.dux-shell.package} ipc call lock lock >/dev/null 2>&1; then
+      exit 0
+    fi
+    exec ${lib.getExe pkgs.swaylock} -f
+  '';
 in
 {
   imports = [ ./media ./audio ./llm ];
@@ -105,6 +112,8 @@ in
     });
   };
   services.upower.enable = true;
+  services.udisks2.enable = true;
+  services.gvfs.enable = true;
   # Let systemd-oomd terminate runaway apps in app.slice under unified-memory/swap
   # pressure while keeping the compositor (session.slice) protected.
   systemd.user.slices.app.sliceConfig = {
@@ -112,7 +121,27 @@ in
     ManagedOOMSwap = "kill";
   };
   security.polkit.enable = true;
+  # Silently mount/eject external USB and Thunderbolt SSDs when an unlocked local
+  # wheel user plugs them in (internal Apple NVMe partitions remain UDISKS_IGNORE=1
+  # and filesystem-mount-system still requires explicit authentication).
+  security.polkit.extraConfig = ''
+    polkit.addRule(function(action, subject) {
+      if ((action.id == "org.freedesktop.udisks2.filesystem-mount" ||
+           action.id == "org.freedesktop.udisks2.filesystem-mount-other-seat" ||
+           action.id == "org.freedesktop.udisks2.eject-media" ||
+           action.id == "org.freedesktop.udisks2.power-off-drive") &&
+          subject.local && subject.active && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+      }
+    });
+  '';
   security.pam.services.swaylock = { };
+  # Lock down Dux Shell's built-in WlSessionLock so unauthenticated IPC cannot
+  # unlock it and lock PAM strictly uses /etc/pam.d/dankshell{,-fprint}.
+  environment.etc."dms/cli-policy.json".text = builtins.toJSON {
+    disable_lock_ipc_unlock = true;
+    disable_custom_lock_pam = true;
+  };
   programs.dconf = {
     enable = true;
     profiles.user.databases = [
@@ -139,6 +168,19 @@ in
     unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
     serviceConfig = {
       ExecStart = "${lib.getExe pkgs.wlsunset} -t 4500 -T 6500 -S 07:00 -s 19:00 -d 1800";
+      Restart = "on-failure";
+      RestartSec = 5;
+    };
+  };
+
+  systemd.user.services.udiskie = {
+    description = "Automount external USB and Thunderbolt drives";
+    after = [ "graphical-session.target" ];
+    partOf = [ "graphical-session.target" ];
+    wantedBy = [ "graphical-session.target" ];
+    unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
+    serviceConfig = {
+      ExecStart = "${lib.getExe pkgs.udiskie} --automount --no-config --no-tray";
       Restart = "on-failure";
       RestartSec = 5;
     };
@@ -221,6 +263,9 @@ in
       scripts = with mpvScripts; [ uosc thumbfast mpris ];
     })
     swaylock
+    osLock
+    zenity
+    libnotify
 
     # Coding agents
     agents.claude-code

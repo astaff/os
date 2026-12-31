@@ -9,9 +9,10 @@ A declarative, pure-flake NixOS system for the **MacBook Pro 16" (M4 Max, J616c 
 | Layer | Source | Notes |
 | --- | --- | --- |
 | **Kernel, Bootloader & Mesa** | `aurora-silicon/nixos-aurora` (`aurora.hardware.{substituter,kernel,graphics}`) | Binary-cached `linux-aurora` `7.4.0`, Stage 2 `aura`, `mesa` `27.0` (`asahi` / Honeykrisp / RustiCL / Lavapipe), `avd-fw`, `libva-v4l2-request-avd`, `sep` |
-| **Local LLM engine** | `astaff/llama.cpp` (`system/llama-cpp-source.nix`) | Bare-metal AGX3 `ggml-agx` (`llama-server`, `llama-cli`, `llama-bench`) + `services.localLlm.instances.<name>` |
-| **Desktop** | `niri` + `dux-shell` (`sysDash`) | Wayland compositor + Dux Shell bar/quick-settings, Ghostty, VS Code, Chrome (with M4 SME dispatch shim), Zoom Web App (`zoommtg://` / `zoomus://`), `xremap` macOS keybindings, `screen-record` |
-| **[Audio & dictation](system/audio/README.md)** | `os-audio` + `speakerguardd-v2` + `hex` | Demand-driven desk/headset mic routing + private playback hold, six-speaker protection, BlueZ 5.87 A2DP + WirePlumber off-profile fixes, opt-in Hex voice dictation (`"hex": true` in `host.json`) |
+| **Touch ID & Security** | `system/j616c/{sep,access,safety}.nix` | Password after boot (`tuigreet`), `os-touch-id` enrollment, Dux Shell built-in `WlSessionLock` (`os-lock`) with Touch ID + password, Touch ID `sudo` & Polkit, 15-min TTY `sudo` cleared on lock/sleep |
+| **Local LLM (`Local AI`)** | `astaff/llama.cpp` + `system/llm/` | Bare-metal AGX3 `ggml-agx` (`llama-server`, `llama-cli`, `llama-bench`), `os-qwen` resumable `Qwen4-35B-A3B-Q8_0` consent downloader (`--with-qwen4` for offline bundles), `services.localLlm.instances.<name>` |
+| **Desktop & Storage** | `niri` + `dux-shell` (`sysDash`) | Wayland compositor + Dux Shell bar/lock, external USB/Thunderbolt SSD automounting (`udisks2` + `gvfs` + `udiskie`), Ghostty, VS Code, Chrome (with M4 SME dispatch shim), Zoom Web App, `xremap`, `screen-record` |
+| **[Audio & dictation](system/audio/README.md)** | `os-audio` + `speakerguardd-v2` + `hex` | Demand-driven desk/headset mic routing + private playback hold, six-speaker protection, BlueZ 5.87 A2DP + WirePlumber off-profile fixes, default offline `Hex` voice dictation (pre-baked Parakeet TDT v3 + Silero VAD GGUFs) |
 | **Camera** | `apple-isp` + `pw-isp-dewarp` | Hardware ISP/ANE denoising + zero-copy AGX3 Vulkan factory lens dewarp & temporal IIR denoiser exposing `"MacBook Pro Camera"` |
 | **M4 Max Tunings** | `system/j616c/daily.nix` | Native systemd hardware watchdog (`/dev/watchdog0`), `85%` unified-memory GPU cap, SMC `performance` profile, 16K mTHP (`2 MiB` always / `32 MiB` madvise), PCIe ASPM `powersupersave`, 80% battery charge limit, SMC fan curve |
 

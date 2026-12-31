@@ -67,12 +67,12 @@ files inherit missing keys from [the flake](../flake.nix).
 | `audioAop` | `true` | Use Aurora's PipeWire, UCM and protected speaker stack. Disabling it excludes the internal speaker card and the automatic policy. |
 | `audioAopAutoProtect` | `true` | Start the protection and migration units automatically. Manual mode retains the safety gates. |
 | `audioRouting` | `true` | Install the automatic microphone and private output policy with AOP. |
-| `hex` | `false` | Install [Hex 3.9.1](https://github.com/anomalyco/hex/releases/tag/v3.9.1) for the configured Home Manager user. |
+| `hex` | `true` | Enable system-wide [Hex 3.9.1](https://github.com/anomalyco/hex/releases/tag/v3.9.1) offline voice dictation & meeting capture with pre-baked Parakeet TDT v3 (`Q8_0`) and Silero VAD (`v6.2`) GGUF weights. |
 
-The routing and privacy features work independently of Hex. Turn on `hex`
-for local dictation and meeting capture. It shares the OS package set.
-The graphical session starts Hex and its model service downloads the
-selected model if missing. A **new** profile starts with
+The routing and privacy features work independently of Hex. `hex` is enabled
+by default (`"hex": false` in `host.json` disables it) and pre-bakes
+Parakeet TDT v3 + Silero VAD into `/nix/store` so dictation works offline on
+first boot without Home Manager. A **new** profile starts with
 Parakeet v3, automatic language selection, Shift paste, system-default input,
 release while idle, Bluetooth mics allowed, meetings enabled with Hex's
 **Ask** policy, automatic stopping off, and

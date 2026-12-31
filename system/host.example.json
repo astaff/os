@@ -12,7 +12,8 @@
   "audioAop": true,
   "audioAopAutoProtect": true,
   "audioRouting": true,
-  "hex": false,
-  "sepTouchId": false,
+  "hex": true,
+  "sepTouchId": true,
+  "touchIdSudo": true,
   "waydroid": false
 }
