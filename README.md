@@ -13,7 +13,7 @@ A declarative, pure-flake NixOS system for the **MacBook Pro 16" (M4 Max, J616c 
 | **Desktop** | `niri` + `dux-shell` (`sysDash`) | Wayland compositor + Dux Shell bar/quick-settings, Ghostty, VS Code, Chrome (with M4 SME dispatch shim), Zoom Web App (`zoommtg://` / `zoomus://`), `xremap` macOS keybindings, `screen-record` |
 | **[Audio & dictation](system/audio/README.md)** | `os-audio` + `speakerguardd-v2` + `hex` | Demand-driven desk/headset mic routing + private playback hold, six-speaker protection, BlueZ 5.87 A2DP + WirePlumber off-profile fixes, opt-in Hex voice dictation (`"hex": true` in `host.json`) |
 | **Camera** | `apple-isp` + `pw-isp-dewarp` | Hardware ISP/ANE denoising + zero-copy AGX3 Vulkan factory lens dewarp & temporal IIR denoiser exposing `"MacBook Pro Camera"` |
-| **M4 Max Tunings** | `system/j616c/daily.nix` | Native systemd hardware watchdog (`/dev/watchdog0`), `85%` unified-memory GPU cap, SMC `performance` profile, P-core (`0,5-9`) GPU mailbox IRQ affinity, 16K mTHP (`2 MiB` always / `32 MiB` madvise), 80% battery charge limit, SMC fan curve |
+| **M4 Max Tunings** | `system/j616c/daily.nix` | Native systemd hardware watchdog (`/dev/watchdog0`), `85%` unified-memory GPU cap, SMC `performance` profile, 16K mTHP (`2 MiB` always / `32 MiB` madvise), PCIe ASPM `powersupersave`, 80% battery charge limit, SMC fan curve |
 
 ### Vendor Firmware Hygiene
 

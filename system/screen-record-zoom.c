@@ -338,6 +338,12 @@ static void *render_slice_fn(void *arg) {
     int *x0_tab = malloc((size_t)dw * sizeof(int));
     int *x1_tab = malloc((size_t)dw * sizeof(int));
     uint16_t *wx_tab = malloc((size_t)dw * sizeof(uint16_t));
+    if (!x0_tab || !x1_tab || !wx_tab) {
+        free(x0_tab);
+        free(x1_tab);
+        free(wx_tab);
+        return NULL;
+    }
 
     for (int x = 0; x < dw; x++) {
         double fx = sx_base + (double)x * sx_step;

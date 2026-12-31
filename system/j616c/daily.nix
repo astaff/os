@@ -41,7 +41,7 @@
   # so 15% (~9.6 GiB) stays reserved for kernel, desktop, and CPU processes under
   # peak local LLM loads. Matches *.gpu across DT revisions (28a600000.gpu on T6041).
   systemd.services.m4max-gpu-tuning = {
-    description = "M4 Max AGX3 GPU memory limit (85%), High Power profile, and P-core IRQ affinity";
+    description = "M4 Max AGX3 GPU memory limit (85%) and High Power profile";
     wantedBy = [ "multi-user.target" ];
     wants = [ "aurora-gpu-ready.service" ];
     after = [ "systemd-udevd.service" "systemd-udev-trigger.service" "aurora-gpu-ready.service" ];
@@ -50,13 +50,9 @@
       RemainAfterExit = true;
       ExecStart = pkgs.writeShellScript "m4max-gpu-tuning" ''
         set -euo pipefail
-        gpu_addr=""
-        for d in /sys/devices/platform/*.gpu; do
-          [ -d "$d" ] || continue
-          base="''${d##*/}"
-          gpu_addr="''${base%.gpu}"
-          if [ -w "$d/gpu_mem_limit_pct" ]; then
-            echo 85 > "$d/gpu_mem_limit_pct"
+        for f in /sys/devices/platform/*.gpu/gpu_mem_limit_pct; do
+          if [ -w "$f" ]; then
+            echo 85 > "$f"
           fi
         done
         for p in /sys/class/platform-profile/platform-profile-*/profile; do
@@ -64,12 +60,6 @@
             echo performance > "$p"
           fi
         done
-        if [ -n "$gpu_addr" ]; then
-          gpu_irq="$(${pkgs.gawk}/bin/awk -v m="''${gpu_addr}.mailbox-recv" '$0 ~ m {sub(/:/, "", $1); print $1; exit}' /proc/interrupts || true)"
-          if [ -n "$gpu_irq" ] && [ -w "/proc/irq/$gpu_irq/smp_affinity_list" ]; then
-            echo 0,5-9 > "/proc/irq/$gpu_irq/smp_affinity_list"
-          fi
-        fi
       '';
     };
   };

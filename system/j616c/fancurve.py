@@ -33,6 +33,7 @@ RAMP_UP_RPM_PER_S = 350.0
 RAMP_DOWN_RPM_PER_S = 150.0
 READBACK_SETTLE_S = 3.0
 AUTO_SETTLE_S = 6.0
+SUSPEND_GAP_S = 8.0
 ERROR_BACKOFF_BASE_S = 15.0
 ERROR_BACKOFF_MAX_S = 60.0
 MAX_SENSOR_MISSES = 2
@@ -49,6 +50,14 @@ def lease_refresh_interval(param_path=LEASE_PARAM_PATH):
     except (OSError, ValueError):
         pass
     return LEASE_REFRESH_MAX_S
+
+
+def boottime():
+    """Monotonic clock including time spent in S2R deep sleep."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
 
 
 def uptime(path='/proc/uptime'):
@@ -218,8 +227,8 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
 
     state = {'mode': 'curve', 'phase': 'starting', 'ok': None, 'curve_writes': []}
     fans = {}
-    deadline = time.monotonic() + ATTR_WAIT
-    while not fans and time.monotonic() < deadline and not stop:
+    deadline = boottime() + ATTR_WAIT
+    while not fans and boottime() < deadline and not stop:
         fans = find_fans(hwmon_root)
         if not fans:
             time.sleep(1.0)
@@ -242,7 +251,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     # Start with a full post-AUTO settle window so a daemon restart right after
     # SIGTERM handback (Ftst=0) lets the M4 Max SMC finish re-entering SYSTEM (3)
     # before any manual Ftst=1 takeover is attempted.
-    last_auto = time.monotonic()
+    last_auto = boottime()
     backoff_until = 0.0
     error_streak = 0
     sensor_misses = 0
@@ -263,19 +272,39 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     ctx = {'hot_streak': 0, 'cool_since': None}
     ema_temp = None
     prev_mono = None
+    sleep_start_mono = None
     try:
         while not stop:
+            mono_now = boottime()
+            resumed = sleep_start_mono is not None and (mono_now - sleep_start_mono) >= SUSPEND_GAP_S
+
             raw_sample = hottest_sensor(hwmon_root)
             if raw_sample is None:
-                sensor_misses += 1
-                raw_temp = last_valid_raw if (last_valid_raw is not None and sensor_misses <= MAX_SENSOR_MISSES) else None
+                sensor_misses = 1 if resumed else (sensor_misses + 1)
+                raw_temp = None if resumed else (
+                    last_valid_raw if (last_valid_raw is not None and sensor_misses <= MAX_SENSOR_MISSES) else None
+                )
             else:
                 sensor_misses = 0
                 last_valid_raw = raw_sample
                 raw_temp = raw_sample
 
-            now = round(uptime(uptime_file), 1)
-            mono_now = time.monotonic()
+            # macsmc_hwmon_suspend() releases all manual fan targets to SMC (Ftst=0)
+            # on S2R deep sleep. Reset stale pre-sleep thermal EMA and manual ownership
+            # so waking a cold MacBook stays silent with zero bogus spin-up or resync.
+            if resumed:
+                for label in fans:
+                    current[label] = 0
+                    last_write[label] = 0.0
+                    last_change[label] = mono_now
+                ctx = {'hot_streak': 0, 'cool_since': None}
+                ema_temp = raw_temp
+                prev_mono = mono_now
+                last_auto = mono_now
+                backoff_until = 0.0
+                error_streak = 0
+                desync_streak = 0
+
             dt_s = 0.0 if prev_mono is None else (mono_now - prev_mono)
             prev_mono = mono_now
             ema_temp = smooth_temp(raw_temp, ema_temp, dt_s)
@@ -300,7 +329,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
             if not in_backoff and not smc_already_higher:
                 for label, fan in fans.items():
                     manual = current[label] > 0
-                    call_mono = time.monotonic()
+                    call_mono = boottime()
                     want = smooth_target(
                         wants[label],
                         current[label],
@@ -311,7 +340,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                     )
                     if want == 0 and manual:
                         res = write_target(fan, 0)
-                        post_mono = time.monotonic()
+                        post_mono = boottime()
                         current[label] = 0
                         last_write[label] = 0.0
                         last_change[label] = post_mono
@@ -330,7 +359,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                         if change_due or refresh_due:
                             target_val = want if change_due else current[label]
                             res = write_target(fan, target_val)
-                            post_mono = time.monotonic()
+                            post_mono = boottime()
                             if res == 'ok':
                                 error_streak = 0
                                 backoff_until = 0.0
@@ -354,17 +383,17 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                                         r2 = write_target(other_fan, 0)
                                         current[other_label] = 0
                                         last_write[other_label] = 0.0
-                                        last_change[other_label] = time.monotonic()
+                                        last_change[other_label] = boottime()
                                         state['curve_writes'].append(
                                             [round(uptime(uptime_file), 1), other_label, 0, 'backoff:' + r2]
                                         )
-                                done_mono = time.monotonic()
+                                done_mono = boottime()
                                 last_auto = done_mono
                                 backoff_until = done_mono + backoff_s
                                 break
                     del state['curve_writes'][:-120]
 
-            post_loop_mono = time.monotonic()
+            post_loop_mono = boottime()
             # Detect silent SMC override / lost manual lock (e.g. after a failed
             # kernel relock or suspend/resume) once SMC readback has had
             # READBACK_SETTLE_S to latch our last target change.
@@ -388,7 +417,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                     res = write_target(fan, 0)
                     current[label] = 0
                     last_write[label] = 0.0
-                    last_change[label] = time.monotonic()
+                    last_change[label] = boottime()
                     last_auto = last_change[label]
                     state['curve_writes'].append([round(uptime(uptime_file), 1), label, 0, 'resync:' + res])
                 del state['curve_writes'][:-120]
@@ -396,7 +425,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
 
             speeds = {label: read_attr(f, 'input') for label, f in fans.items()}
             any_manual = any(v > 0 for v in current.values())
-            rem_backoff = max(0.0, backoff_until - time.monotonic()) if not any_manual else 0.0
+            rem_backoff = max(0.0, backoff_until - boottime()) if not any_manual else 0.0
             state.update(
                 uptime=round(uptime(uptime_file), 1),
                 hot_c=round(temp, 2) if temp is not None else None,
@@ -409,6 +438,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
                 smc_backoff_s=round(rem_backoff, 1),
             )
             atomic_json(state_path, state)
+            sleep_start_mono = boottime()
             time.sleep(2.0 if rem_backoff > 0.0 else (1.0 if (any_manual or urgent or (temp is not None and temp >= CURVE_OFF_C)) else 2.0))
     finally:
         handback = {}

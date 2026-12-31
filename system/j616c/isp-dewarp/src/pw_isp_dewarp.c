@@ -16,9 +16,11 @@
 #define _GNU_SOURCE
 #include "vk_dewarp.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <linux/videodev2.h>
 #include <math.h>
 #include <poll.h>
@@ -65,7 +67,8 @@ struct pw_out_slot {
 };
 
 struct app_state {
-	const char *video_dev;
+	const char *req_video_dev; /* NULL = auto-discover apple-isp capture node */
+	char video_dev[64];
 	const char *node_desc;
 	const char *config_path;
 	const char *dist_path;
@@ -97,6 +100,7 @@ struct app_state {
 
 	atomic_bool quit;
 	atomic_bool streaming;
+	atomic_int exit_rc;
 	pthread_t worker;
 	bool worker_started;
 
@@ -240,10 +244,72 @@ static void v4l2_close_dev(struct app_state *app)
 	app->v4l2_fd = -1;
 }
 
+static int resolve_apple_isp_dev(char *out, size_t out_sz)
+{
+	DIR *dir = opendir("/sys/class/video4linux");
+	if (!dir)
+		return -errno;
+
+	int best_num = INT_MAX;
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != NULL) {
+		if (strncmp(ent->d_name, "video", 5) != 0)
+			continue;
+		char *end = NULL;
+		long num = strtol(ent->d_name + 5, &end, 10);
+		if (!end || *end != '\0' || num < 0 || num >= INT_MAX)
+			continue;
+
+		char name_path[256];
+		snprintf(name_path, sizeof(name_path),
+			 "/sys/class/video4linux/%s/name", ent->d_name);
+		FILE *nf = fopen(name_path, "r");
+		if (!nf)
+			continue;
+		char name[64] = { 0 };
+		bool match = (fgets(name, sizeof(name), nf) != NULL);
+		fclose(nf);
+		if (!match)
+			continue;
+		name[strcspn(name, "\r\n")] = '\0';
+		if (strcmp(name, "apple-isp") != 0)
+			continue;
+
+		char dev_path[64];
+		snprintf(dev_path, sizeof(dev_path), "/dev/%s", ent->d_name);
+		int fd = open(dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		struct v4l2_capability cap;
+		memset(&cap, 0, sizeof(cap));
+		bool is_cap = false;
+		if (xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+			uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
+				? cap.device_caps
+				: cap.capabilities;
+			is_cap = (caps & V4L2_CAP_VIDEO_CAPTURE) != 0;
+		}
+		close(fd);
+		if (is_cap && (int)num < best_num) {
+			best_num = (int)num;
+			snprintf(out, out_sz, "%s", dev_path);
+		}
+	}
+	closedir(dir);
+	return best_num < INT_MAX ? 0 : -ENOENT;
+}
+
 static int v4l2_open_dev(struct app_state *app)
 {
 	for (uint32_t i = 0; i < V4L2_BUFS; i++)
 		app->vbufs[i].dmabuf_fd = -1;
+
+	if (app->req_video_dev && app->req_video_dev[0]) {
+		snprintf(app->video_dev, sizeof(app->video_dev), "%s", app->req_video_dev);
+	} else if (resolve_apple_isp_dev(app->video_dev, sizeof(app->video_dev)) < 0) {
+		fprintf(stderr, "pw-isp-dewarp: no apple-isp V4L2 capture node found\n");
+		return -ENOENT;
+	}
 
 	app->v4l2_fd = open(app->video_dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (app->v4l2_fd < 0) {
@@ -567,6 +633,7 @@ static void *worker_fn(void *arg)
 {
 	struct app_state *app = arg;
 	uint64_t fnum = 0;
+	uint32_t vk_err_streak = 0;
 
 	while (!atomic_load(&app->quit)) {
 		if (!atomic_load(&app->streaming)) {
@@ -694,6 +761,18 @@ static void *worker_fn(void *arg)
 			if (alive)
 				pw_stream_queue_buffer(app->stream, pw_b);
 			pw_thread_loop_unlock(app->loop);
+
+			if (rc == 0) {
+				vk_err_streak = 0;
+			} else if (++vk_err_streak >= 15u) {
+				fprintf(stderr,
+					"pw-isp-dewarp: %u consecutive Vulkan dispatch failures, exiting for restart\n",
+					vk_err_streak);
+				xioctl(app->v4l2_fd, VIDIOC_QBUF, &vbuf);
+				atomic_store(&app->exit_rc, 1);
+				atomic_store(&app->quit, true);
+				break;
+			}
 		} else if (pw_b) {
 			pw_thread_loop_lock(app->loop);
 			pw_stream_queue_buffer(app->stream, pw_b);
@@ -919,7 +998,7 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s [options]\n"
-		"  --video DEV         V4L2 capture device (default /dev/video0)\n"
+		"  --video DEV         V4L2 capture device (default: auto-detect apple-isp)\n"
 		"  --desc NAME         PipeWire camera name (default 'MacBook Pro Camera')\n"
 		"  --config PATH       Live hot-reload config file (default /run/user/$UID/pw-isp-dewarp.conf)\n"
 		"  --distortion PATH   ISP distortion_data sysfs path\n"
@@ -943,7 +1022,8 @@ int main(int argc, char **argv)
 {
 	struct app_state app;
 	memset(&app, 0, sizeof(app));
-	app.video_dev = "/dev/video0";
+	app.req_video_dev = NULL;
+	snprintf(app.video_dev, sizeof(app.video_dev), "/dev/video0");
 	app.node_desc = "MacBook Pro Camera";
 	app.dist_path = VK_DEWARP_DEFAULT_SYSFS;
 	app.out_w = 1920u;
@@ -1012,7 +1092,7 @@ int main(int argc, char **argv)
 	int ch;
 	while ((ch = getopt_long(argc, argv, "v:d:c:Vh", opts, NULL)) != -1) {
 		switch (ch) {
-		case 'v': app.video_dev = optarg; break;
+		case 'v': app.req_video_dev = optarg; break;
 		case 'd': app.node_desc = optarg; break;
 		case 'c': app.config_path = optarg; break;
 		case OPT_DIST:      app.dist_path = optarg; break;
@@ -1192,5 +1272,5 @@ int main(int argc, char **argv)
 	pthread_mutex_destroy(&app.vk_mtx);
 
 	pw_deinit();
-	return 0;
+	return atomic_load(&app.exit_rc);
 }
