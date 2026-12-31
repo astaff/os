@@ -19,8 +19,8 @@ use os_core::apfs::{
 use os_core::enroll::EnrollCredentials;
 use os_core::esp::EspMount;
 use os_core::gpt::{
-    read_diskutil_info, read_gpt, verify_free_space_after_apfs, DEFAULT_SECTOR_SIZE,
-    EFI_TYPE_GUID, LINUX_FS_TYPE_GUID, MIN_INSTALL_FREE_BYTES,
+    read_diskutil_info, read_gpt, resolve_live_slice_by_offset, verify_free_space_after_apfs,
+    DEFAULT_SECTOR_SIZE, EFI_TYPE_GUID, LINUX_FS_TYPE_GUID, MIN_INSTALL_FREE_BYTES,
 };
 use os_core::manifest::{
     required_free_bytes_for_bundle, required_partition_free_bytes_for_bundle, HostJson,
@@ -233,12 +233,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
             .iter()
             .filter(|e| e.index.is_some() && e.start < free.start)
             .max_by_key(|e| e.start)
-            .and_then(|e| e.index)
-            .map(|idx| {
-                format!(
-                    "{}s{idx}",
-                    opts.disk.strip_prefix("/dev/").unwrap_or(&opts.disk)
-                )
+            .and_then(|e| {
+                resolve_live_slice_by_offset(&opts.disk, e.start.saturating_mul(sector_size)).ok()
             })
             .unwrap_or_else(|| "disk0s2".to_string());
 
@@ -655,17 +651,16 @@ fn create_esp_and_linux_partitions(
         bail!("free gap too small for 500 MiB ESP + Linux partition");
     }
     let free_end = free_start + free_size;
-    let base_disk = disk.strip_prefix("/dev/").unwrap_or(disk);
 
-    // Find the partition immediately preceding the free gap (e.g. disk0s2) so
-    // `diskutil addPartition <prev_slice> ...` places the new partitions inside this gap.
-    let prev_idx = entries_before
+    // Find the partition immediately preceding the free gap (e.g. disk0s5 after stub creation)
+    // and resolve its LIVE BSD slice identifier by byte offset (never assume GPT index == BSD slice!).
+    let prev_entry = entries_before
         .iter()
         .filter(|e| e.index.is_some() && e.start + e.size <= free_start)
         .max_by_key(|e| e.start + e.size)
-        .and_then(|e| e.index)
         .with_context(|| format!("could not locate partition preceding free gap at {free_start}"))?;
-    let prev_slice = format!("{base_disk}s{prev_idx}");
+    let prev_slice =
+        resolve_live_slice_by_offset(disk, prev_entry.start.saturating_mul(sector_size))?;
 
     // 1. Create 500 MiB EFI System Partition (SIP-safe `diskutil addPartition`)
     let efi_type_arg = format!("%{EFI_TYPE_GUID}%");
@@ -676,7 +671,7 @@ fn create_esp_and_linux_partitions(
         bail!("`diskutil addPartition {prev_slice} {efi_type_arg} %noformat% 500m` failed with {status}");
     }
 
-    // Re-read GPT to resolve exact newly created ESP slice
+    // Re-read GPT and resolve exact newly created live BSD ESP slice by byte offset
     let after_esp = read_gpt(disk)
         .with_context(|| format!("failed re-reading GPT on {disk} after creating ESP"))?;
     let esp_entry = after_esp
@@ -688,8 +683,8 @@ fn create_esp_and_linux_partitions(
                 && e.contents.to_ascii_uppercase().contains(EFI_TYPE_GUID)
         })
         .with_context(|| format!("could not find newly created ESP in gap {free_start}..{free_end}"))?;
-    let esp_idx = esp_entry.index.unwrap();
-    let esp_disk = format!("{base_disk}s{esp_idx}");
+    let esp_disk =
+        resolve_live_slice_by_offset(disk, esp_entry.start.saturating_mul(sector_size))?;
 
     // 2. Format the newly created ESP as FAT32 via `newfs_msdos` so its EFI GPT type GUID
     //    (`C12A7328-...`) is preserved (unlike `diskutil eraseVolume MS-DOS`, which changes
@@ -714,10 +709,10 @@ fn create_esp_and_linux_partitions(
         bail!("`diskutil addPartition {esp_disk} {linux_type_arg} %noformat% 0` failed with {status}");
     }
 
-    // Re-read GPT to resolve exact newly created Linux slice
+    // Re-read GPT and resolve exact newly created live BSD Linux slice by byte offset
     let after_linux = read_gpt(disk)
         .with_context(|| format!("failed re-reading GPT on {disk} after creating Linux partition"))?;
-    let linux_idx = after_linux
+    let linux_entry = after_linux
         .iter()
         .find(|e| {
             e.index.is_some()
@@ -725,9 +720,9 @@ fn create_esp_and_linux_partitions(
                 && e.start < free_end
                 && e.contents.to_ascii_uppercase().contains(LINUX_FS_TYPE_GUID)
         })
-        .and_then(|e| e.index)
         .with_context(|| format!("could not find newly created Linux partition in gap {free_start}..{free_end}"))?;
-    let linux_disk = format!("{base_disk}s{linux_idx}");
+    let linux_disk =
+        resolve_live_slice_by_offset(disk, linux_entry.start.saturating_mul(sector_size))?;
 
     Ok((esp_disk, linux_disk))
 }

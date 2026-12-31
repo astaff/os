@@ -213,6 +213,7 @@ pub struct DiskInfo {
     pub volume_uuid: Option<String>,
     pub block_size: Option<u64>,
     pub disk_size_bytes: Option<u64>,
+    pub partition_offset: Option<u64>,
 }
 
 /// Parses `diskutil info <device>` stdout.
@@ -264,6 +265,14 @@ pub fn parse_diskutil_info(output: &str) -> DiskInfo {
                     }
                 }
             }
+            "Partition Offset" => {
+                // Format: "1739742478336 Bytes (424741816 4096-Byte-Device-Blocks)"
+                if let Some(num) = val.split_whitespace().next() {
+                    if let Ok(bytes) = num.parse::<u64>() {
+                        info.partition_offset = Some(bytes);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -282,6 +291,69 @@ pub fn read_diskutil_info(device: &str) -> Result<DiskInfo> {
         });
     }
     Ok(parse_diskutil_info(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Lists all live BSD partition slice identifiers on `disk` (e.g. `["disk0s1", "disk0s2", "disk0s5", "disk0s3"]`)
+/// via `diskutil list -plist <disk>`.
+///
+/// Note: On macOS, live BSD slice numbers can diverge from on-disk GPT slot indices after
+/// `diskutil addPartition` / `eraseVolume` (e.g. Recovery stays `disk0s3` while a newly inserted
+/// GPT slot 3 becomes `disk0s5`). Always resolve live BSD device names rather than formatting
+/// `disk0s<gpt_index>`.
+pub fn list_disk_slices(disk: &str) -> Result<Vec<String>> {
+    let output = Command::new("diskutil")
+        .args(["list", "-plist", disk])
+        .output()?;
+    if !output.status.success() {
+        return Err(CoreError::CommandFailed {
+            cmd: format!("diskutil list -plist {disk}"),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let val = plist::Value::from_reader_xml(&output.stdout[..])
+        .map_err(|e| CoreError::GptParse(format!("failed parsing `diskutil list -plist {disk}`: {e}")))?;
+    let mut slices = Vec::new();
+    if let Some(arr) = val
+        .as_dictionary()
+        .and_then(|d| d.get("AllDisksAndPartitions"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            if let Some(parts) = entry
+                .as_dictionary()
+                .and_then(|d| d.get("Partitions"))
+                .and_then(|v| v.as_array())
+            {
+                for p in parts {
+                    if let Some(id) = p
+                        .as_dictionary()
+                        .and_then(|d| d.get("DeviceIdentifier"))
+                        .and_then(|v| v.as_string())
+                    {
+                        slices.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(slices)
+}
+
+/// Resolves the live macOS BSD slice identifier (e.g. `"disk0s5"`) for a GPT partition
+/// starting at `start_bytes` (`entry.start * sector_size`).
+pub fn resolve_live_slice_by_offset(disk: &str, start_bytes: u64) -> Result<String> {
+    let slices = list_disk_slices(disk)?;
+    for slice in &slices {
+        if let Ok(info) = read_diskutil_info(slice) {
+            if info.partition_offset == Some(start_bytes) {
+                return Ok(slice.clone());
+            }
+        }
+    }
+    Err(CoreError::GptParse(format!(
+        "could not resolve live BSD slice on {disk} at byte offset {start_bytes} (live slices: {slices:?})"
+    )))
 }
 
 #[cfg(test)]
@@ -385,6 +457,7 @@ mod tests {
    Disk / Partition UUID:     46CEBFFE-ED10-4B7E-A15F-DB8E14FCBA14
    Disk Size:                 248.4 GB (248388780032 Bytes) (exactly 485134336 512-Byte-Units)
    Device Block Size:         4096 Bytes
+   Partition Offset:          1739742478336 Bytes (424741816 4096-Byte-Device-Blocks)
 ";
         let info = parse_diskutil_info(sample);
         assert_eq!(info.device_identifier, "disk0s6");
@@ -396,5 +469,6 @@ mod tests {
         );
         assert_eq!(info.block_size, Some(4096));
         assert_eq!(info.disk_size_bytes, Some(248_388_780_032));
+        assert_eq!(info.partition_offset, Some(1_739_742_478_336));
     }
 }
