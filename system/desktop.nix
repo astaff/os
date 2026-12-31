@@ -160,20 +160,28 @@ in
   systemd.user.services.rustup-default-stable = {
     description = "Default rustup to the latest stable Rust";
     wantedBy = [ "default.target" ];
-    after = [ "network-online.target" ];
     unitConfig.ConditionUser = "!@system";
     serviceConfig = {
-      Type = "oneshot";
+      Type = "simple";
+      RemainAfterExit = true;
       ExecStart = toString (pkgs.writeShellScript "rustup-default-stable" ''
         set -eu
+        has_route() {
+          ${pkgs.iproute2}/bin/ip route show default 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q . \
+            || ${pkgs.iproute2}/bin/ip -6 route show default 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q .
+        }
         if ! ${rustupBin} default >/dev/null 2>&1; then
-          ${rustupBin} default stable
-        else
+          while ! has_route; do
+            sleep 5
+          done
+          exec ${rustupBin} default stable
+        fi
+        if has_route; then
           ${rustupBin} update stable --no-self-update || true
         fi
       '');
       Restart = "on-failure";
-      RestartSec = "5min";
+      RestartSec = "30s";
     };
   };
 

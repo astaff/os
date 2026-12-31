@@ -78,7 +78,7 @@ in
   boot.kernelParams = [ "firmware_class.path=/var/lib/os/firmware" ];
 
   # Keep flake input sources in the system closure so post-install
-  # `nixos-rebuild switch --offline --flake ~/os/system#j616c` works with zero network.
+  # `nixos-rebuild switch --offline --flake "path:$HOME/os/system#j616c"` works with zero network.
   system.extraDependencies = [
     inputs.nixpkgs.outPath
     inputs.home-manager.outPath
@@ -94,7 +94,7 @@ in
   boot.loader.efi.canTouchEfiVariables = false;
   boot.loader.initScript.enable = true;
 
-  # Reproducible Stage 2 ESP payload (`nix build ~/os/system#boot-bin`).
+  # Reproducible Stage 2 ESP payload (`nix build "path:$HOME/os/system#boot-bin"`).
   system.build.bootBin =
     let
       aura = auroraPkgs.aura;
@@ -156,10 +156,12 @@ in
 
   systemd.services.regdb-reload = {
     description = "Reload the kernel regulatory database after the rootfs is mounted";
-    wantedBy = [ "sysinit.target" ];
+    wantedBy = [ "multi-user.target" ];
+    after = [ "os-firstboot.service" ];
     before = [ "iwd.service" ];
     serviceConfig = {
       Type = "oneshot";
+      RemainAfterExit = true;
       ExecStart = "${pkgs.iw}/bin/iw reg reload";
     };
   };

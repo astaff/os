@@ -36,8 +36,6 @@ in
       ExecStart = "${lib.getExe osOobe}";
       ExecStopPost = [
         "-${pkgs.kbd}/bin/chvt 1"
-        "-${pkgs.coreutils}/bin/kill -RTMIN+20 1"
-        "-${pkgs.util-linux}/bin/dmesg -n 4"
       ];
       StandardInput = "tty";
       StandardOutput = "tty";

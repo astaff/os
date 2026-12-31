@@ -559,7 +559,8 @@ def fetch_codex():
     auth_path = os.path.join(HOME, ".codex", "auth.json")
     if not os.path.exists(auth_path):
         raise MissingCredentials("~/.codex/auth.json not found")
-    auth = json.load(open(auth_path))
+    with open(auth_path) as fh:
+        auth = json.load(fh)
     tokens = auth.get("tokens") or {}
     tok, acct = tokens.get("access_token"), tokens.get("account_id")
     if not tok:
@@ -680,18 +681,20 @@ def classify(exc):
 
 def load_cache():
     try:
-        return json.load(open(CACHE))
+        with open(CACHE) as fh:
+            return json.load(fh)
     except Exception:
         return {}
 
 
 def save_cache(cache):
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
         # Separate display widgets can finish at the same time.
         with tempfile.NamedTemporaryFile(mode="w", dir=CACHE_DIR, prefix="state-", delete=False) as fh:
             tmp = fh.name
             try:
+                os.chmod(tmp, 0o600)
                 json.dump(cache, fh)
                 fh.flush()
                 os.replace(tmp, CACHE)

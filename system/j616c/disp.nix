@@ -30,6 +30,7 @@ in
     after = [ "systemd-udev-trigger.service" ];
     serviceConfig = {
       Type = "oneshot";
+      RemainAfterExit = true;
       ExecStart = fullProbe;
     };
   };

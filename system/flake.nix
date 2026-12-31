@@ -47,8 +47,9 @@
         sepTouchId = false;
         waydroid = false;
       };
+      hasHostJson = builtins.pathExists ./host.json;
       host = defaults // (
-        if builtins.pathExists ./host.json then
+        if hasHostJson then
           builtins.fromJSON (builtins.readFile ./host.json)
         else
           { }
@@ -69,9 +70,9 @@
         OS_AUDIO_WIREPLUMBER_PATH = cfg.systemd.user.services.wireplumber.environment.XDG_DATA_DIRS;
       };
 
-      mkSystem = hostCfg:
+      mkSystem = { hostCfg, isExplicitOem ? false }:
         let
-          oem = (hostCfg.user or "") == "" || (hostCfg.user or "") == "user";
+          oem = isExplicitOem || (hostCfg.user or "") == "" || (hostCfg.user or "") == "user";
         in
         lib.nixosSystem {
           specialArgs = { inherit inputs; host = hostCfg; };
@@ -96,17 +97,29 @@
                 };
               };
             }
+            (lib.optionalAttrs (!isExplicitOem && !hasHostJson) {
+              # Refuse building `#j616c` without `system/host.json` (which happens if
+              # `nixos-rebuild` is run without `path:` on a git repo where `host.json`
+              # is gitignored, preventing an accidental switch to OEM defaults).
+              system.extraSystemBuilderCmds = ''
+                echo "ERROR: nixosConfigurations.j616c was built without system/host.json (git flakes omit gitignored files)." >&2
+                echo "Re-run with path: so your host.json is included:" >&2
+                echo '  sudo nixos-rebuild switch --flake "path:$HOME/os/system#j616c"' >&2
+                echo "For scrubbed OEM installer images, build nixosConfigurations.oem instead." >&2
+                exit 1
+              '';
+            })
           ];
         };
 
-      desktopSystem = mkSystem host;
+      desktopSystem = mkSystem { hostCfg = host; };
       # Scrubbed OEM configuration for installer images (`build-image.sh` / `build-all.sh`),
       # isolated from any local gitignored `system/host.json`.
-      oemSystem = mkSystem defaults;
+      oemSystem = mkSystem { hostCfg = defaults; isExplicitOem = true; };
     in
     {
       # Always expose `j616c` (local host) and `oem` (scrubbed installer target) alongside
-      # `${host.hostname}` so `nixos-rebuild switch --flake ~/os/system#j616c` works after OOBE.
+      # `${host.hostname}` so `nixos-rebuild switch --flake "path:$HOME/os/system#j616c"` works after OOBE.
       nixosConfigurations =
         {
           j616c = desktopSystem;

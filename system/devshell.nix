@@ -1,5 +1,5 @@
 # Complete offline build toolchain for hacking on linux, mesa, aura (m1n1), and llama.cpp (ggml-agx).
-# Enter with `nix develop ~/os/system` (or `--offline` when pinned in an image closure).
+# Enter with `nix develop "path:$HOME/os/system"` (or `--offline` when pinned in an image closure).
 { pkgs }:
 pkgs.mkShell {
   name = "os-m4max-dev";

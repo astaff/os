@@ -85,11 +85,15 @@ pub fn validate_hostname(input: &str) -> Result<String, String> {
     {
         return Err("Use lowercase letters (a-z), digits (0-9), and '-' only.".into());
     }
+    if h == "oem" {
+        return Err("Machine name 'oem' is reserved for installer builds.".into());
+    }
     Ok(h.to_string())
 }
 
 const RESERVED_USERS: &[&str] = &[
     "root",
+    "user",
     "daemon",
     "bin",
     "sys",
@@ -97,6 +101,9 @@ const RESERVED_USERS: &[&str] = &[
     "nobody",
     "nogroup",
     "greeter",
+    "sshd",
+    "polkituser",
+    "rtkit",
     "systemd-network",
     "systemd-resolve",
     "messagebus",
@@ -127,10 +134,16 @@ pub fn validate_username(input: &str) -> Result<String, String> {
     Ok(u.to_string())
 }
 
-/// Validate non-empty password and matching confirmation.
+/// Validate non-empty password, no newline/NUL framing characters, and matching confirmation.
 pub fn validate_password(password: &str, confirm: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err("Password cannot be empty.".into());
+    }
+    if password
+        .bytes()
+        .any(|b| b == b'\n' || b == b'\r' || b == 0)
+    {
+        return Err("Password cannot contain newline or NUL characters.".into());
     }
     if password != confirm {
         return Err("Passwords do not match.".into());
@@ -194,12 +207,14 @@ pub fn merge_host_json(
 /// Recursively copy `src` into `dst`, dereferencing symlinks into real writable files
 /// (`0644`, or `0755` when the source has an executable bit) so apps like `pi`, DMS,
 /// niri, and Ghostty can edit configs freely without hitting read-only `/nix/store` links.
-fn copy_tree_dereferencing(src: &Path, dst: &Path) -> Result<(), String> {
+/// Keeps the top-level home directory `0700` while subdirectories use `0755`.
+fn copy_tree_dereferencing(src: &Path, dst: &Path, is_home_root: bool) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+        let dir_mode = if is_home_root { 0o700 } else { 0o755 };
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(dir_mode));
     }
     let entries = fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))?;
     for entry in entries {
@@ -210,7 +225,7 @@ fn copy_tree_dereferencing(src: &Path, dst: &Path) -> Result<(), String> {
         let meta = fs::metadata(&src_path)
             .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
         if meta.is_dir() {
-            copy_tree_dereferencing(&src_path, &dst_path)?;
+            copy_tree_dereferencing(&src_path, &dst_path, false)?;
         } else if meta.is_file() {
             if dst_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dst_path);
@@ -262,7 +277,7 @@ pub fn seed_user_home_from_os_template(
     if !template_dir.is_dir() || template_dir == target_home {
         return Ok(());
     }
-    copy_tree_dereferencing(template_dir, target_home)
+    copy_tree_dereferencing(template_dir, target_home, true)
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +320,7 @@ pub fn apply_oobe(
         ));
     }
 
-    // 1. Atomic write of /etc/nixos/host.json (used by `sudo nixos-rebuild switch --flake ~/os/system#j616c` once online)
+    // 1. Atomic write of /etc/nixos/host.json (used by `sudo nixos-rebuild switch --flake "path:$HOME/os/system#j616c"` once online)
     if let Some(parent) = cfg.host_json_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -315,8 +330,14 @@ pub fn apply_oobe(
         .map_err(|e| format!("rename -> {}: {e}", cfg.host_json_path.display()))?;
 
     // 2. Write SHA-512 password hash for NixOS hashedPasswordFile (/var/lib/m4max/secrets/user-password.hash)
+    //    inside a 0700 parent dir using a 0600 temp file so the hash is never briefly 0644.
     if let Some(parent) = cfg.password_hash_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let mut pw_proc = Command::new("openssl")
         .args(["passwd", "-6", "-stdin"])
@@ -339,14 +360,35 @@ pub fn apply_oobe(
             String::from_utf8_lossy(&pw_out.stderr)
         ));
     }
-    fs::write(cfg.password_hash_path, &pw_out.stdout)
-        .map_err(|e| format!("write {}: {e}", cfg.password_hash_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(cfg.password_hash_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", cfg.password_hash_path.display()))?;
+    let pw_hash = String::from_utf8_lossy(&pw_out.stdout).trim().to_string();
+    if !pw_hash.starts_with("$6$") {
+        return Err("openssl passwd returned unexpected hash format".into());
     }
+    let pw_tmp = cfg.password_hash_path.with_extension("hash.tmp");
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut fh = opts
+            .open(&pw_tmp)
+            .map_err(|e| format!("open {}: {e}", pw_tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fh.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", pw_tmp.display()))?;
+        }
+        fh.write_all(format!("{pw_hash}\n").as_bytes())
+            .map_err(|e| format!("write {}: {e}", pw_tmp.display()))?;
+        fh.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", pw_tmp.display()))?;
+    }
+    fs::rename(&pw_tmp, cfg.password_hash_path)
+        .map_err(|e| format!("rename -> {}: {e}", cfg.password_hash_path.display()))?;
 
     // 3. Apply persistent hostname (falling back to --transient if /etc/hostname is read-only),
     //    ensure user exists, seed writable user defaults from /etc/os, and set password via
@@ -389,7 +431,7 @@ pub fn apply_oobe(
     }
 
     let user_home = std::path::PathBuf::from(format!("/home/{username}"));
-    let _ = seed_user_home_from_os_template(Path::new("/etc/os"), &user_home);
+    seed_user_home_from_os_template(Path::new("/etc/os"), &user_home)?;
     apply_keyboard_to_niri_config(
         &user_home.join(".config/niri/config.kdl"),
         &meta.effective_keyboard(),
@@ -425,13 +467,14 @@ pub fn apply_oobe(
         .status();
 
     let mut chp = Command::new("chpasswd")
+        .arg("-e")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn chpasswd: {e}"))?;
     if let Some(mut stdin) = chp.stdin.take() {
         stdin
-            .write_all(format!("{username}:{password}\n").as_bytes())
+            .write_all(format!("{username}:{pw_hash}\n").as_bytes())
             .map_err(|e| format!("write chpasswd stdin: {e}"))?;
     }
     let chp_out = chp
@@ -503,6 +546,7 @@ mod tests {
         assert_eq!(validate_hostname("j616c").unwrap(), "j616c");
         assert_eq!(validate_hostname("a").unwrap(), "a");
         assert!(validate_hostname("").is_err());
+        assert!(validate_hostname("oem").is_err());
         assert!(validate_hostname("-bad").is_err());
         assert!(validate_hostname("bad-").is_err());
         assert!(validate_hostname("BadCase").is_err());
@@ -516,8 +560,10 @@ mod tests {
         assert_eq!(validate_username("dev_01-x").unwrap(), "dev_01-x");
         assert!(validate_username("").is_err());
         assert!(validate_username("root").is_err());
+        assert!(validate_username("user").is_err());
         assert!(validate_username("greeter").is_err());
         assert!(validate_username("nobody").is_err());
+        assert!(validate_username("sshd").is_err());
         assert!(validate_username("nixbld1").is_err());
         assert!(validate_username("1bad").is_err());
         assert!(validate_username("Bad").is_err());
@@ -526,9 +572,11 @@ mod tests {
 
     #[test]
     fn password_validation_checks_non_empty_and_match() {
-        assert!(validate_password("secret123", "secret123").is_ok());
+        assert!(validate_password("secret:123", "secret:123").is_ok());
         assert!(validate_password("", "").is_err());
         assert!(validate_password("secret123", "secret124").is_err());
+        assert!(validate_password("bad\npass", "bad\npass").is_err());
+        assert!(validate_password("bad\0pass", "bad\0pass").is_err());
     }
 
     #[test]
@@ -646,6 +694,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(target.join(".config")).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
             assert_eq!(cfg_meta.permissions().mode() & 0o777, 0o644);
         }
         // Confirm user apps can overwrite seeded config freely

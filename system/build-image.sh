@@ -216,9 +216,10 @@ if [[ "$WITH_OFFLINE" == "1" ]]; then
 fi
 
 # Stage ~/os workspace (moved into /home/<user>/os by os-oobe on first boot):
-#   - AGENTS.md & README.md (always included so ~/os is complete even without --with-sources)
+#   - .gitignore, AGENTS.md & README.md (always included so ~/os is complete even without --with-sources)
 #   - src/{linux,mesa,aura,llama.cpp}: real shallow upstream git clones at exact pinned commits
 mkdir -p "$ST/var/lib/os/workspace"
+[[ -f "$OS_ROOT/.gitignore" ]] && cp "$OS_ROOT/.gitignore" "$ST/var/lib/os/workspace/.gitignore"
 [[ -f "$OS_ROOT/AGENTS.md" ]] && cp "$OS_ROOT/AGENTS.md" "$ST/var/lib/os/workspace/AGENTS.md"
 [[ -f "$OS_ROOT/README.md" ]] && cp "$OS_ROOT/README.md" "$ST/var/lib/os/workspace/README.md"
 
@@ -274,9 +275,10 @@ if [[ "$DRY_RUN" == "1" ]]; then
 else
   log "computing Nix closure paths"
   nix-store -qR "$SYSTEM" "${EXTRA_ROOTS[@]}" | sort -u > "$OUT_DIR/paths"
-  nix-store --dump-db $(cat "$OUT_DIR/paths") > "$ST/nix/var/nix/m4max-registration"
+  mapfile -t CLOSURE_PATHS < "$OUT_DIR/paths"
+  nix-store --dump-db "${CLOSURE_PATHS[@]}" > "$ST/nix/var/nix/m4max-registration"
   chmod 644 "$ST/nix/var/nix/m4max-registration"
-  log "closure has $(wc -l < "$OUT_DIR/paths") store paths"
+  log "closure has ${#CLOSURE_PATHS[@]} store paths"
 fi
 
 # Final stage-tree secret/identity hygiene gate before packing ext4 image
