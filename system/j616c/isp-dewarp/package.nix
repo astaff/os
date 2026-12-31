@@ -33,7 +33,7 @@ stdenv.mkDerivation {
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    "$out/bin/pw-isp-dewarp" --help >/dev/null 2>&1 || true
+    "$out/bin/pw-isp-dewarp" --help >/dev/null
     test -x "$out/bin/pw-isp-dewarp"
     runHook postInstallCheck
   '';

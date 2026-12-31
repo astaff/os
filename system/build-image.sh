@@ -80,6 +80,17 @@ die() { printf '[build-image] ERROR: %s\n' "$*" >&2; exit 1; }
 
 need_tools
 
+OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+case "$OUT_DIR/" in
+  "$SCRIPT_DIR/"*) die "--out ($OUT_DIR) must not reside inside flake directory $SCRIPT_DIR" ;;
+esac
+if [[ "$WITH_SOURCES" == "1" ]]; then
+  SOURCES_CACHE="$(realpath -m -- "$SOURCES_CACHE")"
+  case "$SOURCES_CACHE/" in
+    "$SCRIPT_DIR/"*) die "--sources-cache ($SOURCES_CACHE) must not reside inside flake directory $SCRIPT_DIR" ;;
+  esac
+fi
+
 t0=$(date +%s)
 
 if [[ -z "$SYSTEM" ]]; then

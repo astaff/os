@@ -14,11 +14,12 @@
   };
 
   # Register the pre-packed Nix closure in the Nix database on first boot.
-  # Ordered before nix-daemon.socket with DefaultDependencies = false to avoid cycles.
+  # Ordered after os-firstboot (rootfs resize2fs) and before nix-daemon.socket with
+  # DefaultDependencies = false to avoid cycles.
   systemd.services.m4max-load-db = {
     description = "Register the installed NixOS closure in the Nix database";
     wantedBy = [ "sysinit.target" ];
-    after = [ "local-fs.target" ];
+    after = [ "local-fs.target" "systemd-remount-fs.service" "os-firstboot.service" ];
     before = [ "sysinit.target" "sockets.target" "nix-daemon.socket" "nix-daemon.service" "shutdown.target" ];
     conflicts = [ "shutdown.target" ];
     unitConfig.DefaultDependencies = false;

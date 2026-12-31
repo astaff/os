@@ -234,7 +234,27 @@ fn copy_tree_dereferencing(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// Seed `/home/<username>` from `/etc/os` as real writable files (Dux Shell
-/// config/state, `niri/config.kdl`, Ghostty config/theme, and `AGENTS.md`).
+/// config/state, `niri/config.kdl`, Ghostty config/theme, and `AGENTS.md`),
+/// applying any harvested XKB keyboard layout (`kb`) to `niri/config.kdl`.
+pub fn apply_keyboard_to_niri_config(niri_kdl_path: &Path, keyboard: &str) {
+    let kb = keyboard.trim();
+    if kb.is_empty()
+        || kb == "us"
+        || kb.len() > 32
+        || !kb
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return;
+    }
+    if let Ok(raw) = fs::read_to_string(niri_kdl_path) {
+        let updated = raw.replace("layout \"us\"", &format!("layout \"{kb}\""));
+        if updated != raw {
+            let _ = fs::write(niri_kdl_path, updated);
+        }
+    }
+}
+
 pub fn seed_user_home_from_os_template(
     template_dir: &Path,
     target_home: &Path,
@@ -353,6 +373,8 @@ pub fn apply_oobe(
         let add_status = Command::new("useradd")
             .args([
                 "-m",
+                "-g",
+                "users",
                 "-G",
                 "wheel,video,audio,render,input,uinput",
                 "-s",
@@ -368,6 +390,24 @@ pub fn apply_oobe(
 
     let user_home = std::path::PathBuf::from(format!("/home/{username}"));
     let _ = seed_user_home_from_os_template(Path::new("/etc/os"), &user_home);
+    apply_keyboard_to_niri_config(
+        &user_home.join(".config/niri/config.kdl"),
+        &meta.effective_keyboard(),
+    );
+
+    // Pre-fill tuigreet (`--remember`) with the newly created OOBE username so
+    // the login prompt starts directly on the Password field.
+    let tuigreet_dir = Path::new("/var/cache/tuigreet");
+    if fs::create_dir_all(tuigreet_dir).is_ok() {
+        let lastuser = tuigreet_dir.join("lastuser");
+        if fs::write(&lastuser, username.as_bytes()).is_ok() {
+            let _ = Command::new("chown")
+                .args(["-R", "greeter:greeter", "/var/cache/tuigreet"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 
     // Grant Tailscale operator access immediately so tailscale-systray works on
     // the new user's very first login (and across reboots via tailscaled.state)
@@ -620,5 +660,25 @@ mod tests {
             fs::read_to_string(target.join(".local/state/dms/session.json")).unwrap();
         assert!(session.contains("/etc/os/Pictures/Wallpapers/art002e009288orig.jpg"));
         assert!(!session.contains("/home/user/"));
+    }
+
+    #[test]
+    fn apply_keyboard_to_niri_config_updates_non_us_and_rejects_unsafe() {
+        let dir = TempDir::new().unwrap();
+        let kdl = dir.path().join("config.kdl");
+        let base = "input {\n    keyboard {\n        xkb {\n            layout \"us\"\n        }\n    }\n}\n";
+        fs::write(&kdl, base).unwrap();
+
+        // "us" and unsafe strings must leave the file untouched
+        apply_keyboard_to_niri_config(&kdl, "us");
+        assert_eq!(fs::read_to_string(&kdl).unwrap(), base);
+        apply_keyboard_to_niri_config(&kdl, "de\"; spawn \"sh");
+        assert_eq!(fs::read_to_string(&kdl).unwrap(), base);
+
+        // Valid non-US XKB layout updates `layout "us"` -> `layout "de"`
+        apply_keyboard_to_niri_config(&kdl, "de");
+        let updated = fs::read_to_string(&kdl).unwrap();
+        assert!(updated.contains("layout \"de\""));
+        assert!(!updated.contains("layout \"us\""));
     }
 }

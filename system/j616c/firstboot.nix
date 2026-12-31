@@ -17,7 +17,7 @@ let
   firstbootScript = pkgs.writeShellScript "os-firstboot" ''
     set -euo pipefail
     export PATH="${lib.makeBinPath (with pkgs; [
-      coreutils e2fsprogs gptfdisk util-linux systemd kmod gnugrep gawk findutils gnutar gzip python3
+      coreutils e2fsprogs gptfdisk util-linux systemd kmod gnugrep gawk findutils gnutar gzip python3 ckbcomp kbd
     ])}"
 
     log() { echo "<6>os-firstboot: $*" > /dev/kmsg 2>/dev/null || true; echo "os-firstboot: $*"; }
@@ -98,20 +98,21 @@ let
         fi
         if [ -f "$MNT/os-firstboot/firmware.tar" ]; then
           log "extracting ESP/os-firstboot/firmware.tar -> /var/lib/os/firmware"
-          tar -xf "$MNT/os-firstboot/firmware.tar" -C /var/lib/os/firmware
+          tar --no-same-owner --no-same-permissions -xf "$MNT/os-firstboot/firmware.tar" -C /var/lib/os/firmware
           rm -f "$MNT/os-firstboot/firmware.tar"
         fi
         if [ -f "$MNT/os-firstboot/all_firmware.tar.gz" ]; then
           log "extracting ESP/os-firstboot/all_firmware.tar.gz -> /var/lib/os/firmware"
-          tar -xzf "$MNT/os-firstboot/all_firmware.tar.gz" -C /var/lib/os/firmware
+          tar --no-same-owner --no-same-permissions -xzf "$MNT/os-firstboot/all_firmware.tar.gz" -C /var/lib/os/firmware
           rm -f "$MNT/os-firstboot/all_firmware.tar.gz"
         fi
         if [ ! -d /var/lib/os/firmware/brcm ] && [ -f "$MNT/vendorfw/firmware.tar" ]; then
           log "extracting fallback ESP/vendorfw/firmware.tar -> /var/lib/os/firmware (preserving source)"
-          tar -xf "$MNT/vendorfw/firmware.tar" -C /var/lib/os/firmware
+          tar --no-same-owner --no-same-permissions -xf "$MNT/vendorfw/firmware.tar" -C /var/lib/os/firmware
         fi
         if [ -d /var/lib/os/firmware/lib/firmware ]; then
           cp -a /var/lib/os/firmware/lib/firmware/. /var/lib/os/firmware/
+          rm -rf /var/lib/os/firmware/lib
         fi
         # Stage firmware only. Aurora owns the bundle, provisioning, hardware
         # checks, interface selection and persistent success or refusal record.
@@ -121,13 +122,16 @@ let
         fi
         if [ -f "$MNT/os-firstboot/install-meta.json" ]; then
           log "moving ESP/os-firstboot/install-meta.json -> /var/lib/os/install-meta.json"
-          cp -a "$MNT/os-firstboot/install-meta.json" /var/lib/os/install-meta.json
+          install -m 0644 -o 0 -g 0 "$MNT/os-firstboot/install-meta.json" /var/lib/os/install-meta.json
           rm -f "$MNT/os-firstboot/install-meta.json"
         fi
         if [ -d "$MNT/os-firstboot/weights" ]; then
           log "moving bundled weights from ESP/os-firstboot/weights -> /var/lib/models"
           mkdir -p /var/lib/models
           cp -a "$MNT/os-firstboot/weights/." /var/lib/models/
+          chown -hR 0:0 /var/lib/models
+          find /var/lib/models -type d -exec chmod 0755 {} +
+          find /var/lib/models -type f -exec chmod 0644 {} +
           rm -rf "$MNT/os-firstboot/weights"
         fi
         rmdir "$MNT/os-firstboot" 2>/dev/null || true
@@ -141,11 +145,18 @@ let
       log "no ESP device found; skipping ESP firmware/install-meta import"
     fi
 
+    # Normalize firmware tree ownership and mode bits (FAT32 copies carry 0755 on files;
+    # root tar archives without --no-same-owner could otherwise leak foreign UIDs/0700).
+    chown -hR 0:0 /var/lib/os/firmware
+    find /var/lib/os/firmware -type d -exec chmod 0755 {} +
+    find /var/lib/os/firmware -type f -exec chmod 0644 {} +
+    [ -f /var/lib/os/install-meta.json ] && chmod 0644 /var/lib/os/install-meta.json || true
+
     # 3b. Apply harvested macOS timezone/locale/language/keyboard from /var/lib/os/install-meta.json
     #     (idempotent; preserves every existing key in /etc/nixos/host.json)
     if [ -f /var/lib/os/install-meta.json ]; then
-      python3 - <<'PY' || log "WARNING: failed to apply install-meta.json"
-import json, os, subprocess
+      KB_LAYOUT="$(python3 - <<'PY' || true
+import json, os, re
 from pathlib import Path
 
 meta_path = Path("/var/lib/os/install-meta.json")
@@ -179,7 +190,17 @@ if host_path.is_file():
         tmp = host_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(host, indent=2) + "\n")
         os.replace(tmp, host_path)
+
+if isinstance(keyboard, str):
+    kb = keyboard.strip()
+    if kb and kb != "us" and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", kb):
+        print(kb)
 PY
+      )"
+      if [ -n "$KB_LAYOUT" ]; then
+        log "applying harvested console keymap $KB_LAYOUT"
+        ckbcomp "$KB_LAYOUT" 2>/dev/null | loadkeys - >/dev/null 2>&1 || log "WARNING: loadkeys failed for $KB_LAYOUT"
+      fi
     fi
 
     # 4. Enforce firmware_class.path, then unload & reload Wi-Fi / Bluetooth modules

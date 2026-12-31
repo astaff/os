@@ -24,29 +24,70 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+OUT_ROOT="$(realpath -m -- "$OUT_ROOT")"
+case "$OUT_ROOT/" in
+  "$SCRIPT_DIR/"*)
+    echo "[build-all] ERROR: --out ($OUT_ROOT) must not reside inside flake directory $SCRIPT_DIR" >&2
+    exit 1
+    ;;
+esac
+if [ -n "$SOURCES_CACHE" ]; then
+  SOURCES_CACHE="$(realpath -m -- "$SOURCES_CACHE")"
+  case "$SOURCES_CACHE/" in
+    "$SCRIPT_DIR/"*)
+      echo "[build-all] ERROR: --sources-cache ($SOURCES_CACHE) must not reside inside flake directory $SCRIPT_DIR" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$SOURCES_CACHE"
+fi
 mkdir -p "$OUT_ROOT"
 T_START="$(date +%s)"
 
 # 1. Scrubbed OEM NixOS toplevel + Stage 2 boot.bin (never reads local host.json)
 t0="$(date +%s)"
 cd "$SCRIPT_DIR"
-nix build \
-  --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
-  --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
-  -o "$OUT_ROOT/result-toplevel" \
-  path:.#nixosConfigurations.oem.config.system.build.toplevel
-nix build \
+OEM_TOP="$(nix build \
   --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
   --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
   --no-link --print-out-paths \
-  path:.#packages.aarch64-linux.oem-boot-bin | xargs -I{} install -m644 {} "$OUT_ROOT/boot.bin"
+  path:.#nixosConfigurations.oem.config.system.build.toplevel)"
+OEM_BOOT="$(nix build \
+  --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
+  --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
+  --no-link --print-out-paths \
+  path:.#packages.aarch64-linux.oem-boot-bin)"
+install -m644 "$OEM_BOOT" "$OUT_ROOT/boot.bin"
 T_BUILD=$(( $(date +%s) - t0 ))
 
-# 2. Rootfs image
+# 2. Rootfs image + release manifest
 t0="$(date +%s)"
-IMG_ARGS=(--system "$OUT_ROOT/result-toplevel" --boot-bin "$OUT_ROOT/boot.bin" --with-sources)
+IMG_ARGS=(--system "$OEM_TOP" --boot-bin "$OUT_ROOT/boot.bin" --with-sources)
 [ -n "$SOURCES_CACHE" ] && IMG_ARGS+=(--sources-cache "$SOURCES_CACHE")
 "$SCRIPT_DIR/build-image.sh" "${IMG_ARGS[@]}" --out "$OUT_ROOT/rootfs"
+rm -f "$OUT_ROOT/result-toplevel"
+
+BOOT_SHA="$(sha256sum "$OUT_ROOT/boot.bin" | cut -d' ' -f1)"
+BOOT_BYTES="$(stat -c '%s' "$OUT_ROOT/boot.bin")"
+python3 - "$OUT_ROOT/rootfs/os-rootfs.json" "$OUT_ROOT/manifest.json" "$BOOT_BYTES" "$BOOT_SHA" <<'PY'
+import json, sys
+from pathlib import Path
+
+rfs = json.loads(Path(sys.argv[1]).read_text())
+manifest = {
+    "toplevel": rfs["toplevel"],
+    "boot_bin": "boot.bin",
+    "boot_bin_bytes": int(sys.argv[3]),
+    "boot_bin_sha256": sys.argv[4],
+    "rootfs_zst": "rootfs/" + rfs["zst_file"],
+    "rootfs_zst_bytes": rfs["zst_bytes"],
+    "rootfs_zst_sha256": rfs["zst_sha256"],
+    "rootfs_raw_bytes": rfs["raw_bytes"],
+    "rootfs_raw_sha256": rfs["raw_sha256"],
+    "label": rfs["label"],
+}
+Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + "\n")
+PY
 T_ROOTFS=$(( $(date +%s) - t0 ))
 
 T_TOTAL=$(( $(date +%s) - T_START ))
