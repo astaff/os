@@ -26,6 +26,10 @@
 #   --boot-bin <path>        Verify stage-2 boot.bin
 #   --dry-run                Build a tiny smoke-test ext4 image (metadata only, skips /nix/store)
 set -euo pipefail
+# Directories created beneath the image root must also be traversable,
+# even when the release operator runs with a private umask.
+umask 022
+unset PYTHONOPTIMIZE
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 OS_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
@@ -66,7 +70,7 @@ done
 
 need_tools() {
   local missing=0
-  local tools=(mke2fs e2fsck debugfs tar bsdtar zstd python3)
+  local tools=(mke2fs e2fsck debugfs tar zstd python3)
   [[ "$WITH_SOURCES" == "1" ]] && tools+=(git)
   for t in "${tools[@]}"; do
     if ! command -v "$t" >/dev/null 2>&1; then
@@ -114,7 +118,7 @@ esac
 # Build-time verification gates (bootloader, kernel, initrd, AI stack, firmware hygiene)
 log "running build-time verification gates"
 if [[ -n "$BOOT_BIN_PATH" ]]; then
-  python3 "$SCRIPT_DIR/build-boot-bin.py" --verify "$BOOT_BIN_PATH"
+  python3 "$SCRIPT_DIR/build-boot-bin.py" --installer --system "$SYSTEM" --verify "$BOOT_BIN_PATH"
 fi
 
 python3 - "$SYSTEM" "$STAGE1_PATH" <<'VERIFY_PY'
@@ -198,19 +202,19 @@ for agx_so in (llama_pkg / "lib").glob("libggml-agx.so*"):
 print("[build-image] verification gates PASSED")
 VERIFY_PY
 
-rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+[[ -z "$(find "$OUT_DIR" -mindepth 1 -print -quit)" ]] || die "choose an empty --out directory: $OUT_DIR"
 # Keep the POSIX metadata stage tree on local ext4 so `--out` works seamlessly
 # on external exFAT SSDs (which lack POSIX symlinks and permission bits).
-ST="$(mktemp -d "${TMPDIR:-/var/tmp}/os-image-stage.XXXXXX")"
-# mktemp -d creates 0700; rootfs / MUST be 0755 so non-root services (dbus-broker, greeter, users) can traverse /
-chmod 0755 "$ST"
+WORK="$(mktemp -d "${TMPDIR:-/var/tmp}/os-image-stage.XXXXXX")"
+ST="$WORK/root"
+mkdir -m 0755 "$ST"
 QWEN_STAGE=""
 QWEN_SRC=""
 cleanup_stage() {
   local rc=$?
-  if [[ -n "$ST" && -d "$ST" ]]; then
-    rm -rf "$ST"
+  if [[ -n "$WORK" && -d "$WORK" ]]; then
+    rm -rf "$WORK"
   fi
   if [[ -n "$QWEN_STAGE" && -d "$QWEN_STAGE" ]]; then
     rm -rf "$QWEN_STAGE"
@@ -275,6 +279,18 @@ mkdir -p "$ST/var/lib/os/workspace"
 
 if [[ "$WITH_SOURCES" == "1" ]]; then
   mkdir -p "$ST/var/lib/os/workspace/src" "$SOURCES_CACHE"
+
+  # A fresh install should be able to prepare the next installer. Copy only
+  # source inputs, never signing keys, build directories or previous releases.
+  if [[ -d "$OS_ROOT/installer" ]]; then
+    (
+      cd "$OS_ROOT"
+      tar -cf - installer/{Cargo.toml,Cargo.lock,README.md} installer/docs/*.md \
+        installer/assets/*.{icns,png,svg} installer/scripts/*.{sh,py} \
+        installer/crates/*/Cargo.toml installer/crates/*/src/*.rs \
+        installer/crates/os-core/src/release-mldsa87.pub
+    ) | tar -C "$ST/var/lib/os/workspace" -xf -
+  fi
 
   AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.oem.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
 
@@ -387,8 +403,8 @@ log "packing rootfs archive"
   tar --numeric-owner --owner=0 --group=0 --format=pax --exclude='./nix/store' -cf "$OUT_DIR/rootfs.tar" .
   tar --numeric-owner --owner=0 --group=30000 --format=pax --no-recursion -rf "$OUT_DIR/rootfs.tar" ./nix/store
 )
-rm -rf "$ST"
-ST=""
+rm -rf "$WORK"
+WORK=""
 
 if [[ -n "$QWEN_SRC" ]]; then
   mapfile -t QWEN_FILES < <(python3 -I -B "$SCRIPT_DIR/llm/os-qwen.py" files)
@@ -425,8 +441,11 @@ e2fsck -fn "$OUT_DIR/os-rootfs.img" > "$OUT_DIR/e2fsck.txt" 2>&1 || { cat "$OUT_
   || die "system-1-link mismatch inside image"
 debugfs -R 'stat /sbin/init' "$OUT_DIR/os-rootfs.img" 2>/dev/null | grep -q 'Fast link dest: "/nix/var/nix/profiles/system/init"' \
   || die "/sbin/init mismatch inside image"
-debugfs -R 'stat /' "$OUT_DIR/os-rootfs.img" 2>/dev/null | grep -q 'Mode:[[:space:]]*0755' \
-  || die "root directory (/) mode is not 0755 inside image"
+for dir in / /etc /var /var/lib /nix /nix/var /nix/var/nix /nix/var/nix/profiles /sbin; do
+  info=$(LC_ALL=C debugfs -R "stat $dir" "$OUT_DIR/os-rootfs.img" 2>/dev/null)
+  grep -Eq 'Type: directory +Mode: +0755 ' <<<"$info" &&
+    grep -Eq 'User: +0 +Group: +0 ' <<<"$info" || die "expected root:root 0755 on $dir in image"
+done
 
 RAW_SHA=$(sha256sum "$OUT_DIR/os-rootfs.img" | cut -d' ' -f1)
 
@@ -440,12 +459,20 @@ if [[ "$KEEP_RAW" != "1" ]]; then
 fi
 
 SECS=$(( $(date +%s) - t0 ))
-python3 - "$OUT_DIR/os-rootfs.json" <<PY
-import json, sys
+python3 - "$OUT_DIR/os-rootfs.json" "$BOOT_BIN_PATH" "$STAGE1_PATH" <<PY
+import hashlib, json, sys
+
+def digest(path):
+    if path:
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
 with_qwen = $([[ "$WITH_QWEN4" == "1" ]] && echo "True" || echo "False")
 meta = {
   "label": "os",
   "toplevel": "$SYSTEM",
+  "boot_sha256": digest(sys.argv[2]),
+  "stage1_sha256": digest(sys.argv[3]),
   "raw_bytes": $IMG_BYTES,
   "raw_sha256": "$RAW_SHA",
   "zst_file": "os-rootfs.img.zst",

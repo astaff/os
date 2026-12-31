@@ -40,10 +40,16 @@ let
     fi
 
     # 1 & 2. Online-expand ext4 root and set GPT PARTLABEL=os
+    expanded=false
+    imported=false
     ROOT_DEV="$(findmnt -n -o SOURCE / || true)"
     if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
       log "expanding ext4 on $ROOT_DEV"
-      resize2fs "$ROOT_DEV" || log "WARNING: resize2fs returned non-zero"
+      if resize2fs "$ROOT_DEV"; then
+        expanded=true
+      else
+        log "WARNING: resize2fs returned non-zero"
+      fi
 
       ROOT_BASE="$(basename "$(readlink -f "$ROOT_DEV")")"
       DISK="$(lsblk -no PKNAME "$ROOT_DEV" | head -n1 || true)"
@@ -51,7 +57,8 @@ let
       if [ -r "/sys/class/block/$ROOT_BASE/partition" ]; then
         PARTNUM="$(cat "/sys/class/block/$ROOT_BASE/partition")"
       fi
-      if [ -n "$DISK" ] && [ -n "$PARTNUM" ] && [ -b "/dev/$DISK" ]; then
+      if [ -n "$DISK" ] && [ -n "$PARTNUM" ] && [ -b "/dev/$DISK" ] \
+        && [ "$(lsblk -ndo PARTLABEL "$ROOT_DEV")" != os ]; then
         log "setting GPT PARTLABEL=os on /dev/$DISK partition $PARTNUM"
         sgdisk -c "''${PARTNUM}:os" "/dev/$DISK" || log "WARNING: sgdisk returned non-zero"
       fi
@@ -92,21 +99,23 @@ let
       MNT="/run/os-firstboot-esp"
       mkdir -p "$MNT"
       if mount -t vfat "$ESP_DEV" "$MNT"; then
+        trap 'umount "$MNT" || true' EXIT
+        consumed=()
         log "mounted ESP $ESP_DEV at $MNT"
         if [ -d "$MNT/os-firstboot/firmware" ]; then
           log "moving firmware dir from ESP/os-firstboot/firmware -> /var/lib/os/firmware"
           cp -a "$MNT/os-firstboot/firmware/." /var/lib/os/firmware/
-          rm -rf "$MNT/os-firstboot/firmware"
+          consumed+=("$MNT/os-firstboot/firmware")
         fi
         if [ -f "$MNT/os-firstboot/firmware.tar" ]; then
           log "extracting ESP/os-firstboot/firmware.tar -> /var/lib/os/firmware"
           tar --no-same-owner --no-same-permissions -xf "$MNT/os-firstboot/firmware.tar" -C /var/lib/os/firmware
-          rm -f "$MNT/os-firstboot/firmware.tar"
+          consumed+=("$MNT/os-firstboot/firmware.tar")
         fi
         if [ -f "$MNT/os-firstboot/all_firmware.tar.gz" ]; then
           log "extracting ESP/os-firstboot/all_firmware.tar.gz -> /var/lib/os/firmware"
           tar --no-same-owner --no-same-permissions -xzf "$MNT/os-firstboot/all_firmware.tar.gz" -C /var/lib/os/firmware
-          rm -f "$MNT/os-firstboot/all_firmware.tar.gz"
+          consumed+=("$MNT/os-firstboot/all_firmware.tar.gz")
         fi
         if [ ! -d /var/lib/os/firmware/brcm ] && [ -f "$MNT/vendorfw/firmware.tar" ]; then
           log "extracting fallback ESP/vendorfw/firmware.tar -> /var/lib/os/firmware (preserving source)"
@@ -125,7 +134,7 @@ let
         if [ -f "$MNT/os-firstboot/install-meta.json" ]; then
           log "moving ESP/os-firstboot/install-meta.json -> /var/lib/os/install-meta.json"
           install -m 0644 -o 0 -g 0 "$MNT/os-firstboot/install-meta.json" /var/lib/os/install-meta.json
-          rm -f "$MNT/os-firstboot/install-meta.json"
+          consumed+=("$MNT/os-firstboot/install-meta.json")
         fi
         if [ -d "$MNT/os-firstboot/weights" ]; then
           log "moving bundled weights from ESP/os-firstboot/weights -> /var/lib/models"
@@ -134,11 +143,16 @@ let
           chown -hR 0:0 /var/lib/models
           find /var/lib/models -type d -exec chmod 0755 {} +
           find /var/lib/models -type f -exec chmod 0644 {} +
-          rm -rf "$MNT/os-firstboot/weights"
+          consumed+=("$MNT/os-firstboot/weights")
         fi
+        # A power loss must not consume the only copy before ext4 has it.
+        sync -f /var/lib/os
+        rm -rf -- "''${consumed[@]}"
         rmdir "$MNT/os-firstboot" 2>/dev/null || true
         sync
-        umount "$MNT" || log "WARNING: umount $MNT failed"
+        umount "$MNT"
+        trap - EXIT
+        imported=true
       else
         log "WARNING: failed to mount ESP $ESP_DEV"
       fi
@@ -230,7 +244,11 @@ PY
       fi
     done
 
-    # 5. Disable self
+    # Keep login available and retry incomplete work on the next boot.
+    if [ "$expanded" != true ] || [ "$imported" != true ]; then
+      log "WARNING: incomplete first boot (expanded=$expanded imported=$imported), retrying next boot"
+      exit 1
+    fi
     touch /var/lib/os/.firstboot-done
     log "complete"
   '';

@@ -1,6 +1,6 @@
 # `installer/` — J616c macOS Installer & 1TR Recovery App (`os-installer-rs`)
 
-100% Rust macOS installer (`Install OS.app`) and native 1TR Recovery enrollment app (`Finish OS Install.app`) for J616c (MacBook Pro 16" M4 Max, macOS 27.2.1 stub).
+Rust macOS installer (`Install OS.app`) and native 1TR Recovery enrollment app (`Finish OS Install.app`) for J616c (MacBook Pro 16" M4 Max, macOS 27.2.1 stub).
 
 ## Security (CNSA 2.0)
 
@@ -18,7 +18,7 @@
   - `patch.rs`: Stage 1 `m1n1.macho` (`AURORA-S1-CFG01` + IEEE CRC-32 / legacy `STACKBOT + 8`) and Stage 2 `boot.bin` (`root=PARTUUID=...`, 4-byte FDT alignment, `aurora,aura-stage2-version` / `FDT: GPU`, 27.2.1 DCP UUID, 0-padding `Image.gz`) patchers.
   - `enroll.rs`: safe `bputil -nkcas -v <VGID>` + `kmutil configure-boot --compress -c <stage1> -v <stub_mount>` wrapper.
 - `os-install`:
-  - Zero `brew` deps, zero shell scripts, zero `e2fsprogs`.
+  - The optional speaker tuning collector uses Python 3 and the pinned Aurora tooling on the destination Mac.
   - Streams `os-rootfs.img.zst` to `/dev/rdisk0sN` in 4 MiB aligned chunks with on-the-fly SHA-512 verification.
   - Natively extracts device-local J616c vendor firmware from live macOS into `<ESP>/os-firstboot/firmware.tar` (zero Apple blobs in git or the DMG):
     - Wi-Fi & Bluetooth (`brcm/brcmfmac4388c2-*`, `brcm/brcmbt4388c2-*`)
@@ -36,23 +36,22 @@
 ```sh
 cargo test --manifest-path installer/Cargo.toml --workspace
 ./installer/scripts/make-dmg.sh \
-  --bundle-dir /path/to/os-bundle-v4-standard \
+  --bundle-dir /path/to/os-bundle-standard \
   --signing-key ~/.config/os-release/release-mldsa87.key \
   --export-app-template ./Install-OS-app-template.zip
 
 ./installer/scripts/make-dmg.sh \
-  --bundle-dir /path/to/os-bundle-v4-full \
+  --bundle-dir /path/to/os-bundle-full \
   --full \
   --signing-key ~/.config/os-release/release-mldsa87.key
 ```
 
 ### Producing Future `.dmg` Releases From NixOS (`aarch64-linux`)
 
-Because `.bundle/` sits outside `Install OS.app`, future OS releases (v5+) can be signed and packaged directly from NixOS using the saved `Install-OS-app-template.zip`:
+See the [J616c v4.1 rebuild and acceptance checklist](docs/j616c-v4.1-rebuild.md). The Linux path packages fresh OEM bundles with the checked macOS app template. Keep signing separate from the build and run the wrapper as the release user.
 
 ```sh
-sudo ./installer/scripts/make-dmg-linux.sh \
-  --bundle-dir /path/to/os-bundle-v5-standard \
-  --app-template /path/to/Install-OS-app-template.zip \
-  --signing-key ~/.config/os-release/release-mldsa87.key
+./installer/scripts/rebuild-j616c.sh check
+./installer/scripts/rebuild-j616c.sh build
+./installer/scripts/rebuild-j616c.sh package
 ```

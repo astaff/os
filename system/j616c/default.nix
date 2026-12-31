@@ -5,7 +5,7 @@
 #   (Aura Stage 2 + chosen.bootargs + t6041-j616c.dtb + Linux Image.gz + aura_initramfs)
 #   -> NixOS systemd stage-1 initrd (apple-mailbox, apple-sart, nvme_apple, WD1 watchdog)
 #   -> switch-root /sysroot (/nix/var/nix/profiles/system/init) -> systemd stage 2.
-{ config, lib, pkgs, host, inputs, ... }:
+{ config, lib, pkgs, host, inputs, installerBoot, utils, ... }:
 let
   auroraPkgs = inputs.nixos-aurora.packages.aarch64-linux;
   watchdogManager = {
@@ -28,6 +28,14 @@ in
   ];
 
   nixpkgs.hostPlatform = "aarch64-linux";
+
+  # The installer stamps the single root device into the Aura command line.
+  # rd.fstab=no would also skip any additional initrd filesystems.
+  assertions = lib.optional installerBoot {
+    assertion = lib.all (fs: !utils.fsNeededForBoot fs || fs.mountPoint == "/")
+      (builtins.attrValues config.fileSystems);
+    message = "The J616c installer boot path supports only / in the initrd fstab.";
+  };
 
   # Pull binary-cached kernel, Mesa/RustiCL/Lavapipe, AVD VA-API bridge, and
   # substituter configuration from nixos-aurora without global nixpkgs overlays.
@@ -104,6 +112,7 @@ in
     pkgs.runCommand "j616c-boot.bin" { nativeBuildInputs = [ pkgs.gzip pkgs.python3 ]; } ''
       gzip -nc ${kernel}/Image > Image.gz
       python3 ${../build-boot-bin.py} \
+        ${lib.optionalString installerBoot "--installer"} \
         --aura ${aura}/lib/m1n1/m1n1.bin \
         --dtb ${kernel}/dtbs/apple/t6041-j616c.dtb \
         --image-gz Image.gz \

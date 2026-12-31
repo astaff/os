@@ -85,6 +85,14 @@ class OfflineTest(unittest.TestCase):
               self.assertRaises(upgrade.Unreachable)):
             upgrade.acquire(self.identity, self.args)
 
+    def test_offline_boot_defers_to_retry_timer(self):
+        self.args.installer_dirs = []
+        with (patch.object(upgrade, "from_ipsw", side_effect=upgrade.Unreachable("offline")) as fetch,
+              self.assertRaises(upgrade.Unreachable)):
+            upgrade.acquire_waiting(self.identity, self.args, upgrade.NET_WAIT_S,
+                                    sleep=lambda _: self.fail("boot polled for the network"))
+        fetch.assert_called_once()
+
     def test_corrupt_data_and_manifest(self):
         path = self.directory / "AID35/example.plist"
         path.write_bytes(b"x" * path.stat().st_size)

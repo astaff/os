@@ -26,6 +26,10 @@ Zero proprietary Apple blobs live in git or `/nix/store`. Runtime vendor firmwar
 
 ---
 
+## Installer releases
+
+See the [J616c rebuild guide](installer/docs/j616c-v4.1-rebuild.md) for the standard and full images, Linux repacking, and fresh-install acceptance tests. The original v4 images and DMGs have incorrect root permissions and must stay out of distribution.
+
 ## Building & Updating (Native ARM64 on M4 Max)
 
 ```bash

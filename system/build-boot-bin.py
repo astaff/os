@@ -22,6 +22,7 @@ ARM64_KERNEL_MAGIC = b"ARM\x64"
 GZIP_MAGIC = b"\x1f\x8b\x08"
 INITRAMFS_MAGIC = b"aura_initramfs"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+INSTALLER_ARGS = ["root=LABEL=os", "rd.fstab=no", "rootfstype=ext4", "rootflags=noatime"]
 
 
 def locate_fdt(data: bytes) -> tuple[int, int]:
@@ -46,9 +47,20 @@ def decompress_initrd(payload: bytes) -> bytes:
     raise AssertionError(f"initramfs is neither zstd nor gzip compressed: {payload[:8].hex()}")
 
 
-def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False) -> None:
+def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False, installer: bool = False,
+                    system: Path | None = None) -> None:
     fdt_off, fdt_size = locate_fdt(boot_bin)
     aura_part = boot_bin[:fdt_off]
+    if installer:
+        # os-install replaces root= with the target PARTUUID. The OEM layout
+        # has only / in initrd fstab. Generating it again conflicts with root=.
+        start = aura_part.rfind(b"chosen.bootargs=")
+        assert start >= 0 and aura_part.endswith(b"\n"), "missing chosen.bootargs"
+        tokens = aura_part[start + len(b"chosen.bootargs="):].decode().split()
+        for expected in INSTALLER_ARGS:
+            key = expected.split("=")[0] + "="
+            assert [t for t in tokens if t.startswith(key)] == [expected], f"expected exactly one {expected}"
+        require_initrd = True
     assert any(m in aura_part for m in GPU_MARKERS), "aura built without ESP_STAGE2=1 (missing T6041 GPU handoff marker)!"
     assert DCP_UUID_26B131 in aura_part, "aura missing 27.2.1 DCP UUID (71F140DC-F18D-31B3-9772-537A5CC8400D)!"
 
@@ -66,6 +78,12 @@ def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False) -> None:
     kernel_raw = dec.decompress(boot_bin[post_fdt:]) + dec.flush()
     assert dec.eof, "Truncated Image.gz stream in boot.bin!"
     assert kernel_raw[0x38:0x3C] == ARM64_KERNEL_MAGIC, "Decompressed Image is not an ARM64 Linux kernel!"
+    if system:
+        kernel = (system / "kernel").read_bytes()
+        if kernel.startswith(GZIP_MAGIC):
+            kernel = gzip.decompress(kernel)
+        assert kernel_raw == kernel, "boot.bin kernel differs from the OEM system"
+        require_initrd = True
 
     trailing = dec.unused_data
     initrd_size = 0
@@ -79,6 +97,8 @@ def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False) -> None:
         assert len(initrd_payload) == initrd_size, (
             f"aura_initramfs length mismatch: header={initrd_size}, actual={len(initrd_payload)}"
         )
+        if system:
+            assert initrd_payload == (system / "initrd").read_bytes(), "boot.bin initrd differs from the OEM system"
         cpio = decompress_initrd(initrd_payload)
         assert b"nvme-apple.ko" in cpio or b"nvme_apple.ko" in cpio, "initrd missing nvme-apple.ko!"
         assert b"apple-sart.ko" in cpio, "initrd missing apple-sart.ko!"
@@ -102,17 +122,19 @@ def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify", type=Path, help="Verify an existing boot.bin and exit")
+    ap.add_argument("--system", type=Path, help="Match embedded kernel and initrd to this toplevel during verification")
     ap.add_argument("--aura", type=Path)
     ap.add_argument("--dtb", type=Path)
     ap.add_argument("--image-gz", type=Path)
     ap.add_argument("--initrd", type=Path)
     ap.add_argument("--bootargs-json", type=Path)
     ap.add_argument("--root", default=None)
+    ap.add_argument("--installer", action="store_true", help="J616c OEM single-root image stamped by os-install")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
     if args.verify:
-        verify_boot_bin(args.verify.read_bytes())
+        verify_boot_bin(args.verify.read_bytes(), installer=args.installer, system=args.system)
         return 0
 
     if not (args.aura and args.dtb and args.image_gz and args.out):
@@ -139,9 +161,13 @@ def main() -> int:
             "systemd.unit=graphical.target",
         ]
 
-    root_target = args.root if args.root is not None else ("fstab" if args.initrd else "PARTLABEL=os")
+    if args.installer and (not args.initrd or args.root is not None):
+        ap.error("--installer requires --initrd and supplies its own root device")
+    root_args = INSTALLER_ARGS if args.installer else [
+        "root=" + (args.root or ("fstab" if args.initrd else "PARTLABEL=os"))
+    ]
     extra = [
-        f"root={root_target}",
+        *root_args,
         "rootwait",
         "rw",
         "init=/nix/var/nix/profiles/system/init",
@@ -159,7 +185,7 @@ def main() -> int:
     assert (len(aura_bytes) + len(bootargs_bytes)) % 8 == 0
 
     boot_bin = aura_bytes + bootargs_bytes + dtb_bytes + img_bytes + initrd_record
-    verify_boot_bin(boot_bin, require_initrd=bool(args.initrd))
+    verify_boot_bin(boot_bin, require_initrd=bool(args.initrd), installer=args.installer)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(boot_bin)
     print(f"[build-boot-bin] wrote {args.out} ({len(boot_bin)} bytes)")

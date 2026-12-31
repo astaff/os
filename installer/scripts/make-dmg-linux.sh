@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 # Packages a J616c macOS `.dmg` installer natively on NixOS / Linux by combining:
 #   1. A macOS-built, pre-signed `Install OS.app` template archive
@@ -16,7 +17,7 @@ set -euo pipefail
 #   nix shell nixpkgs#hfsprogs nixpkgs#unzip nixpkgs#cargo nixpkgs#rustc
 #
 # Usage:
-#   sudo ./installer/scripts/make-dmg-linux.sh \
+#   ./installer/scripts/make-dmg-linux.sh \
 #     --bundle-dir /path/to/os-bundle-v5-standard \
 #     --app-template /path/to/Install-OS-app-template.zip \
 #     --signing-key ~/.config/os-release/release-mldsa87.key \
@@ -67,27 +68,28 @@ command -v unzip >/dev/null 2>&1 || { echo "error: unzip not found (use: nix she
 
 if [[ -z "$OS_INSTALL_BIN" ]]; then
     echo "=== Building native Linux os-install (for ML-DSA-87 signing & verification) ==="
-    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p os-install
+    cargo build --locked --release --manifest-path "$ROOT_DIR/Cargo.toml" -p os-install
     OS_INSTALL_BIN="$ROOT_DIR/target/release/os-install"
 fi
 
 mkdir -p "$OUT_DIR"
+PRIV=()
+if (( EUID != 0 )); then PRIV=(sudo); fi
 DMG_NAME="J616c-OS-${EDITION}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
+[[ ! -e "$DMG_PATH" && ! -L "$DMG_PATH" ]] || { echo "refusing to replace $DMG_PATH" >&2; exit 1; }
 WORK_DIR="$(mktemp -d)"
 MNT_DIR="$WORK_DIR/mnt"
 STAGE_DIR="$WORK_DIR/stage"
 BUNDLE_STAGE="$STAGE_DIR/.bundle"
-LOOP_DEV=""
+PARTIAL=""
 
 cleanup() {
     set +e
     if mountpoint -q "$MNT_DIR" 2>/dev/null; then
-        umount "$MNT_DIR"
+        "${PRIV[@]}" umount "$MNT_DIR" || { echo "Still mounted at $MNT_DIR" >&2; return 1; }
     fi
-    if [[ -n "$LOOP_DEV" ]]; then
-        losetup -d "$LOOP_DEV" 2>/dev/null || true
-    fi
+    if [[ -n "$PARTIAL" ]]; then rm -f "$PARTIAL"; fi
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -101,23 +103,23 @@ if [[ ! -d "$STAGE_DIR/Install OS.app" ]]; then
     exit 1
 fi
 rm -rf "$STAGE_DIR/__MACOSX"
+for binary in MacOS/os-gui MacOS/os-install "Resources/Finish OS Install.app/Contents/MacOS/os-recovery"; do
+    [[ -x "$STAGE_DIR/Install OS.app/Contents/$binary" ]] || { echo "Missing executable $binary" >&2; exit 1; }
+done
 
 echo "=== Staging & signing bundle with CNSA 2.0 SHA-512 + ML-DSA-87 ==="
 for f in m1n1.macho boot.bin os-rootfs.img.zst os-rootfs.json; do
     cp -L "$BUNDLE_DIR/$f" "$BUNDLE_STAGE/$f"
 done
 
+MIN_FREE_GIB=$(python3 -I -B "$ROOT_DIR/scripts/check-image.py" "$BUNDLE_STAGE" "$EDITION")
+python3 -I -B "$ROOT_DIR/../system/build-boot-bin.py" --installer --verify "$BUNDLE_STAGE/boot.bin"
 (
     cd "$BUNDLE_STAGE"
     sha512sum m1n1.macho boot.bin os-rootfs.img.zst os-rootfs.json > SHA512SUMS
 )
 "$OS_INSTALL_BIN" --sign-manifest "$BUNDLE_STAGE/SHA512SUMS" --signing-key "$SIGNING_KEY"
 "$OS_INSTALL_BIN" --verify-manifest "$BUNDLE_STAGE"
-
-MIN_FREE_GIB="40"
-if [[ "$EDITION" == "full" ]]; then
-    MIN_FREE_GIB="70"
-fi
 
 cat > "$STAGE_DIR/README.txt" <<EOF
 J616c NixOS Installer ($EDITION edition) — Apple M4 Max (macOS 27.2.1 stub)
@@ -147,18 +149,23 @@ PAYLOAD_BYTES="$(du -sb "$STAGE_DIR" | awk '{print $1}')"
 IMG_MIB=$(( (PAYLOAD_BYTES + PAYLOAD_BYTES / 50 + 67108864 + 1048575) / 1048576 ))
 
 echo "=== Creating HFS+ macOS disk image ($IMG_MIB MiB) -> $DMG_PATH ==="
-rm -f "$DMG_PATH"
-truncate -s "${IMG_MIB}M" "$DMG_PATH"
-mkfs.hfsplus -v "NixOS on MacBook Pro M4" "$DMG_PATH" >/dev/null
+PARTIAL="$(mktemp "$OUT_DIR/.$DMG_NAME.XXXXXX")"
+truncate -s "${IMG_MIB}M" "$PARTIAL"
+mkfs.hfsplus -v "NixOS on MacBook Pro M4" "$PARTIAL" >/dev/null
 
-LOOP_DEV="$(losetup --find --show "$DMG_PATH")"
-mount -t hfsplus -o rw "$LOOP_DEV" "$MNT_DIR"
-cp -a "$STAGE_DIR/." "$MNT_DIR/"
-sync
-umount "$MNT_DIR"
-losetup -d "$LOOP_DEV"
-LOOP_DEV=""
-
-echo "=== Built macOS-mountable HFS+ DMG ==="
+# util-linux owns the loop device and detaches it on umount. Only the
+# filesystem operations need privileges. Cargo and signing run as the user.
+"${PRIV[@]}" mount -t hfsplus -o loop,rw,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
+"${PRIV[@]}" cp -R --preserve=mode,timestamps "$STAGE_DIR/." "$MNT_DIR/"
+"${PRIV[@]}" umount "$MNT_DIR"
+fsck.hfsplus -n "$PARTIAL"
+"${PRIV[@]}" mount -t hfsplus -o loop,ro,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
+"$OS_INSTALL_BIN" --verify-manifest "$MNT_DIR/.bundle"
+diff -qr "$STAGE_DIR/Install OS.app" "$MNT_DIR/Install OS.app"
+"${PRIV[@]}" umount "$MNT_DIR"
+mv -T --no-clobber "$PARTIAL" "$DMG_PATH"
+[[ ! -e "$PARTIAL" ]] || { echo "output already exists: $DMG_PATH" >&2; exit 1; }
+PARTIAL=""
+echo "=== Built HFS+ image with verified bundle ==="
 ls -lh "$DMG_PATH"
 sha512sum "$DMG_PATH"

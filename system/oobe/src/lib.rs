@@ -390,17 +390,21 @@ pub fn apply_oobe(
     fs::rename(&pw_tmp, cfg.password_hash_path)
         .map_err(|e| format!("rename -> {}: {e}", cfg.password_hash_path.display()))?;
 
-    // 3. Apply persistent hostname (falling back to --transient if /etc/hostname is read-only),
+    // 3. Apply persistent hostname even if D-Bus is unavailable during setup,
     //    ensure user exists, seed writable user defaults from /etc/os, and set password via
     //    chpasswd immediately (instant, zero offline nixos-rebuild stall).
     let hn_ok = Command::new("hostnamectl")
-        .args(["set-hostname", &hostname])
+        .args(["hostname", &hostname])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !hn_ok {
+        // OEM images leave /etc/hostname absent. Never overwrite a managed file.
+        if let Ok(mut file) = fs::File::create_new("/etc/hostname") {
+            writeln!(file, "{hostname}").map_err(|e| format!("write /etc/hostname: {e}"))?;
+        }
         let _ = Command::new("hostnamectl")
-            .args(["--transient", "set-hostname", &hostname])
+            .args(["--transient", "hostname", &hostname])
             .status();
     }
 

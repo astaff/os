@@ -76,7 +76,7 @@
           oem = isExplicitOem || (hostCfg.user or "") == "" || (hostCfg.user or "") == "user";
         in
         lib.nixosSystem {
-          specialArgs = { inherit inputs; host = hostCfg; };
+          specialArgs = { inherit inputs; host = hostCfg; installerBoot = isExplicitOem; };
           modules = [
             ./j616c
             ./configuration.nix

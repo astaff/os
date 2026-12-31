@@ -693,9 +693,6 @@ mod tests {
         let bundle_root = std::path::PathBuf::from(bundle_dir);
         let m1n1_path = bundle_root.join("m1n1.macho");
         let boot_path = bundle_root.join("boot.bin");
-        if !m1n1_path.is_file() || !boot_path.is_file() {
-            return;
-        }
 
         // 1. Real Stage 1 aura-boot.macho
         let m1n1_raw = std::fs::read(m1n1_path).unwrap();
@@ -722,6 +719,15 @@ mod tests {
         let orig_insp = verify_stage2_boot_bin(&boot_raw).unwrap();
         let boot_patched = patch_stage2_boot_bin(&boot_raw, LINUX_UUID).unwrap();
         let new_insp = verify_stage2_boot_bin(&boot_patched).unwrap();
+        let prefix = &boot_patched[..new_insp.fdt_offset];
+        let start = rfind_subslice(prefix, b"chosen.bootargs=").unwrap();
+        let args = std::str::from_utf8(&prefix[start + b"chosen.bootargs=".len()..]).unwrap();
+        let tokens: Vec<_> = args.split_whitespace().collect();
+        let roots: Vec<_> = tokens.iter().filter_map(|s| s.strip_prefix("root=")).collect();
+        assert_eq!(roots, [format!("PARTUUID={}", LINUX_UUID.to_ascii_lowercase())]);
+        for required in ["rd.fstab=no", "rootfstype=ext4", "rootflags=noatime", "rw"] {
+            assert!(tokens.contains(&required), "missing {required} after stamping");
+        }
         assert_eq!(new_insp.fdt_offset % 4, 0);
         assert_eq!(new_insp.fdt_totalsize, orig_insp.fdt_totalsize);
         assert_eq!(
