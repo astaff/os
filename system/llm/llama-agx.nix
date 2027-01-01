@@ -186,7 +186,7 @@ stdenv.mkDerivation {
           --set-default GGML_AGX_PAIR_Q5 "1" \
           --set-default GGML_AGX_GROUP_EXPERTS "1" \
           --set-default GGML_AGX_Q4_OVERLAP "1" \
-          --set-default GGML_AGX_PRE_SUMS "3" \
+          --set-default GGML_AGX_PRE_SUMS "7" \
           --set-default GOMP_SPINCOUNT "0"
       fi
     done

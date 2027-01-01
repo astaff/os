@@ -3,8 +3,9 @@
 // The Q5_K and Q6_K decoders read GGUF bytes without a second copy.
 priv fn experts(bits: u32) -> str {
     let s = """
-    #if ROW_LANES < 32
     #extension GL_KHR_shader_subgroup_shuffle : require
+    #extension GL_KHR_shader_subgroup_shuffle_relative : require
+    #if ROW_LANES < 32
     int reduce_row(int x) {
         x += subgroupShuffleXor(x, 1u);
         x += subgroupShuffleXor(x, 2u);
@@ -43,6 +44,150 @@ priv fn experts(bits: u32) -> str {
     s
 }
 
+// Fused Q5_K/Q6_K down projection + weighted MoE reduction + optional residual ADD
+// (bits == 65, 66) for M=1: 8 SIMD groups per workgroup (one SG per routing slot)
+// compute the same 4 output rows and reduce weighted outputs in 128B shared memory,
+// staying <= 52 GPR32 (32 ActSGs/core) while eliminating the intermediate down buffer,
+// MOE_WSUM dispatch, residual ADD, and barriers.
+priv fn experts_down_wsum(bits: u32) -> str {
+    let s = """
+    #extension GL_KHR_shader_subgroup_shuffle : require
+    #extension GL_KHR_shader_subgroup_shuffle_relative : require
+    shared float smem[8][4];
+    int reduce_row(int x) {
+        x += subgroupShuffleXor(x, 1u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 4u);
+        return x;
+    }
+    void main() {
+        uint lane = gl_SubgroupInvocationID & 7u;
+        uint r = gl_SubgroupInvocationID >> 3u;
+        uint sg = gl_SubgroupID;
+        uint row = gl_WorkGroupID.x * 4u + r;
+        uint expert = AgxBufU32R(pc.ids).v[sg];
+        uint xbase = sg * WIDTH;
+        precise float acc = 0.0;
+        if (row < pc.n && expert < pc.experts) {
+            uint first = (expert * pc.n + row) * (WIDTH / 256u);
+    """
+    s.push("\n")
+    if bits == 5 { s.push(q5()) } else { s.push(q6()) }
+    s.push("""
+        }
+        if (lane == 0u) {
+            float wt = (expert < pc.experts) ? AgxBufF32R(pc.w2).v[sg] : 0.0;
+            smem[sg][r] = acc * wt;
+        }
+        barrier();
+        if (sg == 0u && gl_SubgroupInvocationID < 4u) {
+            uint r0 = gl_SubgroupInvocationID;
+            uint out_row = gl_WorkGroupID.x * 4u + r0;
+            if (out_row < pc.n) {
+                precise float res = smem[0][r0] + smem[1][r0];
+                res = res + smem[2][r0];
+                res = res + smem[3][r0];
+                res = res + smem[4][r0];
+                res = res + smem[5][r0];
+                res = res + smem[6][r0];
+                res = res + smem[7][r0];
+                if (pc.res != 0ul) res = res + AgxBufF32R(pc.res).v[out_row];
+                AgxBufF32RW(pc.y).v[out_row] = res;
+            }
+        }
+    }
+    """)
+    s
+}
+
+// Fused Q5_K gate + up + SwiGLU (bits == 55): reads packed Q8_K x once,
+// computes gate (pc.w) and up (pc.w2) in lockstep, and writes silu(g) * u.
+priv fn experts_q5_glu() -> str {
+    """
+    #extension GL_KHR_shader_subgroup_shuffle : require
+    #extension GL_KHR_shader_subgroup_shuffle_relative : require
+    int reduce_row(int x) {
+        x += subgroupShuffleXor(x, 1u);
+        x += subgroupShuffleXor(x, 2u);
+        x += subgroupShuffleXor(x, 4u);
+        return x;
+    }
+    void main() {
+        uint lane = gl_SubgroupInvocationID & 7u;
+        uint row = (gl_WorkGroupID.x * GROUPS + gl_SubgroupID) * 4u
+                   + (gl_SubgroupInvocationID >> 3u);
+        if (row >= pc.n) return;
+        uint slot = gl_WorkGroupID.y;
+        uint token = gl_WorkGroupID.z;
+        uint expert = AgxBufU32R(pc.ids).v[token * pc.stride + slot];
+        uint yidx0 = (token * pc.slots + slot) * pc.n + row;
+        if (expert >= pc.experts) {
+            if (lane == 0u) AgxBufF32RW(pc.y).v[yidx0] = 0.0;
+            return;
+        }
+        uint first = (expert * pc.n + row) * (WIDTH / 256u);
+        AgxBufU32R wg = AgxBufU32R(pc.w);
+        Q5Header hg = Q5Header(pc.w);
+        AgxBufU32R wu = AgxBufU32R(pc.w2);
+        Q5Header hu = Q5Header(pc.w2);
+        AgxBufU32R x = AgxBufU32R(pc.x);
+        uint xbase = token * WIDTH;
+        precise float acc_g = 0.0, acc_u = 0.0;
+        [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
+            uint o = (first + b) * 44u;
+            uvec4 head_g = hg.v[o / 4u];
+            uvec4 head_u = hu.v[o / 4u];
+            vec2 dmg = unpackHalf2x16(head_g.x);
+            vec2 dmu = unpackHalf2x16(head_u.x);
+            uint hwg = wg.v[o + 4u + lane];
+            uint hwu = wu.v[o + 4u + lane];
+            uint base = (xbase / 256u + b) * 65u;
+            float d = uintBitsToFloat(x.v[base + 64u]);
+            int sumg = 0, sumu = 0;
+            [[unroll]] for (uint pair = 0u; pair < 4u; ++pair) {
+                uint idx = base + pair * 16u + lane;
+                int xv = int(x.v[idx]), yv = int(x.v[idx + 8u]);
+                uint pick = (pair & 1u) * 16u;
+                {
+                    uint high = hwg >> (pair * 2u);
+                    uint low = wg.v[o + 12u + pair * 8u + lane];
+                    uint q0 = (low & 0x0f0f0f0fu) | ((high & 0x01010101u) << 4u);
+                    uint q1 = ((low >> 4u) & 0x0f0f0f0fu) | ((high & 0x02020202u) << 3u);
+                    uint ls = head_g.y >> pick, both = head_g.w >> pick;
+                    uint sc = pair < 2u ? ls & 0x3f3fu : (both & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
+                    sumg += dotPacked4x8EXT(xv, q0) * int(sc & 255u) + dotPacked4x8EXT(yv, q1) * int(sc >> 8u);
+                }
+                {
+                    uint high = hwu >> (pair * 2u);
+                    uint low = wu.v[o + 12u + pair * 8u + lane];
+                    uint q0 = (low & 0x0f0f0f0fu) | ((high & 0x01010101u) << 4u);
+                    uint q1 = ((low >> 4u) & 0x0f0f0f0fu) | ((high & 0x02020202u) << 3u);
+                    uint ls = head_u.y >> pick, both = head_u.w >> pick;
+                    uint sc = pair < 2u ? ls & 0x3f3fu : (both & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
+                    sumu += dotPacked4x8EXT(xv, q0) * int(sc & 255u) + dotPacked4x8EXT(yv, q1) * int(sc >> 8u);
+                }
+            }
+            sumg = reduce_row(sumg);
+            sumu = reduce_row(sumu);
+            uint sh = (lane & 3u) * 8u;
+            uint block = xbase / 256u + b;
+            int psum = int(x.v[128u * 65u + block * 8u + lane]);
+            uint vg0 = head_g.z >> sh, vg1 = head_g.w >> sh;
+            int ming = int(lane < 4u ? (vg0 & 63u) : ((vg1 >> 4u) & 15u) | ((vg0 >> 2u) & 48u));
+            int biasg = reduce_row(ming * psum);
+            uint vu0 = head_u.z >> sh, vu1 = head_u.w >> sh;
+            int minu = int(lane < 4u ? (vu0 & 63u) : ((vu1 >> 4u) & 15u) | ((vu0 >> 2u) & 48u));
+            int biasu = reduce_row(minu * psum);
+            acc_g += fma(d * dmg.x, float(sumg), -float(biasg) * (d * dmg.y));
+            acc_u += fma(d * dmu.x, float(sumu), -float(biasu) * (d * dmu.y));
+        }
+        if (lane == 0u) {
+            AgxBufF32RW(pc.y).v[yidx0] = (acc_g / (1.0 + exp(-acc_g))) * acc_u;
+        }
+    }
+    """
+}
+
 // One lane consumes four adjacent bytes, i.e. two groups of four weights.
 priv fn q5() -> str {
     """
@@ -68,9 +213,6 @@ priv fn q5() -> str {
                 uint low = w.v[o + 12u + pair * 8u + col];
                 uint q0 = (low & 0x0f0f0f0fu) | ((high & 0x01010101u) << 4u);
                 uint q1 = ((low >> 4u) & 0x0f0f0f0fu) | ((high & 0x02020202u) << 3u);
-                // Two 6-bit scales and two minima in parallel. The upper
-                // four sub-blocks combine their own nibbles with bits 6–7
-                // of the corresponding lower sub-block's scale/min bytes.
                 uint pick = (pair & 1u) * 16u;
                 uint ls = a >> pick, lm = c >> pick, both = e >> pick;
                 uint sc = pair < 2u ? ls & 0x3f3fu : (both & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u);
@@ -80,7 +222,6 @@ priv fn q5() -> str {
                 uint idx = base + pair * 16u + col;
                 const uint ones = 0x01010101u;
     #if ROW_LANES == 32
-                // Native unsigned dot products. Undo the +128 bias in i32.
                 uint u = x.v[idx] ^ 0x80808080u, v = x.v[idx + 8u] ^ 0x80808080u;
                 int s0 = int(dotPacked4x8EXT(u,q0)) - int(dotPacked4x8EXT(0x80808080u,q0));
                 int s1 = int(dotPacked4x8EXT(v,q1)) - int(dotPacked4x8EXT(0x80808080u,q1));
@@ -100,7 +241,7 @@ priv fn q5() -> str {
             uint v0 = c >> sh, v1 = e >> sh;
             int minimum = int(lane < 4u ? (v0 & 63u) : ((v1 >> 4u) & 15u) | ((v0 >> 2u) & 48u));
             uint block = xbase / 256u + b;
-            bias = minimum * int(x.v[64u * 65u + block * 8u + lane]);
+            bias = minimum * int(x.v[128u * 65u + block * 8u + lane]);
     #endif
             bias = reduce_row(bias);
             precise float res = fma(d * dm.x, float(sumi), -float(bias)*(d*dm.y));
@@ -109,16 +250,20 @@ priv fn q5() -> str {
     """
 }
 
-// A 210-byte block only guarantees two-byte alignment. Each lane
-// combines pairs of 16-bit loads to unpack two four-weight dot products.
+// A 210-byte block guarantees 2-byte alignment. Use coalesced 32-bit loads
+// across each 8-lane row team and shuffle-shift on odd blocks to cut
+// weight load instructions in half without repacking.
 priv fn q6() -> str {
     """
         AgxBufU16R w = AgxBufU16R(pc.w);
+        AgxBufU32R w32 = AgxBufU32R(pc.w);
         AgxBufU32R x = AgxBufU32R(pc.x);
         uint col = lane & 7u;
         int sh = int((col >> 2u) * 8u);
         for (uint b = 0u; b < WIDTH / 256u; ++b) {
             uint o = (first + b) * 105u;
+            uint o32 = o >> 1u;
+            uint odd = o & 1u;
             int total = 0;
             uint base = (xbase / 256u + b) * 65u;
             float d = unpackHalf2x16(uint(w.v[o + 104u])).x;
@@ -126,10 +271,16 @@ priv fn q6() -> str {
             [[unroll]] for (uint j = 0u; j < 32u / ROW_LANES; ++j) {
                 uint i = (lane >> 3u) + j * (ROW_LANES / 8u);
                 uint part = i >> 1u, side = i & 1u;
-                uint l = o + part * 32u + side * 16u + col * 2u;
-                uint h = o + 64u + part * 16u + col * 2u;
-                uint p = uint(w.v[l]) | (uint(w.v[l+1u]) << 16u);
-                uint z = (uint(w.v[h]) | (uint(w.v[h+1u]) << 16u)) >> (side * 2u);
+                uint l32 = o32 + part * 16u + side * 8u + col;
+                uint h32 = o32 + 32u + part * 8u + col;
+                uint p_lo = w32.v[l32];
+                uint p_nx = subgroupShuffleDown(p_lo, 1u);
+                uint p_hi = (col == 7u && odd != 0u) ? w32.v[l32 + 1u] : p_nx;
+                uint p = (odd == 0u) ? p_lo : ((p_lo >> 16u) | (p_hi << 16u));
+                uint z_lo = w32.v[h32];
+                uint z_nx = subgroupShuffleDown(z_lo, 1u);
+                uint z_hi = (col == 7u && odd != 0u) ? w32.v[h32 + 1u] : z_nx;
+                uint z = ((odd == 0u) ? z_lo : ((z_lo >> 16u) | (z_hi << 16u))) >> (side * 2u);
                 uint s = o + 96u + part * 4u + side;
                 uint q0 = (p & 0x0f0f0f0fu) | ((z & 0x03030303u) << 4u);
                 uint q1 = ((p >> 4u) & 0x0f0f0f0fu) | (z & 0x30303030u);
@@ -140,15 +291,13 @@ priv fn q6() -> str {
     #ifdef PRE_SUMS
                 total += dotPacked4x8EXT(u,q0)*ds0 + dotPacked4x8EXT(v,q1)*ds1;
     #else
-                // Q6_K is centered at 32. The mixed-signedness dot
-                // consumes signed activation bytes and unsigned weights.
                 total += (dotPacked4x8EXT(u,q0)-32*dotPacked4x8EXT(u,0x01010101u))*ds0
                        + (dotPacked4x8EXT(v,q1)-32*dotPacked4x8EXT(v,0x01010101u))*ds1;
     #endif
             }
     #ifdef PRE_SUMS
             uint block = xbase / 256u + b;
-            uint pos = 64u * 65u + block * 8u + lane;
+            uint pos = 128u * 65u + block * 8u + lane;
             int sums = int(x.v[pos]);
             int a = bitfieldExtract(sums, 0, 16), c = sums >> 16;
             int pick = int((lane & 1u) * 8u);

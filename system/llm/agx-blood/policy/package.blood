@@ -3,6 +3,6 @@ Package {
     toolchain: "0.0.26"
     caps: []
     ffi: Ffi {
-        symbols: ["agb_plan", "agb_rows", "agb_source", "agb_direct_source", "agb_hc"]
+        symbols: ["agb_plan", "agb_rows", "agb_source", "agb_direct_source", "agb_hc", "agb_gdn_plan", "agb_gdn_source"]
     }
 }

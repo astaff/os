@@ -39,12 +39,12 @@ priv fn pack() -> str {
         y.v[block * 65u + lane + 32u] = signed_bytes(v);
         if (lane == 0u) y.v[block * 65u + 64u] = floatBitsToUint(d);
     #ifdef PRE_SUMS
-        // 64 blocks at most, with eight extra words per block after
+        // 128 blocks at most (up to M=8), with eight extra words per block after
         // all of the codes. One producer can feed gate and up together.
         ivec2 sums = ivec2((u.x+u.y)+(u.z+u.w), (v.x+v.y)+(v.z+v.w));
         sums += subgroupShuffleXor(sums, 1u);
         sums += subgroupShuffleXor(sums, 2u);
-        uint pos = 64u * 65u + block * 8u;
+        uint pos = 128u * 65u + block * 8u;
     #ifdef SUM16
         if ((lane & 3u) == 0u) {
             y.v[pos + (lane >> 2u)] = (uint(sums.x) & 65535u) | (uint(sums.y) << 16u);

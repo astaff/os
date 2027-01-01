@@ -1,64 +1,142 @@
-// Verification of Qwen's planar Q4_K gate and up projections.
-// The 512-row gate is a multiple of 32, so an aligned pair never
-// straddles a supertile. Reuse x and its correction without changing
-// the FP32 order of operations or the 32-way reduction of either row.
-priv fn planar_gate() -> str {
-    """
+// Coalesced 32-row-per-subgroup planar Q4_K routed MoE gate/up projections.
+// Each lane owns one row of a 32x256 AGX_Q4_K_PLANAR supertile so every
+// dm, sc, and uvec4 qs load is 100% 128-byte coalesced across the subgroup,
+// while GROUPS subgroups split K = 2048 (8 blocks) for full 40-core occupancy.
+priv fn planar_gate(groups: u32) -> str {
+    let s = ""
+    if groups > 1 {
+        s.push("shared float partial[${groups - 1}][32];\n")
+    }
+    s.push("""
     void main() {
         uint lane = gl_SubgroupInvocationID;
-        uint r = (gl_WorkGroupID.x * GROUPS + gl_SubgroupID) * 2u;
+        uint sg = gl_SubgroupID;
+        uint tile = gl_WorkGroupID.x;
+        uint row = tile * 32u + lane;
         uint slot = gl_WorkGroupID.y;
         uint tok = gl_WorkGroupID.z;
+        if (row >= pc.n) return;
         uint id = AgxBufU32R(pc.ids).v[tok * pc.stride + slot];
-        uint dst = (tok * pc.slots + slot) * pc.n + r;
-        if (r >= pc.n) return;
+        uint dst = (tok * pc.slots + slot) * pc.n + row;
         if (id >= pc.experts) {
-            if (lane == 0u) {
-                AgxBufF32RW(pc.y).v[dst] = 0.0;
-                AgxBufF32RW(pc.y).v[dst + 1u] = 0.0;
-            }
+            if (sg == 0u) AgxBufF32RW(pc.y).v[dst] = 0.0;
             return;
         }
-        uint sb = lane >> 2u, wi = lane & 3u;
-        uint start = ((id * pc.n + r) >> 5u) * (WIDTH / 256u);
-        AgxBufU32R a = AgxBufU32R(pc.w);
+        AgxBufQ4_KPlanarST w = AgxBufQ4_KPlanarST(pc.w);
         AgxBufVec4R x = AgxBufVec4R(pc.x);
-        vec2 acc = vec2(0.0);
-        [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
-            uint tile = start + b;
-            // 32 rows per supertile. 32 packed d/min, 96 scales, 1024 data words.
-            uint j = tok * (WIDTH / 4u) + b * 64u + lane * 2u;
-            vec4 x0 = x.v[j], x1 = x.v[j + 1u];
-            float sx = (x0.x+x0.y) + (x0.z+x0.w) + (x1.x+x1.y) + (x1.z+x1.w);
-            [[unroll]] for (uint z = 0u; z < 2u; ++z) {
-                uint row = (r & 31u) + z;
-                vec2 dm = unpackHalf2x16(a.v[tile*1152+row]);
-                uint sc0 = a.v[tile*1152+32+row], sc1 = a.v[tile*1152+64+row], sc2 = a.v[tile*1152+96+row];
-                uint shift = (sb & 3u)*8u;
-                uint u = sc0 >> shift, v = sc1 >> shift, c = sc2 >> shift;
-                float scale = float(sb < 4u ? u & 63u : (c & 15u) | ((u >> 2u) & 48u));
-                float bias = float(sb < 4u ? v & 63u : ((c >> 4u) & 15u) | ((v >> 2u) & 48u));
-                // Round the scale products before the fused operations. Otherwise Mesa
-                // folds one factor into the dot and changes the reference scores.
-                precise float d = dm.x * scale, m = dm.y * bias;
-                uint q = a.v[tile*1152+128+sb*128+row*4+wi];
-                // Unpacking as two half lanes is exact for all 4-bit codes.
-                // The helper returns multiples of 1/16. Restore the integer
-                // values before the FP32 products.
-                f16vec2 t0 = agx_q4_k_swar2_norm16_to_f16vec2(q);
-                f16vec2 t1 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 4u);
-                f16vec2 t2 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 8u);
-                f16vec2 t3 = agx_q4_k_swar2_norm16_to_f16vec2(q >> 12u);
-                vec4 lo = vec4(t0.x, t1.x, t2.x, t3.x) * 16.0;
-                vec4 hi = vec4(t0.y, t1.y, t2.y, t3.y) * 16.0;
-                acc[z] = fma(dot(lo,x0)+dot(hi,x1), d, fma(-sx,m,acc[z]));
+        uint base_tile = (id * (pc.n >> 5u) + tile) * (WIDTH / 256u);
+        uint x_base = tok * (WIDTH / 4u);
+        float acc = 0.0;
+        for (uint b = sg; b < WIDTH / 256u; b += GROUPS) {
+            uint t = base_tile + b;
+            f16vec2 dm = unpackFloat2x16(w.st[t].dm[lane]);
+            uint sc0 = w.st[t].sc[0][lane];
+            uint sc1 = w.st[t].sc[1][lane];
+            uint sc2 = w.st[t].sc[2][lane];
+            for (uint j = 0u; j < 8u; ++j) {
+                float scale, bias;
+                agx_q4_k_scale_min(sc0, sc1, sc2, j, scale, bias);
+                uvec4 q = w.st[t].qs[j][lane];
+                f16vec2 prod = f16vec2(0.0);
+                f16vec4 sum = f16vec4(0.0);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    uint idx = x_base + b * 64u + j * 8u + i * 2u;
+                    f16vec4 lo = f16vec4(x.v[idx]);
+                    f16vec4 hi = f16vec4(x.v[idx + 1u]);
+                    prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i]),        f16vec2(lo.x, hi.x), prod);
+                    prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 4u),  f16vec2(lo.y, hi.y), prod);
+                    prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 8u),  f16vec2(lo.z, hi.z), prod);
+                    prod = fma(agx_q4_k_swar2_norm16_to_f16vec2(q[i] >> 12u), f16vec2(lo.w, hi.w), prod);
+                    sum += lo + hi;
+                }
+                float sx = float(sum.x + sum.y) + float(sum.z + sum.w);
+                acc = fma(float(prod.x + prod.y), (float(dm.x) * 16.0) * scale, fma(-sx, float(dm.y) * bias, acc));
             }
         }
-        vec2 y = subgroupAdd(acc);
-        if (lane == 0u) {
-            AgxBufF32RW(pc.y).v[dst] = y.x;
-            AgxBufF32RW(pc.y).v[dst + 1u] = y.y;
+    """)
+    if groups > 1 {
+        s.push("\n        if (sg > 0u) partial[sg - 1u][lane] = acc;\n        barrier();\n        if (sg != 0u) return;\n")
+        for i in 0..(groups - 1) {
+            s.push("        acc += partial[$i][lane];\n")
         }
     }
-    """
+    s.push("\n        AgxBufF32RW(pc.y).v[dst] = acc;\n    }\n")
+    s
+}
+
+// Fused planar Q4_K gate + up + SwiGLU (bits == 44): loads x once per
+// sub-block and fuses gate (pc.w), up (pc.w2), and silu(gate) * up into a
+// single dispatch with zero intermediate DRAM traffic. On M4 Max, the 48 MiB
+// SLC deduplicates shared experts across M=2..8 tokens in hardware without
+// wave-tail straggler imbalance or extra register pressure.
+priv fn planar_gate_up_glu(groups: u32) -> str {
+    let s = ""
+    if groups > 1 {
+        s.push("shared vec2 partial[${groups - 1}][32];\n")
+    }
+    s.push("""
+    void main() {
+        uint lane = gl_SubgroupInvocationID;
+        uint sg = gl_SubgroupID;
+        uint tile = gl_WorkGroupID.x;
+        uint row = tile * 32u + lane;
+        uint slot = gl_WorkGroupID.y;
+        uint tok = gl_WorkGroupID.z;
+        if (row >= pc.n) return;
+        uint id = AgxBufU32R(pc.ids).v[tok * pc.stride + slot];
+        uint dst = (tok * pc.slots + slot) * pc.n + row;
+        if (id >= pc.experts) {
+            if (sg == 0u) AgxBufF32RW(pc.y).v[dst] = 0.0;
+            return;
+        }
+        AgxBufQ4_KPlanarST wg = AgxBufQ4_KPlanarST(pc.w);
+        AgxBufQ4_KPlanarST wu = AgxBufQ4_KPlanarST(pc.w2);
+        AgxBufVec4R x = AgxBufVec4R(pc.x);
+        uint base_tile = (id * (pc.n >> 5u) + tile) * (WIDTH / 256u);
+        uint x_base = tok * (WIDTH / 4u);
+        vec2 acc = vec2(0.0);
+        for (uint b = sg; b < WIDTH / 256u; b += GROUPS) {
+            uint t = base_tile + b;
+            f16vec2 dmg = unpackFloat2x16(wg.st[t].dm[lane]);
+            uint scg0 = wg.st[t].sc[0][lane], scg1 = wg.st[t].sc[1][lane], scg2 = wg.st[t].sc[2][lane];
+            f16vec2 dmu = unpackFloat2x16(wu.st[t].dm[lane]);
+            uint scu0 = wu.st[t].sc[0][lane], scu1 = wu.st[t].sc[1][lane], scu2 = wu.st[t].sc[2][lane];
+            for (uint j = 0u; j < 8u; ++j) {
+                float sg_s, sg_b, su_s, su_b;
+                agx_q4_k_scale_min(scg0, scg1, scg2, j, sg_s, sg_b);
+                agx_q4_k_scale_min(scu0, scu1, scu2, j, su_s, su_b);
+                uvec4 qg = wg.st[t].qs[j][lane];
+                uvec4 qu = wu.st[t].qs[j][lane];
+                f16vec2 pg = f16vec2(0.0), pu = f16vec2(0.0);
+                f16vec4 sum = f16vec4(0.0);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    uint idx = x_base + b * 64u + j * 8u + i * 2u;
+                    f16vec4 lo = f16vec4(x.v[idx]);
+                    f16vec4 hi = f16vec4(x.v[idx + 1u]);
+                    f16vec2 x0 = f16vec2(lo.x, hi.x), x1 = f16vec2(lo.y, hi.y);
+                    f16vec2 x2 = f16vec2(lo.z, hi.z), x3 = f16vec2(lo.w, hi.w);
+                    pg = fma(agx_q4_k_swar2_norm16_to_f16vec2(qg[i]),        x0, pg);
+                    pg = fma(agx_q4_k_swar2_norm16_to_f16vec2(qg[i] >> 4u),  x1, pg);
+                    pg = fma(agx_q4_k_swar2_norm16_to_f16vec2(qg[i] >> 8u),  x2, pg);
+                    pg = fma(agx_q4_k_swar2_norm16_to_f16vec2(qg[i] >> 12u), x3, pg);
+                    pu = fma(agx_q4_k_swar2_norm16_to_f16vec2(qu[i]),        x0, pu);
+                    pu = fma(agx_q4_k_swar2_norm16_to_f16vec2(qu[i] >> 4u),  x1, pu);
+                    pu = fma(agx_q4_k_swar2_norm16_to_f16vec2(qu[i] >> 8u),  x2, pu);
+                    pu = fma(agx_q4_k_swar2_norm16_to_f16vec2(qu[i] >> 12u), x3, pu);
+                    sum += lo + hi;
+                }
+                float sx = float(sum.x + sum.y) + float(sum.z + sum.w);
+                acc.x = fma(float(pg.x + pg.y), (float(dmg.x) * 16.0) * sg_s, fma(-sx, float(dmg.y) * sg_b, acc.x));
+                acc.y = fma(float(pu.x + pu.y), (float(dmu.x) * 16.0) * su_s, fma(-sx, float(dmu.y) * su_b, acc.y));
+            }
+        }
+    """)
+    if groups > 1 {
+        s.push("\n        if (sg > 0u) partial[sg - 1u][lane] = acc;\n        barrier();\n        if (sg != 0u) return;\n")
+        for i in 0..(groups - 1) {
+            s.push("        acc += partial[$i][lane];\n")
+        }
+    }
+    s.push("\n        float g = acc.x;\n        AgxBufF32RW(pc.y).v[dst] = (g / (1.0 + exp(-g))) * acc.y;\n    }\n")
+    s
 }

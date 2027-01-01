@@ -18,6 +18,13 @@ def main() -> None:
 
     choices = [
         (4, 2048, 1),
+        (4, 2048, 4),
+        (4, 2048, 8),
+        (44, 2048, 1),
+        (44, 2048, 2),
+        (44, 2048, 4),
+        (44, 2048, 8),
+        (55, 2048, 2),
         (4, 4096, 4),
         (4, 6656, 1),
         (4, 19968, 4),
@@ -40,7 +47,11 @@ def main() -> None:
         (45, 2048, 2),
         (45, 512, 2),
         (46, 512, 2),
+        (47, 2048, 2),
         (48, 256, 8),
+        (49, 2048, 2),
+        (65, 512, 8),
+        (66, 512, 8),
     ]
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +76,17 @@ def main() -> None:
             for bits, k in ((5, 2048), (5, 512), (6, 512)):
                 for lanes in (8, 16, 32):
                     add(f"q{bits}-k{k}-l{lanes}", dll.agb_direct_source(27, bits, k, 4, lanes, buf, len(buf)))
+
+        if hasattr(dll, "agb_gdn_source"):
+            dll.agb_gdn_source.argtypes = [u32, u32, u32, u32, ctypes.c_void_p, ctypes.c_size_t]
+            dll.agb_gdn_source.restype = ctypes.c_uint64
+            gbuf = ctypes.create_string_buffer(32768)
+            for mesa in (26, 27):
+                gn = dll.agb_gdn_source(mesa, 128, 32, 16, gbuf, len(gbuf))
+                if dll.blood_last_trap_code() or not 0 < gn < len(gbuf) or gbuf[gn] != b"\0":
+                    raise ValueError(f"Invalid GDN shader source for mesa{mesa}")
+                sources.setdefault(gbuf.raw[:gn], Path(tmp) / f"mesa{mesa}-gdn-s128-g32-t16.comp")
+                tested += 1
 
         def compile_shader(item: tuple[bytes, Path]) -> None:
             source, path = item

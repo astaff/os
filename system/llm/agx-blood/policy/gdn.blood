@@ -1,0 +1,293 @@
+// 32-subgroup tiled Gated Delta Net (GDN) S=128 prefill recurrence kernel.
+//
+// Each workgroup processes one value head (H=32 on Qwen4-35B-A3B) across 32
+// SIMD groups (1024 threads), holding all 128x128 FP32 state elements in
+// registers (4 columns = vec4 s0..s3 per subgroup). Each outer iteration stages
+// a 16-token tile of Q, K, V, and (g, beta) into threadgroup SRAM (25,216 B,
+// well inside the 32 KiB AGX budget) with zero global loads in the inner loop.
+//
+// Per-token algebraic latency halving:
+//   s_i' = g * s_i + alpha_i * k,  where alpha_i = (v_i - <g*s_i, k>) * beta
+//   <s_i', q> = <g * s_i, q> + alpha_i * <k, q>
+// Computing <g*s_i, k>, <g*s_i, q>, and <k, q> concurrently before the state
+// update collapses two serialized subgroupAdd waves per token into one.
+
+@derive(Copy)
+priv struct GdnSpec {
+    state_dim: u32
+    groups: u32
+    tile_tokens: u32
+    unroll: u32
+}
+
+priv fn gdn_flag_replay() -> u32 { 1 << 18 }
+priv fn gdn_flag_fuse_gb() -> u32 { 1 << 19 }
+priv fn gdn_flag_read_scopy() -> u32 { 1 << 20 }
+priv fn gdn_flag_write_dstate() -> u32 { 1 << 21 }
+priv fn gdn_flag_store_pgb() -> u32 { 1 << 22 }
+priv fn gdn_flag_norm_gated() -> u32 { 1 << 23 }
+priv fn gdn_flag_store_pv() -> u32 { 1 << 25 }
+
+priv fn gdn_disallowed_prefill_flags() -> u32 {
+    gdn_flag_replay() | gdn_flag_store_pgb() | gdn_flag_store_pv()
+}
+
+priv fn gdn_sram_bytes(spec: GdnSpec) -> u32 {
+    // sh_q[tile][32] + sh_k[tile][32] + sh_vo[tile][32] (each vec4 = 16 B)
+    // + sh_bg[tile][3] (g_exp, beta, <k,q> = 12 B) + sh_w[32] (512 B)
+    spec.tile_tokens * (32 * 16 * 3 + 12) + 32 * 16
+}
+
+priv fn valid_gdn_spec(spec: GdnSpec) -> bool {
+    if spec.state_dim != 128 || spec.groups != 32 || spec.tile_tokens != 16 {
+        return false
+    }
+    if spec.unroll != 1 && spec.unroll != 2 && spec.unroll != 4 && spec.unroll != 8 && spec.unroll != 16 {
+        return false
+    }
+    if spec.tile_tokens % spec.unroll != 0 {
+        return false
+    }
+    gdn_sram_bytes(spec) <= 32768
+}
+
+priv fn gdn_step_macro() -> str {
+    """
+    #define GDN_STEP(U) { \\
+        const vec4  v4  = sh_vo[U][sg_id]; \\
+        const vec4  k_v = sh_k[U][lane]; \\
+        const vec4  q_v = sh_q[U][lane]; \\
+        const float g_v = sh_bg[U][0]; \\
+        const float b_v = sh_bg[U][1]; \\
+        const float kq  = sh_bg[U][2]; \\
+        s0 *= g_v; s1 *= g_v; s2 *= g_v; s3 *= g_v; \\
+        const float dk0 = dot(s0, k_v); const float dk1 = dot(s1, k_v); \\
+        const float dk2 = dot(s2, k_v); const float dk3 = dot(s3, k_v); \\
+        const float dq0 = dot(s0, q_v); const float dq1 = dot(s1, q_v); \\
+        const float dq2 = dot(s2, q_v); const float dq3 = dot(s3, q_v); \\
+        const vec4 d4 = vec4(subgroupAdd(dk0), subgroupAdd(dk1), subgroupAdd(dk2), subgroupAdd(dk3)); \\
+        const vec4 q4 = vec4(subgroupAdd(dq0), subgroupAdd(dq1), subgroupAdd(dq2), subgroupAdd(dq3)); \\
+        const vec4 alpha = (v4 - d4) * b_v; \\
+        s0 = fma(k_v, vec4(alpha.x), s0); \\
+        s1 = fma(k_v, vec4(alpha.y), s1); \\
+        s2 = fma(k_v, vec4(alpha.z), s2); \\
+        s3 = fma(k_v, vec4(alpha.w), s3); \\
+        const vec4 ov = fma(alpha, vec4(kq), q4) * pc.scale; \\
+        if (lane == 0u) { \\
+            if (norm_gated_f) { sh_vo[U][sg_id] = ov; } \\
+            else { BufVec4(pc.dst_va).v[((seq_id * pc.n_tokens + (t0 + (U))) * H + head_id) * 32u + sg_id] = ov; } \\
+        } \\
+    }
+    """
+}
+
+priv fn gdn_shader_text(spec: GdnSpec) -> str {
+    let tile = spec.tile_tokens
+    let groups = spec.groups
+    let f_fuse_gb = gdn_flag_fuse_gb()
+    let f_read_scopy = gdn_flag_read_scopy()
+    let f_write_dstate = gdn_flag_write_dstate()
+    let f_norm_gated = gdn_flag_norm_gated()
+
+    let s = """
+    #version 450
+    #extension GL_EXT_buffer_reference : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+    #extension GL_EXT_control_flow_attributes : require
+    #extension GL_KHR_shader_subgroup_basic : require
+    #extension GL_KHR_shader_subgroup_arithmetic : require
+
+    layout(local_size_x = 32, local_size_y = $groups, local_size_z = 1) in;
+
+    layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32  { float v[]; };
+    layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32  { int   v[]; };
+    layout(buffer_reference, std430, buffer_reference_align = 4)           buffer BufF32       { float v[]; };
+    layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4  v[]; };
+    layout(buffer_reference, std430, buffer_reference_align = 16)          buffer BufVec4      { vec4  v[]; };
+
+    layout(push_constant) uniform PushArgs {
+        uint64_t q_va, k_va, v_va, g_va, beta_va, state_va, dst_va;
+        uint64_t dst_state_va, dt_va, a_va, scopy_va, dst_pgb_va;
+        uint64_t norm_w_va, z_va;
+        uint64_t pk_va, pv_va, pgb_va, nrep_va;
+        uint64_t dst_pv_va;
+        uint     H_nseqs, n_tokens, s_off;
+        uint     sq1, sq2, sq3;
+        uint     sk1, sk2, sk3;
+        uint     sv1, sv2, sv3;
+        uint     sb1, sb2, sb3;
+        uint     sz1, sz2, sz3;
+        uint     neq1_rq3;
+        float    scale;
+        float    norm_eps;
+        uint     flags_pack;
+        uint     state_nb1, dst_state_nb1;
+    } pc;
+
+    shared vec4  sh_q[$tile][32];
+    shared vec4  sh_k[$tile][32];
+    shared vec4  sh_vo[$tile][32];
+    shared float sh_bg[$tile][3];
+    shared vec4  sh_w[32];
+    """
+    s.push("\n")
+    s.push(gdn_step_macro())
+    s.push("""
+
+    void main() {
+        const uint head_id = gl_WorkGroupID.x;
+        const uint seq_id  = gl_WorkGroupID.y;
+        const uint lane    = gl_LocalInvocationID.x;
+        const uint sg_id   = gl_LocalInvocationID.y;
+        const uint H       = pc.H_nseqs & 0xFFFFu;
+        const uint neq1    = pc.neq1_rq3 & 0xFFFFu;
+        const uint iq1     = head_id % neq1;
+
+        const uint head_vec4 = 4096u;
+        const uint src_seq_row = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
+            ? uint(max(ConstBufI32(pc.scopy_va).v[seq_id], 0))
+            : seq_id;
+        const uint64_t in_state_ptr = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
+            ? (pc.state_va + (uint64_t(src_seq_row) * uint64_t(pc.state_nb1) + uint64_t(head_id * head_vec4)) * 16ul)
+            : (pc.state_va + uint64_t((seq_id * H + head_id) * head_vec4) * 16ul);
+        ConstBufVec4 s_in = ConstBufVec4(in_state_ptr);
+
+        const uint col0 = sg_id * 4u;
+        vec4 s0 = s_in.v[(col0 + 0u) * 32u + lane];
+        vec4 s1 = s_in.v[(col0 + 1u) * 32u + lane];
+        vec4 s2 = s_in.v[(col0 + 2u) * 32u + lane];
+        vec4 s3 = s_in.v[(col0 + 3u) * 32u + lane];
+
+        const bool fuse_gb_f      = (pc.flags_pack & ${f_fuse_gb}u) != 0u;
+        const bool write_dstate_f = (pc.flags_pack & ${f_write_dstate}u) != 0u;
+        const bool norm_gated_f   = (pc.flags_pack & ${f_norm_gated}u) != 0u;
+        const uint iq3            = seq_id / (pc.neq1_rq3 >> 16u);
+
+        if (norm_gated_f && sg_id == 0u) {
+            sh_w[lane] = ConstBufVec4(pc.norm_w_va).v[lane];
+        }
+
+        for (uint t0 = 0u; t0 < pc.n_tokens; t0 += ${tile}u) {
+            const uint n_u = min(${tile}u, pc.n_tokens - t0);
+            if (sg_id < n_u) {
+                const uint t      = t0 + sg_id;
+                const uint q_off4 = iq3 * pc.sq3 + t * pc.sq2 + iq1 * pc.sq1;
+                const uint k_off4 = iq3 * pc.sk3 + t * pc.sk2 + iq1 * pc.sk1;
+                const vec4 q_ld   = ConstBufVec4(pc.q_va).v[q_off4 + lane];
+                const vec4 k_ld   = ConstBufVec4(pc.k_va).v[k_off4 + lane];
+                sh_q[sg_id][lane] = q_ld;
+                sh_k[sg_id][lane] = k_ld;
+                const float kq_v  = subgroupAdd(dot(k_ld, q_ld));
+                if (lane == 0u) {
+                    const uint gb_off = seq_id * pc.sb3 + t * pc.sb2 + head_id * pc.sb1;
+                    float beta_v = ConstBufF32(pc.beta_va).v[gb_off];
+                    float g_raw  = ConstBufF32(pc.g_va).v[gb_off];
+                    if (fuse_gb_f) {
+                        const float dt_h = ConstBufF32(pc.dt_va).v[head_id];
+                        const float a_h  = ConstBufF32(pc.a_va).v[head_id];
+                        beta_v = 1.0 / (1.0 + exp(-beta_v));
+                        float ax = g_raw + dt_h;
+                        float t_sp = exp(-abs(ax));
+                        float lp = (t_sp < 0.05)
+                            ? (t_sp * (1.0 + t_sp * (-0.5 + t_sp * (0.3333333333 + t_sp * (-0.25 + t_sp * 0.2)))))
+                            : log(1.0 + t_sp);
+                        g_raw = (max(ax, 0.0) + lp) * a_h;
+                    }
+                    sh_bg[sg_id][0] = exp(g_raw);
+                    sh_bg[sg_id][1] = beta_v;
+                    sh_bg[sg_id][2] = kq_v;
+                }
+            } else if (sg_id >= ${tile}u && (sg_id - ${tile}u) < n_u) {
+                const uint u      = sg_id - ${tile}u;
+                const uint t      = t0 + u;
+                const uint v_off4 = seq_id * pc.sv3 + t * pc.sv2 + head_id * pc.sv1;
+                sh_vo[u][lane]    = ConstBufVec4(pc.v_va).v[v_off4 + lane];
+            }
+            barrier();
+    """)
+    s.push("\n            if (n_u == ${tile}u) {\n")
+    if spec.unroll == tile {
+        for j in 0..tile {
+            s.push("                GDN_STEP(${j}u)\n")
+        }
+    } else {
+        s.push("                [[dont_unroll]] for (uint ub = 0u; ub < ${tile}u; ub += ${spec.unroll}u) {\n")
+        for j in 0..spec.unroll {
+            s.push("                    GDN_STEP(ub + ${j}u)\n")
+        }
+        s.push("                }\n")
+    }
+    s.push("            } else {\n")
+    s.push("                [[dont_unroll]] for (uint u = 0u; u < n_u; ++u) {\n")
+    s.push("                    GDN_STEP(u)\n")
+    s.push("                }\n")
+    s.push("            }\n")
+    s.push("""
+            if (norm_gated_f) {
+                barrier();
+                if (sg_id < n_u) {
+                    const uint t       = t0 + sg_id;
+                    const vec4 ov      = sh_vo[sg_id][lane];
+                    const float ss     = subgroupAdd(dot(ov, ov));
+                    const float sc     = inversesqrt(ss / 128.0 + pc.norm_eps);
+                    const uint z_off4  = seq_id * pc.sz3 + t * pc.sz2 + head_id * pc.sz1 + lane;
+                    const vec4 zv      = ConstBufVec4(pc.z_va).v[z_off4];
+                    const uint d_off4  = ((seq_id * pc.n_tokens + t) * H + head_id) * 32u + lane;
+                    BufVec4(pc.dst_va).v[d_off4] = ((ov * sc) * sh_w[lane]) / (vec4(1.0) + exp(-zv));
+                }
+            }
+
+            if (t0 + ${tile}u < pc.n_tokens) {
+                barrier();
+            }
+        }
+
+        {
+            const uint64_t out_state_ptr = write_dstate_f
+                ? (pc.dst_state_va + (uint64_t(seq_id) * uint64_t(pc.dst_state_nb1) + uint64_t(head_id * head_vec4)) * 16ul)
+                : (pc.dst_va + uint64_t(pc.s_off) * 4ul + uint64_t((seq_id * H + head_id) * head_vec4) * 16ul);
+            BufVec4 s_out = BufVec4(out_state_ptr);
+            s_out.v[(col0 + 0u) * 32u + lane] = s0;
+            s_out.v[(col0 + 1u) * 32u + lane] = s1;
+            s_out.v[(col0 + 2u) * 32u + lane] = s2;
+            s_out.v[(col0 + 3u) * 32u + lane] = s3;
+        }
+    }
+    """)
+    s
+}
+
+@export("agb_gdn_plan")
+pub fn gdn_plan(mesa: u32, state_dim: u32, n_tokens: u32, flags: u32) -> u32 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    if state_dim != 128 || n_tokens < 16 { return 0 }
+    if (flags & gdn_disallowed_prefill_flags()) != 0 { return 0 }
+    32
+}
+
+@export("agb_gdn_source")
+pub fn gdn_source(mesa: u32, state_dim: u32, groups: u32, tile_tokens: u32, mut dst: [u8]) -> u64 {
+    if mesa != 26 && mesa != 27 { return 0 }
+    let spec = GdnSpec { state_dim, groups, tile_tokens, unroll: 16 }
+    if !valid_gdn_spec(spec) { return 0 }
+    copy_source(gdn_shader_text(spec), mut dst)
+}
+
+test "gdn prefill policy enforces sram budget and replay exclusions" {
+    let spec = GdnSpec { state_dim: 128, groups: 32, tile_tokens: 16, unroll: 16 }
+    assert valid_gdn_spec(spec)
+    assert gdn_sram_bytes(spec) == 25280
+    assert gdn_sram_bytes(spec) <= 32768
+    assert gdn_plan(27, 128, 1024, gdn_flag_fuse_gb() | gdn_flag_norm_gated()) == 32
+    assert gdn_plan(27, 128, 15, gdn_flag_fuse_gb()) == 0
+    assert gdn_plan(27, 128, 64, gdn_flag_replay()) == 0
+    assert gdn_plan(27, 128, 64, gdn_flag_store_pgb()) == 0
+    assert gdn_plan(27, 128, 64, gdn_flag_store_pv()) == 0
+    assert gdn_plan(27, 64, 64, 0) == 0
+    assert gdn_plan(28, 128, 64, 0) == 0
+    let buf = Vec.filled<u8>(32768, 1)
+    let n = gdn_source(27, 128, 32, 16, mut buf.items.slice_mut(0, 32768))
+    assert n > 0 && n < 32768 && buf[n] == 0
+    assert gdn_source(27, 128, 16, 16, mut buf.items.slice_mut(0, 32768)) == 0
+    assert gdn_source(27, 128, 32, 16, mut buf.items.slice_mut(0, 64)) == 0
+}

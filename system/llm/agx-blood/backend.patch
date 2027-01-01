@@ -1,100 +1,6 @@
---- a/agx-drm.h
-+++ b/agx-drm.h
-@@ -73,6 +73,7 @@
-     agx_cache_policy policy;
-     bool             residency_kept;
-     bool             is_userptr;
-+    uint64_t         blood_owner = 0;
-     char             label[64];
- };
- 
---- a/ggml-agx.cpp
-+++ b/ggml-agx.cpp
-@@ -1,3 +1,4 @@
-+#include "bridge.h"
- #include "ggml-agx.h"
- #include "agx-common.h"
- #include "agx-drm.h"
-@@ -297,7 +298,7 @@
-             // Drain any in-flight async GPU work before unbinding/freeing a device BO.
-             if (bctx->dev) {
-                 agx_pp_flush_deferred_writes(bctx->dev);
--                agx_drm_sync_all(bctx->dev);
-+                if (!bctx->bo->blood_owner) agx_drm_sync_all(bctx->dev);
-                 agx_pp_set_async_in_flight(0u);
-             }
-             agx_bo_free(bctx->dev, bctx->bo);
-@@ -509,6 +510,20 @@
-     }
- 
-     const size_t alloc_size = std::max<size_t>(size, AGX_CACHE_LINE_BYTES);
-+
-+    if (agb::runtime) {
-+        auto *bo = agb_alloc_tensor(drm, alloc_size, ctx->is_host ? 2 : ctx->is_repack ? 1 : 0);
-+        if (!bo) return nullptr;
-+        auto *bctx = new agx_buffer_ctx{};
-+        bctx->dev = drm;
-+        bctx->bo = bo;
-+        bctx->gpu_va = bo->gpu_va;
-+        bctx->cpu_ptr = bo->cpu_ptr;
-+        bctx->size = bo->size;
-+        bctx->policy = bo->policy;
-+        bctx->is_repacked = ctx->is_repack;
-+        return ggml_backend_buffer_init(buft, g_agx_buf_iface, bctx, size);
-+    }
- 
-     // Pillar 4: Partition BO/VM cache policy between 48 MB SLC-pinned hot working sets
-     // and cold streaming weight/KV allocations.
-@@ -1130,7 +1145,7 @@
-     // Same-device submits share a single FIFO hardware queue with automatic CDM barriers
-     // in agx_drm_submit_cdm; only synchronize on host if waiting across different devices.
-     if (pt != 0 && drm && (!ctx || ctx->drm != drm)) {
--        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
-+        agb_finish_before_reuse(drm, pt);
-     }
- }
- 
-@@ -1352,7 +1367,7 @@
-     agx_drm_device * drm = ev->drm.load(std::memory_order_relaxed);
-     if (pt != 0 && drm) {
-         agx_pp_flush_deferred_writes(drm);
--        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
-+        agb_finish_before_reuse(drm, pt);
-         agx_pp_set_async_in_flight(0u);
-     }
- }
-@@ -1522,6 +1537,29 @@
- 
-     g_agx_dev0 = st;
-     return g_agx_dev0;
-+}
-+
-+// For the single-client lifecycle test only, after all ggml users are gone.
-+extern "C" uint64_t agb_test_resident(bool shutdown) {
-+    auto *st = g_agx_dev0;
-+    if (!st || !st->drm) return UINT64_MAX;
-+    if (shutdown) {
-+        agx_pp_flush_deferred_writes(st->drm);
-+        agx_drm_sync_all(st->drm);
-+        if (st->aux_stream) agx_cdm_stream_destroy(st->aux_stream);
-+        st->aux_stream = nullptr;
-+        agx_bo_free(st->drm, st->aux_scratch_bo);
-+        st->aux_scratch_bo = nullptr;
-+        agx_compiler_destroy(st->compiler);
-+        st->compiler = nullptr;
-+    }
-+    agx_drm_memory_stats mem{};
-+    agx_drm_get_memory_stats(st->drm, &mem);
-+    if (shutdown && !mem.total_allocated_bytes) {
-+        agx_drm_close(st->drm);
-+        st->drm = nullptr;
-+    }
-+    return mem.total_allocated_bytes;
- }
- 
- #ifdef GGML_BACKEND_DL
---- a/agx-cdm.cpp
-+++ b/agx-cdm.cpp
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-cdm.cpp patched-agx/agx-cdm.cpp
+--- a/agx-cdm.cpp	2026-12-31 16:48:57.000000000 -0500
++++ b/agx-cdm.cpp	2026-12-31 20:21:31.063579402 -0500
 @@ -1,3 +1,4 @@
 +#include "bridge.h"
  #include "agx-cdm.h"
@@ -127,11 +33,10 @@
  
      const uint32_t tier   = s->last_tier;
      const double   est_us = s->ema_wait_us[tier];
-@@ -1709,6 +1710,19 @@
-         const uint64_t dt = agx_read_cntvct() - s->submit_cntvct;
+@@ -1710,6 +1711,19 @@
          return static_cast<int64_t>((dt * 1000000ULL) / freq);
      };
-+
+ 
 +    if (agb::runtime && !agb::stock_wait) {
 +        const auto remaining = static_cast<uint64_t>(std::max(0.0, est_us - elapsed_since_submit_us()));
 +        const int rc = agb::wait(reinterpret_cast<uint64_t>(s->dev), pt, remaining);
@@ -144,15 +49,14 @@
 +        }
 +        return 0;
 +    }
- 
++
      // Cold huge prefill (tier 3, no EMA yet): block cleanly instead of burning 102 ms in WFE.
      if (est_us <= 0.0 && tier == 3u) {
-@@ -1773,6 +1787,17 @@
- #else
-     return agx_drm_wait_timeline(s->dev, pt, UINT64_MAX);
+         return agx_drm_wait_timeline(s->dev, pt, UINT64_MAX);
+@@ -1775,6 +1789,17 @@
  #endif
-+}
-+
+ }
+ 
 +static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
 +    const int ret = agx_cdm_wait_timeline_impl(s, pt);
 +    // Callers resetting cache slots have no error return. This also covers
@@ -162,11 +66,14 @@
 +        std::abort();
 +    }
 +    return ret;
- }
- 
++}
++
  int agx_cdm_submit_recorded(agx_cdm_stream * s, bool wait, uint64_t * out_gpu_ns) {
---- a/agx-drm.cpp
-+++ b/agx-drm.cpp
+     if (!s || !s->terminated || s->cmd_offset == 0) {
+         return -EINVAL;
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-drm.cpp patched-agx/agx-drm.cpp
+--- a/agx-drm.cpp	2026-12-31 16:48:57.000000000 -0500
++++ b/agx-drm.cpp	2026-12-31 20:21:31.065653394 -0500
 @@ -1,3 +1,4 @@
 +#include "bridge.h"
  #include "agx-drm.h"
@@ -250,12 +157,10 @@
      counter_for_policy(dev, policy).fetch_add(size, std::memory_order_relaxed);
      dev->bo_epoch.fetch_add(1, std::memory_order_release);
 -    return bo;
--}
--
--void agx_bo_free(agx_drm_device * dev, agx_bo * bo) {
 +    return agb_track(dev, bo);
-+}
-+
+ }
+ 
+-void agx_bo_free(agx_drm_device * dev, agx_bo * bo) {
 +static int agb_native_free(agx_drm_device * dev, agx_bo * bo) {
      if (!dev || !bo) {
 -        return;
@@ -274,34 +179,32 @@
      }
      if (bo->gpu_va != 0) {
 -        vm_bind_single(dev, 0, bo->gpu_va, bo->alloc_size, 0, ASAHI_BIND_UNBIND);
+-        std::lock_guard<std::mutex> lock(dev->va_mutex);
+-        arena_for_policy(dev, bo->policy).free(bo->gpu_va, bo->alloc_size);
 +        // A failed VM unbind must leave the address reserved and the BO live.
 +        int rc = vm_bind_single(dev, 0, bo->gpu_va, bo->alloc_size, 0, ASAHI_BIND_UNBIND);
 +        if (rc && agb::runtime) return rc;
-+    }
-+    if (bo->cpu_ptr && !bo->is_userptr) {
+     }
+     if (bo->cpu_ptr && !bo->is_userptr) {
+-        munmap(bo->cpu_ptr, bo->alloc_size);
 +        // Past this point the GPU mapping no longer exists. Partial host
 +        // teardown cannot be rolled back into a usable borrowed pointer.
 +        if (munmap(bo->cpu_ptr, bo->alloc_size) != 0 && agb::runtime) {
 +            AGX_LOG_ERROR("Failed to unmap CPU view of retired BO: %s", std::strerror(errno));
 +            std::abort();
 +        }
-+    }
-+
-+    struct agx_drm_gem_close cl = { bo->handle, 0 };
+     }
+ 
+     struct agx_drm_gem_close cl = { bo->handle, 0 };
+-    drm_ioctl_retry(dev->fd, AGX_IOCTL_DRM_GEM_CLOSE, &cl);
 +    if (drm_ioctl_retry(dev->fd, AGX_IOCTL_DRM_GEM_CLOSE, &cl) != 0 && agb::runtime) {
 +        AGX_LOG_ERROR("Failed to close retired GEM handle: %s", std::strerror(errno));
 +        std::abort();
 +    }
 +    if (bo->gpu_va != 0) {
-         std::lock_guard<std::mutex> lock(dev->va_mutex);
-         arena_for_policy(dev, bo->policy).free(bo->gpu_va, bo->alloc_size);
-     }
--    if (bo->cpu_ptr && !bo->is_userptr) {
--        munmap(bo->cpu_ptr, bo->alloc_size);
--    }
--
--    struct agx_drm_gem_close cl = { bo->handle, 0 };
--    drm_ioctl_retry(dev->fd, AGX_IOCTL_DRM_GEM_CLOSE, &cl);
++        std::lock_guard<std::mutex> lock(dev->va_mutex);
++        arena_for_policy(dev, bo->policy).free(bo->gpu_va, bo->alloc_size);
++    }
  
      counter_for_policy(dev, bo->policy).fetch_sub(bo->alloc_size, std::memory_order_relaxed);
      delete bo;
@@ -309,20 +212,19 @@
  }
  
  int agx_bo_set_residency(agx_drm_device * dev, agx_bo * bo, bool keep) {
-@@ -1365,6 +1403,8 @@
- // ============================================================================
+@@ -1366,6 +1404,8 @@
  // Direct CDM Compute Submission & Timeline Synchronization
  // ============================================================================
-+
-+#include "driver.inc"
  
++#include "driver.inc"
++
  int agx_drm_submit_cdm(agx_drm_device * dev,
                         uint64_t         cdm_start_va,
-@@ -1379,6 +1419,19 @@
-     }
+                        uint64_t         cdm_end_va,
+@@ -1380,6 +1420,19 @@
  
      std::lock_guard<std::mutex> lock(dev->submit_mutex);
-+
+ 
 +    if (agb::runtime) {
 +        uint64_t point = 0;
 +        const int rc = agb_submit(dev->blood_queue, reinterpret_cast<uint64_t>(dev), cdm_start_va, cdm_end_va,
@@ -335,9 +237,10 @@
 +        if (out_timeline_point) *out_timeline_point = point;
 +        return 0;
 +    }
- 
++
      struct {
          struct asahi_cmd_header  hdr;
+         struct asahi_cmd_compute cmd;
 @@ -1545,7 +1598,7 @@
          pt = dev->timeline_value;
      }
@@ -357,8 +260,335 @@
          return 0;
      }
      return st.error;
---- a/agx-moe.cpp
-+++ b/agx-moe.cpp
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-drm.h patched-agx/agx-drm.h
+--- a/agx-drm.h	2026-12-31 16:48:57.000000000 -0500
++++ b/agx-drm.h	2026-12-31 20:21:31.067396326 -0500
+@@ -73,6 +73,7 @@
+     agx_cache_policy policy;
+     bool             residency_kept;
+     bool             is_userptr;
++    uint64_t         blood_owner = 0;
+     char             label[64];
+ };
+ 
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-gemm.cpp patched-agx/agx-gemm.cpp
+--- a/agx-gemm.cpp	2026-12-31 16:48:57.000000000 -0500
++++ b/agx-gemm.cpp	2026-12-31 20:21:31.069434998 -0500
+@@ -1,3 +1,4 @@
++#include "dispatch.h"
+ #include "agx-gemm.h"
+ 
+ #include <algorithm>
+@@ -35,6 +36,7 @@
+ static_assert(sizeof(agx_push_splitk_reduce) == 56, "agx_push_splitk_reduce size check");
+ 
+ struct agx_gemm_state {
++    agx_bo *               dense_pack       = nullptr;
+     std::unordered_map<std::string, const agx_kernel *> cache;
+ 
+     // Wave 9 B_IS_F16 activation pre-conversion scratch (SLC-pinned <= 24 MiB, hazard-tracked!)
+@@ -84,17 +86,31 @@
+         st->splitk_bo = nullptr;
+         st->splitk_cap_bytes = 0;
+     }
++    if (st->dense_pack && ctx->drm) agx_bo_free(ctx->drm, st->dense_pack);
+     delete st;
+     ctx->gemm_state = nullptr;
+ }
+ 
+ static bool gemm_ensure_x_f16_bo(agx_backend_context * ctx, agx_gemm_state * st, size_t req_bytes) {
+-    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > 24u * 1024u * 1024u) {
++    if (!ctx || !ctx->drm || !st || req_bytes == 0 || req_bytes > 36u * 1024u * 1024u) {
+         return false;
+     }
+     if (st->x_f16_bo && req_bytes <= st->x_f16_cap_bytes) {
+         return true;
+     }
++    // A barrier or a timeline drain cannot retire a VA referenced by a
++    // dispatch that is still being recorded. Keep one mapping per context.
++    static const bool fixed_control = agb::enabled("GGML_AGX_FIXED_GEMM");
++    if (agb::runtime || fixed_control) {
++        if (st->x_f16_bo) return false;
++        auto *bo = agb::runtime ? agb_alloc_tensor(ctx->drm, req_bytes, 4)
++                                : agx_bo_alloc(ctx->drm, 36u * 1024u * 1024u, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK,
++                                               "gemm-x-f16-slc");
++        if (!bo) return false;
++        st->x_f16_bo = bo;
++        st->x_f16_cap_bytes = bo->size;
++        return req_bytes <= bo->size;
++    }
+     if (st->x_f16_bo) {
+         agx_bo_free(ctx->drm, st->x_f16_bo);
+         st->x_f16_bo = nullptr;
+@@ -152,6 +168,17 @@
+     if (st->splitk_bo && req_bytes <= st->splitk_cap_bytes) {
+         return true;
+     }
++    static const bool fixed_control = agb::enabled("GGML_AGX_FIXED_GEMM");
++    if (agb::runtime || fixed_control) {
++        if (st->splitk_bo) return false;
++        auto *bo = agb::runtime ? agb_alloc_tensor(ctx->drm, req_bytes, 5)
++                                : agx_bo_alloc(ctx->drm, 16u * 1024u * 1024u, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK,
++                                               "gemm-splitk-slc");
++        if (!bo) return false;
++        st->splitk_bo = bo;
++        st->splitk_cap_bytes = bo->size;
++        return req_bytes <= bo->size;
++    }
+     if (st->splitk_bo) {
+         agx_bo_free(ctx->drm, st->splitk_bo);
+         st->splitk_bo = nullptr;
+@@ -688,6 +715,22 @@
+     const uint32_t x_stride = desc.x_stride_elems ? desc.x_stride_elems : desc.K;
+     const uint32_t y_stride = desc.y_stride_elems ? desc.y_stride_elems : desc.N;
+ 
++    if (agb::kernels && desc.layout == AGX_WEIGHT_Q4_K_PLANAR &&
++        desc.M == 1 && batch_z == 1 && desc.epilogue == AGX_GEMM_EPILOGUE_NONE &&
++        !desc.prec_f32 && !desc.force_mma && !desc.force_vecmat &&
++        !(desc.w_va & 127) && !(desc.x_va & 15) && !(desc.y_va & 3)) {
++        agb::Push p{desc.w_va, desc.x_va, desc.y_va, 0, desc.N, 1, 1, 1, 1};
++        if (auto groups = agb::plan(14, desc.K, desc.N, 1)) {
++            auto &tmp = get_gemm_state(ctx)->dense_pack;
++            if (!tmp) tmp = agb::runtime ? agb_alloc_tensor(ctx->drm, 65536, 3)
++                                         : agx_bo_alloc(ctx->drm, 65536, AGX_BO_SLC_PIN, "dense_pack");
++            if (tmp) return agb::record(ctx->compiler, stream, desc.post_barrier, p, 14, desc.K, 1, groups, tmp);
++        }
++        if (auto groups = agb::plan(4, desc.K, desc.N, 1)) {
++            return agb::launch(ctx->compiler, stream, desc.post_barrier, p, 4, desc.K, 1, groups);
++        }
++    }
++
+     agx_gemm_push_args pc{};
+     pc.w_va          = desc.w_va;
+     pc.x_va          = desc.x_va;
+@@ -911,6 +954,7 @@
+         const bool mma_k64  = pf_t0 && ((desc.K & 63u) == 0u);
+         bool       use_f16  = false;
+         auto *     st       = get_gemm_state(ctx);
++        const uint32_t base_wgs = gx * gy;
+         const bool want_f16 = (desc.N >= 4096u) || (desc.N >= 2048u && desc.K >= 1024u);
+         if (mma_a4 && batch_z == 1u && desc.M >= 64u && want_f16 && x_stride == desc.K) {
+             const size_t x_elems    = static_cast<size_t>(desc.M) * desc.K;
+@@ -941,7 +985,6 @@
+ 
+         // Split-K PF_T0_64X32 for low-WG narrow-N large-K prefill (e.g. hc_down_inject 8192x260,
+         // ffn_*_shexp 2048x512, ssm_beta_alpha 2048x64, index_k 2048x128 @ M=512 -> 320 WGs = 20 ActSGs/core!)
+-        const uint32_t base_wgs = gx * gy;
+         if (pf_t0 && batch_z == 1u && !use_f16 && ((desc.K & 255u) == 0u) &&
+             desc.K >= 2048u && base_wgs < 200u) {
+             const uint32_t max_k_splits = std::min(8u, desc.K / 256u);
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-graph-exec.cpp patched-agx/agx-graph-exec.cpp
+--- a/agx-graph-exec.cpp	2026-12-31 20:21:30.453395039 -0500
++++ b/agx-graph-exec.cpp	2026-12-31 20:21:31.070997856 -0500
+@@ -1,3 +1,5 @@
++#include <unordered_map>
++#include "dispatch.h"
+ #include "agx-graph-exec.h"
+ #include "agx-inkling2.h"
+ #include "agx-gemm.h"
+@@ -278,6 +280,7 @@
+ };
+ 
+ struct agx_exec_item {
++    const ggml_tensor *paired = nullptr;
+     agx_exec_kind        kind               = ITEM_GENERIC_NODE;
+     struct ggml_tensor * node               = nullptr;
+     uint32_t             gx = 1, gy = 1, gz = 1;
+@@ -473,7 +476,7 @@
+         if (sl.state == AgxSlotState::InFlight && sl.fence_point != 0u) {
+             const uint64_t wait_pt = sl.fence_point;
+             if (drm) {
+-                agx_drm_wait_timeline(drm, wait_pt, UINT64_MAX);
++                agb_finish_before_reuse(drm, wait_pt);
+             }
+             for (size_t i = 0u; i < N; ++i) {
+                 if (slots_[i].state == AgxSlotState::InFlight && slots_[i].fence_point <= wait_pt) {
+@@ -495,7 +498,7 @@
+             }
+         }
+         if (max_pt != 0u && drm) {
+-            agx_drm_wait_timeline(drm, max_pt, UINT64_MAX);
++            agb_finish_before_reuse(drm, max_pt);
+         }
+         for (size_t i = 0u; i < N; ++i) {
+             if (slots_[i].state == AgxSlotState::InFlight) {
+@@ -1263,6 +1266,7 @@
+                 ggml_is_contiguous(s1) && (s1->ne[0] == 64 || s1->ne[0] == 128)) {
+                 return true;
+             }
++            if (agb::projection_groups(op)) return true;
+             return agx_gemm_supports_mul_mat(op);
+ 
+         case GGML_OP_MUL_MAT_ID:
+@@ -4694,7 +4698,7 @@
+                     // Wave 4 (W4-1): Fuse trailing grouped RMSNorm+MUL (`build_hc_mix`) directly into DSV4_HC_POST!
+                     //   Computes BOTH res_hc = DSV4_HC_POST(...) and xn = RMSNorm(res_hc) * w_norm in 1 pass (80x/tok)!
+                     bool did_hcpn = false;
+-                    if (anc >= 0 && (w4_mask & 1u) != 0u &&
++                    if (anc >= 0 && (w4_mask & 1u) != 0u && agb::hc(1, post_n->ne[2]) &&
+                         post_n->ne[1] == 4 && post_n->ne[3] == 1 && (x->ne[0] & 3) == 0 &&
+                         x->nb[0] == sizeof(float) && r->nb[0] == sizeof(float) && post_n->nb[0] == sizeof(float) &&
+                         (x->nb[1] & 15u) == 0 && (r->nb[1] & 15u) == 0 && (r->nb[2] & 15u) == 0 &&
+@@ -5147,7 +5151,7 @@
+         //   MUL_MAT(w_up, lo) -> DSV4_HC_PRE_GATED(xn, gate, 0.25)
+         //   Fused via Track A `AGX_GEMM_EPILOGUE_DSV4_HC_PRE` (80x/tok, eliminates gate DRAM!)
+         // --------------------------------------------------------------------
+-        if (!no_fusion && (w4_mask & 4u) != 0u && node->op == GGML_OP_MUL_MAT &&
++        if (!no_fusion && (w4_mask & 4u) != 0u && node->op == GGML_OP_MUL_MAT && agb::hc(4, node->ne[1]) &&
+             node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+             ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+             node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
+@@ -10652,6 +10656,14 @@
+             it.node               = node;
+             it.nodes_covered      = 1u;
+             it.uses_moe_scratch   = (node->op == GGML_OP_MUL_MAT_ID);
++            // Keep all three read ranges and the result in the wave scheduler.
++            // These direct kernels never access the implicit bucket/sort workspace.
++            if (it.uses_moe_scratch && agb::q4_overlap && raw_vas[e].nr == 3 &&
++                node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K && node->src[2] &&
++                ((node->src[2]->ne[1] == 1 && AGX_MOE_DIRECT_MAX_M >= 1) || agb::direct_q4(node))) {
++                it.uses_moe_scratch = false;
++                if (agb::trace) ++agb::stats.direct;
++            }
+             it.uses_attn_scratch  = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
+                                     agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+             it.uses_alias_scratch = is_topk_par;
+@@ -10663,6 +10675,9 @@
+         }
+     }
+ 
++    #include "shared-gate.inc"
++    #include "pair.inc"
++
+     // Compact items in original anchor program order (with Wave-0 mask bounds pre-items first)
+     st->ordered_items.clear();
+     st->ordered_items.reserve(pre_items.size() + st->items.size());
+@@ -10673,6 +10688,23 @@
+         const auto & sl = anchors[e];
+         for (uint32_t k = 0; k < sl.cnt; ++k) {
+             st->ordered_items.push_back(st->items[sl.beg + k]);
++            if (agb::kernels && pair_enabled && st->ordered_items.back().uses_moe_scratch) {
++                pair_projections(st->ordered_items);
++            }
++            if (agb::kernels && pair_enabled && st->ordered_items.back().kind == ITEM_GENERIC_NODE &&
++                st->ordered_items.back().node && st->ordered_items.back().node->op == GGML_OP_GLU) {
++                fuse_moe_glu(st->ordered_items);
++            }
++            if (agb::kernels && pair_enabled && st->ordered_items.back().kind == ITEM_MOE_WSUM) {
++                fuse_moe_down_wsum(st->ordered_items);
++            }
++            if (agb::kernels && pair_enabled && st->ordered_items.back().kind == ITEM_GENERIC_NODE &&
++                st->ordered_items.back().node && st->ordered_items.back().node->op == GGML_OP_ADD) {
++                fuse_moe_wsum_add(st->ordered_items);
++            }
++            if (join_enabled && (w4_mask & 16u) && st->ordered_items.back().kind == ITEM_SHEXP_DOWN_GATED) {
++                join_shared_gate(st->ordered_items);
++            }
+         }
+     }
+     const size_t n_items = st->ordered_items.size();
+@@ -11346,6 +11378,15 @@
+             case ITEM_GDN_S128: {
+                 gdn_s128_push gpc{};
+                 std::memcpy(&gpc, it.push, sizeof(gpc));
++                const uint32_t pf_groups = agb::gdn_prefill_groups(128u, gpc.n_tokens, gpc.flags_pack);
++                if (pf_groups != 0u && ctx->compiler) {
++                    const agx_kernel * k_pf = agb::compile_gdn_prefill(ctx->compiler, pf_groups, it.push_bytes);
++                    if (k_pf) {
++                        ok = agx_cdm_dispatch(stream, k_pf, it.gx, it.gy, it.gz,
++                                              it.push, it.push_bytes, AGX_BARRIER_NONE);
++                        break;
++                    }
++                }
+                 const bool use_m1 = (gpc.n_tokens == 1u) && ((gpc.flags_pack & (1u << 18u)) == 0u);
+                 const uint32_t gdn_mode = use_m1 ? 0u : 1u;
+                 if (!st->k_gdn_s128_norm_gated[gdn_mode] && ctx->compiler) {
+@@ -11514,8 +11555,18 @@
+             } break;
+ 
+             case ITEM_MOE_WSUM:
+-                ok = agx_cdm_dispatch(stream, st->k_moe_wsum, it.gx, it.gy, it.gz,
+-                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
++                if (it.paired) {
++                    if (!ctx->moe_state) {
++                        ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
++                        if (!ctx->moe_state) return GGML_STATUS_FAILED;
++                    }
++                    moe_wsum_push mpc{};
++                    std::memcpy(&mpc, it.push, sizeof(mpc));
++                    ok = agb::fuse_down_wsum(static_cast<agx_moe_runner *>(ctx->moe_state), stream, it.paired, mpc.w_va, mpc.out_va, it.va1);
++                } else {
++                    ok = agx_cdm_dispatch(stream, st->k_moe_wsum, it.gx, it.gy, it.gz,
++                                          it.push, it.push_bytes, AGX_BARRIER_NONE);
++                }
+                 break;
+ 
+             case ITEM_SSM_CONV:
+@@ -12557,6 +12608,14 @@
+                     } break;
+ 
+                     case GGML_OP_GLU: {
++                        if (it.paired) {
++                            if (!ctx->moe_state) {
++                                ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
++                                if (!ctx->moe_state) return GGML_STATUS_FAILED;
++                            }
++                            ok = agb::fuse_glu(static_cast<agx_moe_runner *>(ctx->moe_state), stream, node, it.paired, it.va0);
++                            break;
++                        }
+                         const auto * s0 = node->src[0];
+                         const auto * s1 = node->src[1];
+                         glu_push pc{};
+@@ -12572,6 +12631,19 @@
+                         pc.swapped = (uint32_t) ggml_get_op_params_i32(node, 1);
+                         std::memcpy(&pc.alpha, (const char *) node->op_params + 8,  sizeof(float));
+                         std::memcpy(&pc.limit, (const char *) node->op_params + 12, sizeof(float));
++                        if (agb::kernels && pc.glu_op == GGML_GLU_OP_SWIGLU && !pc.swapped && s1 &&
++                            s0->src[0] && s0->src[0]->type == GGML_TYPE_Q5_K &&
++                            s1->src[0] && s1->src[0]->type == GGML_TYPE_Q5_K &&
++                            ((agb::expert_groups(s0) && agb::expert_groups(s1)) ||
++                             (agb::projection_groups(s0) && agb::projection_groups(s1))) &&
++                            node->type == GGML_TYPE_F32 && s0->type == node->type && s1->type == node->type &&
++                            ggml_are_same_shape(node, s0) && ggml_are_same_shape(node, s1) &&
++                            pc.ne0 == 512 && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) &&
++                            ggml_is_contiguous(node)) {
++                            agb::Push args{pc.g_va, pc.u_va, pc.d_va, 0, pc.ne0, 0, 0, 0, 0};
++                            ok = agb::swiglu(ctx->compiler, stream, args, pc.n_rows);
++                            break;
++                        }
+                         ok = agx_cdm_dispatch(stream, st->k_glu, (pc.ne0 + 255u) / 256u, pc.n_rows, 1,
+                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
+                     } break;
+@@ -12597,6 +12669,15 @@
+                             }
+                         }
+                         if (!agx_gemm_init(ctx)) return GGML_STATUS_FAILED;
++
++                        if (auto groups = agb::projection_groups(node)) {
++                            if (!ctx->moe_state) {
++                                ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
++                                if (!ctx->moe_state) return GGML_STATUS_FAILED;
++                            }
++                            ok = agb::project(static_cast<agx_moe_runner *>(ctx->moe_state), stream, node, groups);
++                            break;
++                        }
+                         ok = agx_gemm_mul_mat(ctx, stream, node, AGX_BARRIER_NONE);
+                     } break;
+ 
+@@ -12605,6 +12686,10 @@
+                             ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
+                             if (!ctx->moe_state) return GGML_STATUS_FAILED;
+                         }
++                        if (it.paired) {
++                            ok = agb::pair(static_cast<agx_moe_runner *>(ctx->moe_state), stream, node, it.paired);
++                            break;
++                        }
+                         ok = agx_moe_dispatch_mul_mat_id(static_cast<agx_moe_runner *>(ctx->moe_state),
+                                                          stream, node, AGX_BARRIER_NONE);
+                     } break;
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/agx-moe.cpp patched-agx/agx-moe.cpp
+--- a/agx-moe.cpp	2026-12-31 16:48:57.000000000 -0500
++++ b/agx-moe.cpp	2026-12-31 20:21:31.073564438 -0500
 @@ -1,3 +1,4 @@
 +#include "dispatch.h"
  #include "agx-moe.h"
@@ -388,7 +618,7 @@
      if (r->meta_bo)   agx_bo_free(r->dev, r->meta_bo);
      if (r->hidden_bo) agx_bo_free(r->dev, r->hidden_bo);
      if (r->down_bo)   agx_bo_free(r->dev, r->down_bo);
-@@ -2839,6 +2844,29 @@
+@@ -2839,6 +2844,77 @@
  // Generic GGML_OP_MUL_MAT_ID Bridge (for agx-graph-exec.cpp / test-backend-ops)
  // ============================================================================
  
@@ -406,6 +636,54 @@
 +                  r->blood_codes, w2, y2);
 +}
 +
++bool agb::fuse_glu(agx_moe_runner *r, agx_cdm_stream *stream, const ggml_tensor *glu, const ggml_tensor *gate, uint64_t w_up_va) {
++    if (!r || !stream || !glu || !gate || !w_up_va) return false;
++    const auto *w = gate->src[0], *x = gate->src[1], *ids = gate->src[2];
++    if (!w || !x || !ids) return false;
++    const uint32_t m = uint32_t(ids->ne[1]);
++    Push p{agx_tensor_gpu_va(w), agx_tensor_gpu_va(x), agx_tensor_gpu_va(glu), agx_tensor_gpu_va(ids),
++           uint32_t(w->ne[1]), uint32_t(w->ne[2]), uint32_t(ids->ne[0]),
++           uint32_t(ids->nb[1] / 4), uint32_t(x->ne[1]), 0, w_up_va};
++    if (w->type == GGML_TYPE_Q4_K) {
++        if (auto groups = plan(44, uint32_t(w->ne[0]), uint32_t(w->ne[1]), m)) {
++            return launch(r->compiler, stream, AGX_BARRIER_NONE, p, 44, uint32_t(w->ne[0]), m, groups);
++        }
++        if (auto groups = plan(47, uint32_t(w->ne[0]), uint32_t(w->ne[1]), m)) {
++            if (!r->blood_codes) r->blood_codes = scratch(r->dev);
++            return record(r->compiler, stream, AGX_BARRIER_NONE, p, 47, uint32_t(w->ne[0]), m, groups, r->blood_codes);
++        }
++        return false;
++    }
++    if (w->type == GGML_TYPE_Q5_K) {
++        if (auto groups = plan(55, uint32_t(w->ne[0]), uint32_t(w->ne[1]), m)) {
++            if (!r->blood_codes) r->blood_codes = scratch(r->dev);
++            return record(r->compiler, stream, AGX_BARRIER_NONE, p, 55, uint32_t(w->ne[0]), m, groups, r->blood_codes);
++        }
++        if (auto groups = plan(49, uint32_t(w->ne[0]), uint32_t(w->ne[1]), m)) {
++            if (!r->blood_codes) r->blood_codes = scratch(r->dev);
++            return record(r->compiler, stream, AGX_BARRIER_NONE, p, 49, uint32_t(w->ne[0]), m, groups, r->blood_codes);
++        }
++        return false;
++    }
++    return false;
++}
++
++bool agb::fuse_down_wsum(agx_moe_runner *r, agx_cdm_stream *stream, const ggml_tensor *down, uint64_t topk_w_va, uint64_t out_va, uint64_t res_va) {
++    if (!r || !stream || !down || !topk_w_va || !out_va) return false;
++    const auto *w = down->src[0], *x = down->src[1], *ids = down->src[2];
++    if (!w || !x || !ids) return false;
++    const uint32_t m = uint32_t(ids->ne[1]);
++    const uint32_t bits = (w->type == GGML_TYPE_Q5_K) ? 65u : (w->type == GGML_TYPE_Q6_K) ? 66u : 0u;
++    if (!bits) return false;
++    const auto groups = plan(bits, uint32_t(w->ne[0]), uint32_t(w->ne[1]), m);
++    if (!groups) return false;
++    Push p{agx_tensor_gpu_va(w), agx_tensor_gpu_va(x), out_va, agx_tensor_gpu_va(ids),
++           uint32_t(w->ne[1]), uint32_t(w->ne[2]), uint32_t(ids->ne[0]),
++           uint32_t(ids->nb[1] / 4), uint32_t(x->ne[1]), m, topk_w_va, res_va};
++    if (!r->blood_codes) r->blood_codes = scratch(r->dev);
++    return record(r->compiler, stream, AGX_BARRIER_NONE, p, bits, uint32_t(w->ne[0]), m, groups, r->blood_codes);
++}
++
 +bool agb::project(agx_moe_runner *r, agx_cdm_stream *stream, const ggml_tensor *node, uint32_t groups) {
 +    const auto *w = node->src[0], *x = node->src[1];
 +    agb::Push args{agx_tensor_gpu_va(w), agx_tensor_gpu_va(x), agx_tensor_gpu_va(node),
@@ -418,7 +696,7 @@
  bool agx_moe_supports_mul_mat_id(const struct ggml_tensor * dst) {
      if (!dst || dst->op != GGML_OP_MUL_MAT_ID) {
          return false;
-@@ -2865,6 +2893,7 @@
+@@ -2865,6 +2941,7 @@
      if (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) {
          return false;
      }
@@ -426,20 +704,33 @@
      agx_weight_layout layout;
      if (!agx_gemm_infer_weight_layout(w, &layout)) {
          return false;
-@@ -2875,6 +2904,23 @@
-         return false;
-     }
+@@ -2877,6 +2954,38 @@
      return true;
-+}
-+
+ }
+ 
 +// Shared by the graph scheduler and the recorder. Only this route reads
 +// raw planar weights and writes all outputs without touching MoE scratch.
++uint32_t agb::grouped_q4_glu(const ggml_tensor *dst) {
++    if (!kernels || !dst || dst->op != GGML_OP_MUL_MAT_ID) return 0;
++    const auto *w = dst->src[0], *x = dst->src[1], *ids = dst->src[2];
++    if (!w || w->type != GGML_TYPE_Q4_K || !x || !ids || ids->ne[1] < 64 || ids->ne[1] > 8192 ||
++        w->ne[0] != 2048 || w->ne[1] != 512 || w->ne[2] != 256 || w->ne[3] != 1 ||
++        ids->ne[0] != 8 || ids->nb[1] < 32 || ids->nb[1] / 4 > UINT32_MAX / 8192 ||
++        x->ne[0] != 2048 || x->ne[1] != 1 || x->ne[2] != ids->ne[1] || x->ne[3] != 1 ||
++        dst->ne[0] != 512 || dst->ne[1] != 8 || dst->ne[2] != ids->ne[1] || dst->ne[3] != 1 ||
++        !agx_tensor_is_repacked(w) || agx_repack_slice_stride(w->type, 2048, 512) != 589824 ||
++        !agx_moe_supports_mul_mat_id(dst)) return 0;
++    agx_weight_layout layout;
++    if (!agx_gemm_infer_weight_layout(w, &layout) || layout != AGX_WEIGHT_Q4_K_PLANAR) return 0;
++    return plan(47, 2048, 512, uint32_t(ids->ne[1]));
++}
++
 +uint32_t agb::direct_q4(const ggml_tensor *dst) {
 +    if (!kernels || !dst || dst->op != GGML_OP_MUL_MAT_ID) return 0;
 +    const auto *w = dst->src[0], *x = dst->src[1], *ids = dst->src[2];
-+    if (!w || w->type != GGML_TYPE_Q4_K || !x || !ids || ids->ne[1] < 2 || ids->ne[1] > 4 ||
++    if (!w || w->type != GGML_TYPE_Q4_K || !x || !ids || ids->ne[1] < 1 || ids->ne[1] > 8 ||
 +        w->ne[0] != 2048 || w->ne[1] != 512 || w->ne[2] != 256 || w->ne[3] != 1 ||
-+        ids->ne[0] != 8 || ids->nb[1] < 32 || ids->nb[1] / 4 > UINT32_MAX / 4 ||
++        ids->ne[0] != 8 || ids->nb[1] < 32 || ids->nb[1] / 4 > UINT32_MAX / 8 ||
 +        x->ne[0] != 2048 || x->ne[1] != 1 || x->ne[2] != ids->ne[1] || x->ne[3] != 1 ||
 +        dst->ne[0] != 512 || dst->ne[1] != 8 || dst->ne[2] != ids->ne[1] || dst->ne[3] != 1 ||
 +        !agx_tensor_is_repacked(w) || agx_repack_slice_stride(w->type, 2048, 512) != 589824 ||
@@ -447,10 +738,12 @@
 +    agx_weight_layout layout;
 +    if (!agx_gemm_infer_weight_layout(w, &layout) || layout != AGX_WEIGHT_Q4_K_PLANAR) return 0;
 +    return plan(4, 2048, 512, ids->ne[1]);
- }
- 
++}
++
  bool agx_moe_dispatch_mul_mat_id(agx_moe_runner *           r,
-@@ -2888,6 +2934,16 @@
+                                  agx_cdm_stream *           stream,
+                                  const struct ggml_tensor * dst,
+@@ -2888,6 +2997,16 @@
      const ggml_tensor * x   = dst->src[1];
      const ggml_tensor * ids = dst->src[2];
  
@@ -467,11 +760,10 @@
      agx_weight_layout layout;
      if (!agx_gemm_infer_weight_layout(w, &layout)) {
          return false;
-@@ -2910,6 +2966,14 @@
-         (ggml_prec_get_src(dst, 1) == GGML_PREC_BF16) ||
+@@ -2911,6 +3030,14 @@
          (ggml_prec_get_src(dst, 1) == GGML_PREC_F32)  ||
          (ggml_prec_get_src(dst, 0) == GGML_PREC_F32);
-+
+ 
 +    if (auto groups = agb::direct_q4(dst)) {
 +        agb::Push p{agx_tensor_gpu_va(w), agx_tensor_gpu_va(x), agx_tensor_gpu_va(dst),
 +                    agx_tensor_gpu_va(ids), N, n_expert, top_k, uint32_t(ids->nb[1] / 4), 1};
@@ -479,234 +771,222 @@
 +                             ? AGX_BARRIER_STRONG_USC : post_barrier;
 +        return agb::launch(r->compiler, stream, barrier, p, 4, K, M, groups);
 +    }
- 
++
      // ------------------------------------------------------------------------
      // M = 1..8 Direct Roofline Fastpath (B=1 decode + M=2..8 DSpark verify!):
---- a/agx-gemm.cpp
-+++ b/agx-gemm.cpp
+     //   - ZERO bucketing, ZERO dst zero-fill, ZERO indirect grid, ZERO meta_bo barrier!
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/ggml-agx.cpp patched-agx/ggml-agx.cpp
+--- a/ggml-agx.cpp	2026-12-31 16:48:57.000000000 -0500
++++ b/ggml-agx.cpp	2026-12-31 20:21:31.074396340 -0500
 @@ -1,3 +1,4 @@
-+#include "dispatch.h"
- #include "agx-gemm.h"
++#include "bridge.h"
+ #include "ggml-agx.h"
+ #include "agx-common.h"
+ #include "agx-drm.h"
+@@ -297,7 +298,7 @@
+             // Drain any in-flight async GPU work before unbinding/freeing a device BO.
+             if (bctx->dev) {
+                 agx_pp_flush_deferred_writes(bctx->dev);
+-                agx_drm_sync_all(bctx->dev);
++                if (!bctx->bo->blood_owner) agx_drm_sync_all(bctx->dev);
+                 agx_pp_set_async_in_flight(0u);
+             }
+             agx_bo_free(bctx->dev, bctx->bo);
+@@ -510,6 +511,20 @@
  
- #include <algorithm>
-@@ -35,6 +36,7 @@
- static_assert(sizeof(agx_push_splitk_reduce) == 56, "agx_push_splitk_reduce size check");
+     const size_t alloc_size = std::max<size_t>(size, AGX_CACHE_LINE_BYTES);
  
- struct agx_gemm_state {
-+    agx_bo *               dense_pack       = nullptr;
-     std::unordered_map<std::string, const agx_kernel *> cache;
- 
-     // Wave 9 B_IS_F16 activation pre-conversion scratch (SLC-pinned <= 24 MiB, hazard-tracked!)
-@@ -84,6 +86,7 @@
-         st->splitk_bo = nullptr;
-         st->splitk_cap_bytes = 0;
++    if (agb::runtime) {
++        auto *bo = agb_alloc_tensor(drm, alloc_size, ctx->is_host ? 2 : ctx->is_repack ? 1 : 0);
++        if (!bo) return nullptr;
++        auto *bctx = new agx_buffer_ctx{};
++        bctx->dev = drm;
++        bctx->bo = bo;
++        bctx->gpu_va = bo->gpu_va;
++        bctx->cpu_ptr = bo->cpu_ptr;
++        bctx->size = bo->size;
++        bctx->policy = bo->policy;
++        bctx->is_repacked = ctx->is_repack;
++        return ggml_backend_buffer_init(buft, g_agx_buf_iface, bctx, size);
++    }
++
+     // Pillar 4: Partition BO/VM cache policy between 48 MB SLC-pinned hot working sets
+     // and cold streaming weight/KV allocations.
+     uint32_t bo_flags = 0;
+@@ -1130,7 +1145,7 @@
+     // Same-device submits share a single FIFO hardware queue with automatic CDM barriers
+     // in agx_drm_submit_cdm; only synchronize on host if waiting across different devices.
+     if (pt != 0 && drm && (!ctx || ctx->drm != drm)) {
+-        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
++        agb_finish_before_reuse(drm, pt);
      }
-+    if (st->dense_pack && ctx->drm) agx_bo_free(ctx->drm, st->dense_pack);
-     delete st;
-     ctx->gemm_state = nullptr;
  }
-@@ -94,6 +97,19 @@
+ 
+@@ -1352,7 +1367,7 @@
+     agx_drm_device * drm = ev->drm.load(std::memory_order_relaxed);
+     if (pt != 0 && drm) {
+         agx_pp_flush_deferred_writes(drm);
+-        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
++        agb_finish_before_reuse(drm, pt);
+         agx_pp_set_async_in_flight(0u);
      }
-     if (st->x_f16_bo && req_bytes <= st->x_f16_cap_bytes) {
-         return true;
+ }
+@@ -1524,6 +1539,29 @@
+     return g_agx_dev0;
+ }
+ 
++// For the single-client lifecycle test only, after all ggml users are gone.
++extern "C" uint64_t agb_test_resident(bool shutdown) {
++    auto *st = g_agx_dev0;
++    if (!st || !st->drm) return UINT64_MAX;
++    if (shutdown) {
++        agx_pp_flush_deferred_writes(st->drm);
++        agx_drm_sync_all(st->drm);
++        if (st->aux_stream) agx_cdm_stream_destroy(st->aux_stream);
++        st->aux_stream = nullptr;
++        agx_bo_free(st->drm, st->aux_scratch_bo);
++        st->aux_scratch_bo = nullptr;
++        agx_compiler_destroy(st->compiler);
++        st->compiler = nullptr;
 +    }
-+    // A barrier or a timeline drain cannot retire a VA referenced by a
-+    // dispatch that is still being recorded. Keep one mapping per context.
-+    static const bool fixed_control = agb::enabled("GGML_AGX_FIXED_GEMM");
-+    if (agb::runtime || fixed_control) {
-+        if (st->x_f16_bo) return false;
-+        auto *bo = agb::runtime ? agb_alloc_tensor(ctx->drm, req_bytes, 4)
-+                                : agx_bo_alloc(ctx->drm, 24u * 1024u * 1024u, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK,
-+                                               "gemm-x-f16-slc");
-+        if (!bo) return false;
-+        st->x_f16_bo = bo;
-+        st->x_f16_cap_bytes = bo->size;
-+        return req_bytes <= bo->size;
-     }
-     if (st->x_f16_bo) {
-         agx_bo_free(ctx->drm, st->x_f16_bo);
-@@ -151,6 +167,17 @@
-     }
-     if (st->splitk_bo && req_bytes <= st->splitk_cap_bytes) {
-         return true;
++    agx_drm_memory_stats mem{};
++    agx_drm_get_memory_stats(st->drm, &mem);
++    if (shutdown && !mem.total_allocated_bytes) {
++        agx_drm_close(st->drm);
++        st->drm = nullptr;
 +    }
-+    static const bool fixed_control = agb::enabled("GGML_AGX_FIXED_GEMM");
-+    if (agb::runtime || fixed_control) {
-+        if (st->splitk_bo) return false;
-+        auto *bo = agb::runtime ? agb_alloc_tensor(ctx->drm, req_bytes, 5)
-+                                : agx_bo_alloc(ctx->drm, 16u * 1024u * 1024u, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK,
-+                                               "gemm-splitk-slc");
-+        if (!bo) return false;
-+        st->splitk_bo = bo;
-+        st->splitk_cap_bytes = bo->size;
-+        return req_bytes <= bo->size;
-     }
-     if (st->splitk_bo) {
-         agx_bo_free(ctx->drm, st->splitk_bo);
-@@ -687,6 +714,22 @@
-     const uint32_t batch_z  = std::max(1u, desc.batch_count);
-     const uint32_t x_stride = desc.x_stride_elems ? desc.x_stride_elems : desc.K;
-     const uint32_t y_stride = desc.y_stride_elems ? desc.y_stride_elems : desc.N;
++    return mem.total_allocated_bytes;
++}
 +
-+    if (agb::kernels && desc.layout == AGX_WEIGHT_Q4_K_PLANAR &&
-+        desc.M == 1 && batch_z == 1 && desc.epilogue == AGX_GEMM_EPILOGUE_NONE &&
-+        !desc.prec_f32 && !desc.force_mma && !desc.force_vecmat &&
-+        !(desc.w_va & 127) && !(desc.x_va & 15) && !(desc.y_va & 3)) {
-+        agb::Push p{desc.w_va, desc.x_va, desc.y_va, 0, desc.N, 1, 1, 1, 1};
-+        if (auto groups = agb::plan(14, desc.K, desc.N, 1)) {
-+            auto &tmp = get_gemm_state(ctx)->dense_pack;
-+            if (!tmp) tmp = agb::runtime ? agb_alloc_tensor(ctx->drm, 65536, 3)
-+                                         : agx_bo_alloc(ctx->drm, 65536, AGX_BO_SLC_PIN, "dense_pack");
-+            if (tmp) return agb::record(ctx->compiler, stream, desc.post_barrier, p, 14, desc.K, 1, groups, tmp);
-+        }
-+        if (auto groups = agb::plan(4, desc.K, desc.N, 1)) {
-+            return agb::launch(ctx->compiler, stream, desc.post_barrier, p, 4, desc.K, 1, groups);
-+        }
-+    }
- 
-     agx_gemm_push_args pc{};
-     pc.w_va          = desc.w_va;
---- a/agx-graph-exec.cpp
-+++ b/agx-graph-exec.cpp
-@@ -1,3 +1,4 @@
-+#include "dispatch.h"
- #include "agx-graph-exec.h"
- #include "agx-inkling2.h"
- #include "agx-gemm.h"
-@@ -278,6 +279,7 @@
- };
- 
- struct agx_exec_item {
-+    const ggml_tensor *paired = nullptr;
-     agx_exec_kind        kind               = ITEM_GENERIC_NODE;
-     struct ggml_tensor * node               = nullptr;
-     uint32_t             gx = 1, gy = 1, gz = 1;
-@@ -473,7 +475,7 @@
-         if (sl.state == AgxSlotState::InFlight && sl.fence_point != 0u) {
-             const uint64_t wait_pt = sl.fence_point;
-             if (drm) {
--                agx_drm_wait_timeline(drm, wait_pt, UINT64_MAX);
-+                agb_finish_before_reuse(drm, wait_pt);
-             }
-             for (size_t i = 0u; i < N; ++i) {
-                 if (slots_[i].state == AgxSlotState::InFlight && slots_[i].fence_point <= wait_pt) {
-@@ -495,7 +497,7 @@
-             }
-         }
-         if (max_pt != 0u && drm) {
--            agx_drm_wait_timeline(drm, max_pt, UINT64_MAX);
-+            agb_finish_before_reuse(drm, max_pt);
-         }
-         for (size_t i = 0u; i < N; ++i) {
-             if (slots_[i].state == AgxSlotState::InFlight) {
-@@ -1263,6 +1265,7 @@
-                 ggml_is_contiguous(s1) && (s1->ne[0] == 64 || s1->ne[0] == 128)) {
-                 return true;
-             }
-+            if (agb::projection_groups(op)) return true;
-             return agx_gemm_supports_mul_mat(op);
- 
-         case GGML_OP_MUL_MAT_ID:
-@@ -4694,7 +4697,7 @@
-                     // Wave 4 (W4-1): Fuse trailing grouped RMSNorm+MUL (`build_hc_mix`) directly into DSV4_HC_POST!
-                     //   Computes BOTH res_hc = DSV4_HC_POST(...) and xn = RMSNorm(res_hc) * w_norm in 1 pass (80x/tok)!
-                     bool did_hcpn = false;
--                    if (anc >= 0 && (w4_mask & 1u) != 0u &&
-+                    if (anc >= 0 && (w4_mask & 1u) != 0u && agb::hc(1, post_n->ne[2]) &&
-                         post_n->ne[1] == 4 && post_n->ne[3] == 1 && (x->ne[0] & 3) == 0 &&
-                         x->nb[0] == sizeof(float) && r->nb[0] == sizeof(float) && post_n->nb[0] == sizeof(float) &&
-                         (x->nb[1] & 15u) == 0 && (r->nb[1] & 15u) == 0 && (r->nb[2] & 15u) == 0 &&
-@@ -5147,7 +5150,7 @@
-         //   MUL_MAT(w_up, lo) -> DSV4_HC_PRE_GATED(xn, gate, 0.25)
-         //   Fused via Track A `AGX_GEMM_EPILOGUE_DSV4_HC_PRE` (80x/tok, eliminates gate DRAM!)
-         // --------------------------------------------------------------------
--        if (!no_fusion && (w4_mask & 4u) != 0u && node->op == GGML_OP_MUL_MAT &&
-+        if (!no_fusion && (w4_mask & 4u) != 0u && node->op == GGML_OP_MUL_MAT && agb::hc(4, node->ne[1]) &&
-             node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
-             ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
-             node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
-@@ -10652,6 +10655,14 @@
-             it.node               = node;
-             it.nodes_covered      = 1u;
-             it.uses_moe_scratch   = (node->op == GGML_OP_MUL_MAT_ID);
-+            // Keep all three read ranges and the result in the wave scheduler.
-+            // These direct kernels never access the implicit bucket/sort workspace.
-+            if (it.uses_moe_scratch && agb::q4_overlap && raw_vas[e].nr == 3 &&
-+                node->src[0] && node->src[0]->type == GGML_TYPE_Q4_K && node->src[2] &&
-+                ((node->src[2]->ne[1] == 1 && AGX_MOE_DIRECT_MAX_M >= 1) || agb::direct_q4(node))) {
-+                it.uses_moe_scratch = false;
-+                if (agb::trace) ++agb::stats.direct;
-+            }
-             it.uses_attn_scratch  = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
-                                     agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
-             it.uses_alias_scratch = is_topk_par;
-@@ -10662,6 +10673,9 @@
-             anchors[e] = { idx, 1u };
-         }
-     }
-+
-+    #include "shared-gate.inc"
-+    #include "pair.inc"
- 
-     // Compact items in original anchor program order (with Wave-0 mask bounds pre-items first)
-     st->ordered_items.clear();
-@@ -10673,6 +10687,12 @@
-         const auto & sl = anchors[e];
-         for (uint32_t k = 0; k < sl.cnt; ++k) {
-             st->ordered_items.push_back(st->items[sl.beg + k]);
-+            if (agb::kernels && pair_enabled && st->ordered_items.back().uses_moe_scratch) {
-+                pair_projections(st->ordered_items);
-+            }
-+            if (join_enabled && (w4_mask & 16u) && st->ordered_items.back().kind == ITEM_SHEXP_DOWN_GATED) {
-+                join_shared_gate(st->ordered_items);
-+            }
-         }
-     }
-     const size_t n_items = st->ordered_items.size();
-@@ -12568,6 +12588,19 @@
-                         pc.swapped = (uint32_t) ggml_get_op_params_i32(node, 1);
-                         std::memcpy(&pc.alpha, (const char *) node->op_params + 8,  sizeof(float));
-                         std::memcpy(&pc.limit, (const char *) node->op_params + 12, sizeof(float));
-+                        if (agb::kernels && pc.glu_op == GGML_GLU_OP_SWIGLU && !pc.swapped && s1 &&
-+                            s0->src[0] && s0->src[0]->type == GGML_TYPE_Q5_K &&
-+                            s1->src[0] && s1->src[0]->type == GGML_TYPE_Q5_K &&
-+                            ((agb::expert_groups(s0) && agb::expert_groups(s1)) ||
-+                             (agb::projection_groups(s0) && agb::projection_groups(s1))) &&
-+                            node->type == GGML_TYPE_F32 && s0->type == node->type && s1->type == node->type &&
-+                            ggml_are_same_shape(node, s0) && ggml_are_same_shape(node, s1) &&
-+                            pc.ne0 == 512 && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) &&
-+                            ggml_is_contiguous(node)) {
-+                            agb::Push args{pc.g_va, pc.u_va, pc.d_va, 0, pc.ne0, 0, 0, 0, 0};
-+                            ok = agb::swiglu(ctx->compiler, stream, args, pc.n_rows);
-+                            break;
-+                        }
-                         ok = agx_cdm_dispatch(stream, st->k_glu, (pc.ne0 + 255u) / 256u, pc.n_rows, 1,
-                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
-                     } break;
-@@ -12593,6 +12626,15 @@
-                             }
-                         }
-                         if (!agx_gemm_init(ctx)) return GGML_STATUS_FAILED;
-+
-+                        if (auto groups = agb::projection_groups(node)) {
-+                            if (!ctx->moe_state) {
-+                                ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
-+                                if (!ctx->moe_state) return GGML_STATUS_FAILED;
-+                            }
-+                            ok = agb::project(static_cast<agx_moe_runner *>(ctx->moe_state), stream, node, groups);
-+                            break;
-+                        }
-                         ok = agx_gemm_mul_mat(ctx, stream, node, AGX_BARRIER_NONE);
-                     } break;
- 
-@@ -12600,6 +12642,10 @@
-                         if (!ctx->moe_state) {
-                             ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
-                             if (!ctx->moe_state) return GGML_STATUS_FAILED;
-+                        }
-+                        if (it.paired) {
-+                            ok = agb::pair(static_cast<agx_moe_runner *>(ctx->moe_state), stream, node, it.paired);
-+                            break;
-                         }
-                         ok = agx_moe_dispatch_mul_mat_id(static_cast<agx_moe_runner *>(ctx->moe_state),
-                                                          stream, node, AGX_BARRIER_NONE);
+ #ifdef GGML_BACKEND_DL
+ static int agx_backend_score() {
+     if (std::getenv("GGML_DISABLE_AGX") != nullptr) {
+diff -ruN '--exclude=.git' base/ggml/src/ggml-agx/kernels/mxfp8_q8_vecmat.comp patched-agx/kernels/mxfp8_q8_vecmat.comp
+--- a/kernels/mxfp8_q8_vecmat.comp	2026-12-31 16:48:57.000000000 -0500
++++ b/kernels/mxfp8_q8_vecmat.comp	2026-12-31 20:21:31.075666555 -0500
+@@ -282,7 +282,12 @@
+         const f16vec4 wb0 = agx_q8_u32_magic_norm_to_f16vec4(qv1.x);
+         const f16vec4 wb1 = agx_q8_u32_magic_norm_to_f16vec4(qv1.y);
+         const uint    s0  = lane16;
+-        [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++        [[unroll]]
++#else
++        [[dont_unroll]]
++#endif
++        for (uint m = 0u; m < uint(BATCH_M); ++m) {
+             const uint  mb0 = sh_base + (m << 5u) + s0;
+             const uvec4 p0  = sh_x_u4[mb0];
+             f16vec2 ta = wa0.xy * unpackFloat2x16(p0.x);
+@@ -305,7 +310,12 @@
+         const f16vec4 wb2 = agx_q8_u32_magic_norm_to_f16vec4(qv1.z);
+         const f16vec4 wb3 = agx_q8_u32_magic_norm_to_f16vec4(qv1.w);
+         const uint    s1  = 16u | (lane16 ^ 4u);
+-        [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++        [[unroll]]
++#else
++        [[dont_unroll]]
++#endif
++        for (uint m = 0u; m < uint(BATCH_M); ++m) {
+             const uint  mb0 = sh_base + (m << 5u) + s1;
+             const uvec4 p1  = sh_x_u4[mb0];
+             f16vec2 ta = wa2.xy * unpackFloat2x16(p1.x);
+@@ -562,7 +572,12 @@
+                     acc0[0] = fma(float(dpa.x + dpa.y), d0_s, acc0[0]);
+                     acc1[0] = fma(float(dpb.x + dpb.y), d1_s, acc1[0]);
+ #else
+-                    [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                    [[unroll]]
++#else
++                    [[dont_unroll]]
++#endif
++                    for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                         const uint    xo = m * x_stride4 + col4;
+                         const f16vec4 x0 = f16vec4(x_buf4.v[xo + 0u]);
+                         const f16vec4 x1 = f16vec4(x_buf4.v[xo + 1u]);
+@@ -590,7 +605,12 @@
+                     acc0[0] = fma(float(dpa.x + dpa.y), d0_s, acc0[0]);
+                     acc1[0] = fma(float(dpb.x + dpb.y), d1_s, acc1[0]);
+ #else
+-                    [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                    [[unroll]]
++#else
++                    [[dont_unroll]]
++#endif
++                    for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                         const uint    xo = m * x_stride4 + col4;
+                         const f16vec4 x2 = f16vec4(x_buf4.v[xo + 2u]);
+                         const f16vec4 x3 = f16vec4(x_buf4.v[xo + 3u]);
+@@ -685,7 +705,12 @@
+                     acc1[0] += dot(agx_bf16_uvec2_to_vec4(pk1.x, pk1.y), x0)
+                              + dot(agx_bf16_uvec2_to_vec4(pk1.z, pk1.w), x1);
+ #else
+-                    [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                    [[unroll]]
++#else
++                    [[dont_unroll]]
++#endif
++                    for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                         const uint mb = m * x_stride4 + c0;
+                         const vec4 x0 = x_buf4.v[mb + 0u];
+                         const vec4 x1 = x_buf4.v[mb + 1u];
+@@ -708,7 +733,12 @@
+                     acc1[0] += dot(agx_bf16_uvec2_to_vec4(pk3.x, pk3.y), x2)
+                              + dot(agx_bf16_uvec2_to_vec4(pk3.z, pk3.w), x3);
+ #else
+-                    [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                    [[unroll]]
++#else
++                    [[dont_unroll]]
++#endif
++                    for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                         const uint mb = m * x_stride4 + c1;
+                         const vec4 x2 = x_buf4.v[mb + 0u];
+                         const vec4 x3 = x_buf4.v[mb + 1u];
+@@ -1134,7 +1164,12 @@
+                 const f16vec4 wa1 = agx_q8_u32_magic_norm_to_f16vec4(qv0.y);
+                 const f16vec4 wb0 = agx_q8_u32_magic_norm_to_f16vec4(qv1.x);
+                 const f16vec4 wb1 = agx_q8_u32_magic_norm_to_f16vec4(qv1.y);
+-                [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                [[unroll]]
++#else
++                [[dont_unroll]]
++#endif
++                for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                     const uint    xo = min(m, m_last) * x_stride4 + col4;
+                     const f16vec4 x0 = f16vec4(x_buf4.v[xo + 0u]);
+                     const f16vec4 x1 = f16vec4(x_buf4.v[xo + 1u]);
+@@ -1151,7 +1186,12 @@
+                 const f16vec4 wa3 = agx_q8_u32_magic_norm_to_f16vec4(qv0.w);
+                 const f16vec4 wb2 = agx_q8_u32_magic_norm_to_f16vec4(qv1.z);
+                 const f16vec4 wb3 = agx_q8_u32_magic_norm_to_f16vec4(qv1.w);
+-                [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++                [[unroll]]
++#else
++                [[dont_unroll]]
++#endif
++                for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                     const uint    xo = min(m, m_last) * x_stride4 + col4;
+                     const f16vec4 x2 = f16vec4(x_buf4.v[xo + 2u]);
+                     const f16vec4 x3 = f16vec4(x_buf4.v[xo + 3u]);
+@@ -1231,7 +1271,12 @@
+             acc1[0] += dot(agx_bf16_uvec2_to_vec4(pk1.x, pk1.y), x0)
+                      + dot(agx_bf16_uvec2_to_vec4(pk1.z, pk1.w), x1);
+ #else
+-            [[dont_unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
++#if BATCH_M <= 4
++            [[unroll]]
++#else
++            [[dont_unroll]]
++#endif
++            for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                 const uint mb = min(m, m_last) * x_stride4 + c0;
+                 const vec4 x0 = x_buf4.v[mb + 0u];
+                 const vec4 x1 = x_buf4.v[mb + 1u];

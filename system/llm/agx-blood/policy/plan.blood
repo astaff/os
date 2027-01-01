@@ -5,19 +5,22 @@ pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
     if mesa != 26 && mesa != 27 { return 0 }
     if m == 0 || m > 8192 { return 0 }
     // Q5_K or Q6_K direct products with precalculated activation sums.
-    if mesa == 27 && m <= 4 {
-        if bits == 25 && k == 2048 && n == 512 { return 2 }
+    if mesa == 27 && m <= 8 {
+        if (bits == 25 || bits == 55) && k == 2048 && n == 512 { return 2 }
         if (bits == 25 || bits == 26) && k == 512 && n == 2048 { return 4 }
+        if (bits == 65 || bits == 66) && m == 1 && k == 512 && n == 2048 { return 8 }
     }
     // ID 14 is planar Q4_K with a separately prepared half-vector.
     if bits == 14 && m == 1 && mesa == 26 {
         if k == 6656 && n == 19968 { return 1 }
         if k == 19968 && n == 6656 { return 4 }
     }
-    if bits == 4 && k == 2048 && n == 512 && m >= 2 && m <= 4 { return 1 }
+    if (bits == 4 || bits == 44) && k == 2048 && n == 512 && m >= 1 && m <= 8 {
+        return if m == 1 { 8 } else if m <= 3 { 4 } else { 2 }
+    }
     // Prefill only. Direct decoding and short MTP verification need no sort.
     if m >= 64 && mesa == 27 {
-        if bits == 45 && k == 2048 && n == 512 { return 2 }
+        if (bits == 45 || bits == 47 || bits == 49) && k == 2048 && n == 512 { return 2 }
         if (bits == 45 || bits == 46) && k == 512 && n == 2048 { return 2 }
     }
     // Aurora 27 wins a hot single-matrix benchmark but regresses full
@@ -31,7 +34,7 @@ pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
         if k == 6656 && n == 256 { return 4 }
     }
     if bits == 5 && k == 2048 && n == 512 {
-        if mesa == 27 && m <= 4 { return 2 }
+        if mesa == 27 && m <= 8 { return 2 }
         return 4
     }
     if (bits == 5 || bits == 6) && k == 512 && n == 2048 { return 4 }
@@ -46,10 +49,11 @@ pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
 }
 
 test "skip prefill for dense and accept it for mixed experts" {
-    assert plan(26, 4, 2048, 512, 1) == 0
-    assert plan(26, 4, 2048, 512, 2) == 1
-    assert plan(27, 4, 2048, 512, 4) == 1
-    assert plan(26, 4, 2048, 512, 5) == 0
+    assert plan(26, 4, 2048, 512, 1) == 8
+    assert plan(26, 4, 2048, 512, 2) == 4
+    assert plan(27, 4, 2048, 512, 4) == 2
+    assert plan(26, 4, 2048, 512, 5) == 2
+    assert plan(26, 4, 2048, 512, 9) == 0
     assert plan(26, 4, 6656, 19968, 1) != 0
     assert plan(26, 4, 6656, 19968, 512) == 0
     assert plan(26, 5, 2048, 512, 512) != 0
@@ -88,17 +92,18 @@ test "gate driver and shape combinations" {
 @export("agb_hc")
 pub fn hc(mesa: u32, tokens: u32) -> u32 {
     if mesa != 26 && mesa != 27 { return 0 }
-    if tokens == 0 || tokens > 4 { return 0 }
-    if tokens == 1 { return 1 }
+    if tokens == 0 { return 0 }
     5
 }
 
 test "hyper-connection fusion depends on batch size" {
     assert hc(26, 0) == 0
-    assert hc(27, 1) == 1
+    assert hc(27, 1) == 5
     assert hc(27, 2) == 5
     assert hc(26, 4) == 5
-    assert hc(26, 5) == 0
+    assert hc(26, 8) == 5
+    assert hc(26, 9) == 5
+    assert hc(27, 2048) == 5
     assert hc(28, 2) == 0
 }
 
@@ -108,27 +113,31 @@ test "hyper-connection fusion depends on batch size" {
 @export("agb_rows")
 pub fn rows(mesa: u32, bits: u32, k: u32, groups: u32) -> u32 {
     if (mesa != 26 && mesa != 27) || groups == 0 || groups > 16 { return 0 }
-    if bits == 25 || bits == 26 {
-        if mesa != 27 || (k != 512 && (k != 2048 || bits != 25)) { return 0 }
+    if bits == 25 || bits == 26 || bits == 55 {
+        if mesa != 27 || (k != 512 && (k != 2048 || (bits != 25 && bits != 55))) { return 0 }
         return groups * 4
     }
-    if bits == 4 && k == 2048 { return 2 * groups }
+    if bits == 65 || bits == 66 {
+        if mesa != 27 || k != 512 || groups != 8 { return 0 }
+        return 4
+    }
+    if (bits == 4 || bits == 44) && k == 2048 { return 32 }
     if bits == 4 || bits == 14 { return 32 }
-    if bits == 45 || bits == 46 { return 8 * groups }
+    if bits == 45 || bits == 46 || bits == 47 || bits == 49 { return 16 * groups }
     if bits == 5 || bits == 6 { return groups * (32 / row_lanes(mesa, bits, k)) }
     0
 }
 
 test "rows written by one workgroup" {
-    assert rows(26, 4, 2048, 1) == 2
-    assert rows(27, 4, 2048, 4) == 8
+    assert rows(26, 4, 2048, 1) == 32
+    assert rows(27, 4, 2048, 4) == 32
     assert rows(26, 4, 6656, 4) == 32
     assert rows(26, 14, 19968, 4) == 32
     assert rows(26, 6, 512, 4) == 4
     assert rows(27, 5, 2048, 2) == 8
     assert rows(27, 6, 512, 4) == 16
-    assert rows(27, 45, 2048, 2) == 16
-    assert rows(27, 46, 512, 4) == 32
+    assert rows(27, 45, 2048, 2) == 32
+    assert rows(27, 46, 512, 4) == 64
     assert rows(28, 5, 512, 4) == 0
     assert rows(27, 5, 2048, 0) == 0
     assert rows(27, 4, 2048, 17) == 0
@@ -157,7 +166,10 @@ test "only narrow the measured direct shapes" {
 
 test "reuse short activation sums only within the reserved range" {
     assert plan(27, 25, 2048, 512, 4) != 0
-    assert plan(27, 25, 2048, 512, 5) == 0
+    assert plan(27, 25, 2048, 512, 8) != 0
+    assert plan(27, 25, 2048, 512, 9) == 0
+    assert plan(27, 55, 2048, 512, 4) == 2
+    assert plan(27, 44, 2048, 512, 1) == 8
     assert plan(27, 25, 2048, 8192, 1) == 0
     assert plan(26, 25, 2048, 512, 2) == 0
     assert plan(27, 26, 512, 2048, 2) != 0

@@ -21,7 +21,7 @@ static std::atomic<bool> pause_unbind{}, inside_unbind{};
 extern "C" uint64_t agb_os_alloc(uint64_t dev, uint64_t bytes, uint32_t flags, uint32_t kind) {
     assert(dev == 10);
     assert((bytes == 65536 && flags == 49 && kind == 1) ||
-           (bytes == 24 * 1024 * 1024 && flags == 33 && kind == 4) ||
+           (bytes == 36 * 1024 * 1024 && flags == 33 && kind == 4) ||
            (bytes == 16 * 1024 * 1024 && flags == 33 && kind == 5));
     if (pause_alloc) {
         inside_alloc = true;
@@ -75,43 +75,56 @@ extern "C" void agb_os_relax(uint32_t kind) {
     if (!clock_stopped) clock_us += 100;
 }
 
-// Inject failure at any boundary of a three-chunk recording.
+// Inject failure at any boundary of a multi-chunk recording.
+// Non-dense paths elide the leading reuse barrier on the first chunk (wave
+// scheduling already inserts a strong USC barrier before a routed op).
 static int emitted, fail_at;
 static int emit(uint64_t encoder, unsigned phase, unsigned first = 0, unsigned count = 0) {
     if (encoder == 26 || encoder == 27) {
-        // Reuse barrier, routes, quantization, visibility barrier, dot.
+        // First chunk: route, pack, barrier, dot (4). Later chunks: barrier, route, pack, barrier, dot (5).
         const unsigned sequence[] = {0, 5, 1, 2, 3};
-        assert(sequence[emitted % 5] == phase);
-        const unsigned chunk = encoder == 26 ? 512 : 1024;
-        const unsigned index = emitted / 5;
-        const unsigned tokens = index == 2 ? 1 : chunk;
+        const unsigned pos = unsigned(emitted + 1);
+        assert(sequence[pos % 5] == phase);
+        const unsigned chunk = 2048;
+        const unsigned index = pos / 5;
+        const unsigned tokens = index == 2u ? 1u : chunk;
+        const unsigned blocks_per_tok = encoder == 26 ? 16u : 8u;
         if (phase == 5 || phase == 1 || phase == 3) {
             assert(first == index * chunk);
-            assert(count == (phase == 1 ? tokens * (8192 / chunk) : tokens));
+            assert(count == (phase == 1 ? tokens * blocks_per_tok : tokens));
         }
         return ++emitted == fail_at ? -EIO : 0;
     }
     if (encoder == 25) {
-        assert(emitted % 5 == int(phase));
-        assert(first == (phase == 1 || phase == 3 || phase == 4 ? unsigned(emitted / 5) : 0u));
+        const unsigned pos = unsigned(emitted + 1);
+        assert(pos % 5 == phase);
+        assert(first == (phase == 1 || phase == 3 || phase == 4 ? pos / 5 : 0u));
         assert(count == (phase == 1 ? 8u : phase >= 3 ? 1u : 0u));
         return ++emitted == fail_at ? -EIO : 0;
     }
-    assert((encoder == 23 || encoder == 24) && emitted % 4 == int(phase));
     if (encoder == 24) {
+        assert(emitted % 4 == int(phase));
         assert(!first && count == (phase == 1 ? 624u : phase == 3 ? 1u : 0u));
-    } else if (phase & 1) {
-        const auto index = unsigned(emitted / 4);
-        assert(first == index * 512);
-        assert(count == (index == 2 ? 1 : 512) * (phase == 1 ? 16 : 1));
+    } else {
+        assert(encoder == 23);
+        const unsigned pos = unsigned(emitted + 1);
+        assert(pos % 4 == phase);
+        if (phase & 1) {
+            const auto index = pos / 4;
+            assert(first == index * 2048u);
+            assert(count == (index == 2 ? 1u : 2048u) * (phase == 1 ? 16u : 1u));
+        }
     }
     return ++emitted == fail_at ? -EIO : 0;
 }
 extern "C" int32_t agb_emit_barrier(uint64_t encoder) {
-    return emit(encoder, emitted % (encoder >= 25 ? 5 : 4) == 0 ? 0 : 2);
+    if (encoder == 24) return emit(encoder, emitted % 4 == 0 ? 0 : 2);
+    const unsigned stride = encoder >= 25 ? 5u : 4u;
+    const unsigned pos = unsigned(emitted + 1);
+    return emit(encoder, pos % stride == 0 ? 0 : 2);
 }
 extern "C" int32_t agb_emit_route(uint64_t encoder, uint32_t first, uint32_t count, uint64_t offset) {
-    assert(offset == 2129920 && offset + 4ull * (9 * count + 257) <= 2167812);
+    assert(count <= 2048 && offset == 8519680 && offset + 4ull * (8 * count + 1 + ((count * 8 + 15) / 16) + 256) <= 8590340);
     return emit(encoder, 5, first, count);
 }
 extern "C" int32_t agb_emit_pack(uint64_t encoder, uint32_t first, uint32_t blocks) {
@@ -189,16 +202,16 @@ static void check_history() {
 
 int main() {
     auto cap = agb_scratch_bytes();
-    assert(cap == 2129920);
+    assert(cap == 8519680);
     assert(agb_record(23, 1, 512, 8, 1) == -ENOSPC);
     assert(agb_record(23, cap, 513, 8, 1) == -EINVAL);
     assert(agb_record(23, cap, 512, 8, 8193) == -EINVAL);
     assert(!emitted);
-    for (fail_at = 1; fail_at <= 13; ++fail_at) {
+    for (fail_at = 1; fail_at <= 12; ++fail_at) {
         emitted = 0;
-        auto rc = agb_record(23, cap, 512, 8, 1025);
-        if (fail_at < 13) assert(rc == -EIO && emitted == fail_at);
-        else assert(rc == 1 && emitted == 12);
+        auto rc = agb_record(23, cap, 512, 8, 4097);
+        if (fail_at < 12) assert(rc == -EIO && emitted == fail_at);
+        else assert(rc == 1 && emitted == 11);
     }
     emitted = 0;
     assert(agb_record(24, 624 * 68 - 1, 19968, 1, 1) == -ENOSPC);
@@ -213,29 +226,29 @@ int main() {
     }
     emitted = 0;
     assert(agb_record_pair(25, cap, 0) == -EINVAL);
-    assert(agb_record_pair(25, cap, 5) == -EINVAL);
+    assert(agb_record_pair(25, cap, 9) == -EINVAL);
     assert(agb_record_pair(25, 8 * 260 - 1, 2) == -ENOSPC);
     assert(!emitted);
-    for (fail_at = 1; fail_at <= 11; ++fail_at) {
+    for (fail_at = 1; fail_at <= 10; ++fail_at) {
         emitted = 0;
         auto rc = agb_record_pair(25, 8 * 260, 2);
-        if (fail_at < 11) assert(rc == -EIO && emitted == fail_at);
-        else assert(rc == 1 && emitted == 10);
+        if (fail_at < 10) assert(rc == -EIO && emitted == fail_at);
+        else assert(rc == 1 && emitted == 9);
     }
     emitted = 0;
     const auto grouped = agb_grouped_bytes();
-    assert(grouped == cap + 37892);
+    assert(grouped == cap + 70660);
     assert(agb_record_grouped(26, grouped - 1, 512, 8, 256) == -ENOSPC);
     assert(agb_record_grouped(26, grouped, 512, 1, 256) == -EINVAL);
     assert(agb_record_grouped(26, grouped, 2048, 8, 256) == -EINVAL);
     assert(!emitted);
     for (auto enc : {26u, 27u}) {
-        for (fail_at = 1; fail_at <= 16; ++fail_at) {
+        for (fail_at = 1; fail_at <= 15; ++fail_at) {
             emitted = 0;
-            int rc = enc == 26 ? agb_record_grouped(enc, grouped, 512, 8, 1025)
-                               : agb_record_grouped(enc, grouped, 2048, 1, 2049);
-            if (fail_at <= 15) assert(rc == -EIO && emitted == fail_at);
-            else assert(rc == 1 && emitted == 15);
+            int rc = enc == 26 ? agb_record_grouped(enc, grouped, 512, 8, 4097)
+                               : agb_record_grouped(enc, grouped, 2048, 1, 4097);
+            if (fail_at <= 14) assert(rc == -EIO && emitted == fail_at);
+            else assert(rc == 1 && emitted == 14);
         }
     }
     puts("PASS bounded scratch, producer/barrier/read ordering and 56 injected recording failures");
@@ -374,7 +387,7 @@ int main() {
     assert(agb_close(cold, 10) == 1);
     auto gemm = agb_open(10, 13);
     assert(gemm);
-    assert(!agb_acquire(gemm, 10, 24 * 1024 * 1024 + 1, 4, &borrowed) && !borrowed);
+    assert(!agb_acquire(gemm, 10, 36 * 1024 * 1024 + 1, 4, &borrowed) && !borrowed);
     assert(!agb_acquire(gemm, 10, 16 * 1024 * 1024 + 1, 5, &borrowed) && !borrowed);
     for (unsigned kind : {4u, 5u}) {
         key = agb_acquire(gemm, 10, kind == 4 ? 262144 : 2129920, kind, &borrowed);

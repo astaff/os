@@ -44,7 +44,7 @@ priv fn flags_for(bytes: u64, kind: u32) -> u32 {
 priv fn capacity_for(bytes: u64, kind: u32) -> u64 {
     if bytes == 0 || bytes > std.u64.MAX - 16383 { return 0 }
     match kind {
-        4 => if bytes <= 25165824 { 25165824 } else { 0 },
+        4 => if bytes <= 37748736 { 37748736 } else { 0 },
         5 => if bytes <= 16777216 { 16777216 } else { 0 },
         _ => bytes,
     }
@@ -160,10 +160,10 @@ test "thresholds follow the host allocator" {
 test "GEMM scratch stays at a stable address throughout recording and replay" {
     assert capacity_for(262144, 4) == capacity_for(4194304, 4)
     assert capacity_for(2129920, 5) == capacity_for(3162112, 5)
-    assert capacity_for(25165824, 4) == 25165824
+    assert capacity_for(37748736, 4) == 37748736
     assert capacity_for(16777216, 5) == 16777216
     assert capacity_for(0, 4) == 0
-    assert capacity_for(25165825, 4) == 0
+    assert capacity_for(37748737, 4) == 0
     assert capacity_for(16777217, 5) == 0
     assert capacity_for(3162112, 2) == 3162112
 }

@@ -24,11 +24,12 @@ priv fn generate(mesa: u32, bits: u32, k: u32, groups: u32, count: u32) -> str {
     layout(local_size_x = ${groups * 32}) in;
     layout(push_constant, scalar) uniform Args {
         uint64_t w, x, y, ids;
-        uint n, experts, slots, stride, xslots;
+        uint n, experts, slots, stride, xslots, tokens;
+        uint64_t w2, res;
     } pc;
     """
     s.push("\n")
-    if bits == 35 || bits == 36 || bits == 25 || bits == 26 {
+    if bits == 35 || bits == 36 || bits == 25 || bits == 26 || bits == 55 || bits == 65 || bits == 66 {
         s.push("#define PRE_SUMS 1\n")
         if bits == 36 { s.push("#define SUM16 1\n") }
     }
@@ -36,12 +37,17 @@ priv fn generate(mesa: u32, bits: u32, k: u32, groups: u32, count: u32) -> str {
         s.push(division())
         s.push("\n")
     }
-    if bits == 5 || bits == 45 || bits == 25 {
+    if bits == 5 || bits == 45 || bits == 49 || bits == 25 || bits == 55 || bits == 65 {
         // No extra alignment requirement for a GGUF view.
         s.push("layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer Q5Header { uvec4 v[]; };\n")
         if k == 2048 && mesa == 26 { s.push("#define KEEP_Q5_LOOP\n") }
     }
-    if bits == 4 && k == 2048 { s.push(planar_gate()) }
+    if bits == 45 || bits == 49 {
+        s.push("#extension GL_KHR_shader_subgroup_shuffle : require\n")
+    }
+    if bits == 4 && k == 2048 { s.push(planar_gate(groups)) }
+    else if bits == 44 && k == 2048 { s.push(planar_gate_up_glu(groups)) }
+    else if bits == 55 && k == 2048 { s.push(experts_q5_glu()) }
     else if bits == 4 || bits == 14 { s.push(dense(mesa, groups, bits == 14)) }
     else if bits == 16 { s.push(prepare_dense()) }
     else if bits == 8 || bits == 35 || bits == 36 { s.push(pack()) }
@@ -49,9 +55,15 @@ priv fn generate(mesa: u32, bits: u32, k: u32, groups: u32, count: u32) -> str {
         s.push("#define ROW_LANES 8\n")
         s.push(experts(bits - 20))
     }
+    else if bits == 65 || bits == 66 {
+        s.push("#define ROW_LANES 8\n")
+        s.push(experts_down_wsum(bits - 60))
+    }
     else if bits == 32 { s.push(glu()) }
     else if bits == 48 { s.push(routes()) }
     else if bits == 45 || bits == 46 { s.push(routed_matrix(bits - 40)) }
+    else if bits == 47 { s.push(routed_matrix_q4_glu()) }
+    else if bits == 49 { s.push(routed_matrix_q5_glu()) }
     else {
         s.push("#define ROW_LANES ${count}\n")
         s.push(experts(bits))
@@ -90,6 +102,8 @@ priv fn valid_kernel(bits: u32, k: u32, groups: u32) -> bool {
     }
     match bits {
         4 => k == 2048 || k == 4096 || k == 6656 || k == 19968,
+        44 => k == 2048,
+        55 => k == 2048,
         5 => k == 256 || k == 512 || k == 2048 || k == 4096 || k == 8192,
         6 => k == 512,
         8 => k == 256 && groups == 4,
@@ -102,7 +116,11 @@ priv fn valid_kernel(bits: u32, k: u32, groups: u32) -> bool {
         32 => k == 512 && groups == 4,
         45 => k == 2048 || k == 512,
         46 => k == 512,
+        47 => k == 2048,
         48 => k == 256 && groups == 8,
+        49 => k == 2048,
+        65 => k == 512 && groups == 8,
+        66 => k == 512 && groups == 8,
         _ => false,
     }
 }

@@ -31,14 +31,14 @@ pub fn scratch_bytes() -> u64 { workspace_limit() }
 pub fn grouped_bytes() -> u64 { grouped_limit() }
 
 priv fn grouped_limit() -> u64 {
-    // 8192 assignments, one descriptor count and at most 1280 tiles.
-    // Rounding up in 257 independent buckets adds at most 256 tiles.
-    workspace_limit() + (1024 * 8 + 1 + 1024 + 256) * 4
+    // 16384 assignments (up to 2048 tokens), one descriptor count, and at most
+    // 1024 + 256 tiles (16 tokens/tile across 257 buckets).
+    workspace_limit() + (2048 * 8 + 1 + 1024 + 256) * 4
 }
 
 priv fn workspace_limit() -> u64 {
-    // 512 tokens x eight routing slots x two blocks x (256 bytes + f32).
-    512 * 8 * 2 * 260
+    // 2048 tokens x eight routing slots x two blocks x (256 bytes + f32) = 8.125 MiB (SLC-resident).
+    2048 * 8 * 2 * 260
 }
 
 @export("agb_record")
@@ -60,7 +60,7 @@ pub fn record_grouped(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32) 
 // Record both reads under a single lease, without a barrier between them.
 @export("agb_record_pair")
 pub fn record_pair(enc: u64, capacity: u64, tokens: u32) -> i32 needs { Recorder } {
-    if tokens > 4 { return -22 }
+    if tokens > 8 { return -22 }
     dispatch(enc, capacity, 2048, 1, tokens, true, false)
 }
 
@@ -76,15 +76,19 @@ priv fn dispatch(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32,
     let per_token = if dense { k / 32 } else { slots * (k / 256) }
     let bytes: u64 = if dense { 68 } else { 260 }
     let available = std.num.min(capacity, workspace_limit()) / bytes
-    let limit = available.to_u32() / per_token
+    let raw_limit = available.to_u32() / per_token
+    let limit = if grouped { std.num.min(raw_limit, 2048) } else { raw_limit }
     if limit == 0 { return -28 }
     let first: u32 = 0
     while first < tokens {
         let count = std.num.min(limit, tokens - first)
-        // Drain readers of the previous contents, then make the packed
-        // codes and block scales visible to the following matrix operation.
-        let reuse = Recorder.barrier(enc)
-        if reuse != 0 { return reuse }
+        // Drain previous scratch readers only when reusing across chunks
+        // or in dense single-token mode; wave scheduling already inserts a
+        // strong USC barrier before the first chunk of a routed op.
+        if first > 0 || dense {
+            let reuse = Recorder.barrier(enc)
+            if reuse != 0 { return reuse }
+        }
         if grouped {
             let route = Recorder.route(enc, first, count, workspace_limit())
             if route != 0 { return route }
@@ -101,7 +105,7 @@ priv fn dispatch(enc: u64, capacity: u64, k: u32, slots: u32, tokens: u32,
 }
 
 test "workspace spans full tokens" {
-    assert scratch_bytes() == 2129920
-    assert scratch_bytes() / 260 == 8192
-    assert grouped_bytes() - scratch_bytes() == 37892
+    assert scratch_bytes() == 8519680
+    assert scratch_bytes() / 260 == 32768
+    assert grouped_bytes() - scratch_bytes() == 70660
 }
