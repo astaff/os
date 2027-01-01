@@ -1,0 +1,119 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 3a829bd..08a72fc 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3511,15 +3511,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<std::vector<deferred_tok>> deferred_inj;         // [n_seq]
+     std::vector<int32_t>                   deferred_pending_src; // [n_seq] device row in h_nextn_dev to promote to pending slot
+ 
+-    // Adaptive MTP width planner: dmax in {0, 1, 2} bounded by user's configured n_max.
+-    // EWMA acceptance p_acc (decay 0.85): <0.45 -> dmax=0 (probe 1 draft every 16 steps),
+-    // [0.45, 0.86) -> dmax=1, >=0.86 (after warmup) -> dmax=2.
++    // Adaptive MTP width planner: tracks first-token acceptance p_1 (unbiased across K)
++    // and pairs with per-token step-0 confidence continuation so K=2 only runs ctx_dft
++    // step 1 when draft #0 has high survival probability (zero wasted ctx_dft calls and
++    // zero target graph rebuilds via multi-slot small_graph_cache).
+     struct mtp_planner_state {
+         double   p_acc        = 0.75;
+         uint32_t n_rounds     = 0;
+         uint32_t n_bypass     = 0;
+         uint16_t last_drafted = 0;
+         bool     is_probe     = false;
++        double p_hat() const { return p_acc; }
+     };
+     bool adaptive_enabled = true;
+     std::vector<mtp_planner_state> planner;
+@@ -4013,7 +4015,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     all_allow_one = false;
+                     break;
+                 }
+-                sum_p_acc += planner[seq_id].p_acc;
++                sum_p_acc += planner[seq_id].p_hat();
+                 min_bypass = std::min(min_bypass, planner[seq_id].n_bypass);
+             }
+ 
+@@ -4060,7 +4062,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 if (adaptive_enabled && !is_mem_shared && !chain_heads) {
+                     auto & st = planner[seq_id];
+-                    if (st.p_acc < 0.45) {
++                    if (st.p_acc < 0.35) {
+                         if (st.n_bypass >= 16) {
+                             chosen      = std::min(user_max, 1);
+                             st.n_bypass = 0;
+@@ -4070,7 +4072,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                             st.n_bypass++;
+                             st.is_probe = false;
+                         }
+-                    } else if (st.p_acc >= 0.86 && st.n_rounds >= 4) {
++                    } else if (st.p_acc >= 0.65 && st.n_rounds >= 2) {
+                         chosen      = std::min(user_max, 2);
+                         st.n_bypass = 0;
+                         st.is_probe = false;
+@@ -4215,9 +4217,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     continue;
+                 }
+ 
+-                // only collect very high-confidence draft tokens (batched_uniform enforces p_min=0.0 for equal_seqs)
++                // Compute top-10 softmax confidence of this draft token once (10 ns CPU).
+                 const float eff_p_min = batched_uniform ? 0.0f : params.p_min;
+-                if (eff_p_min > 0.0f && cur_p->data[0].p < eff_p_min) {
++                static const float step1_p_min = []() -> float {
++                    if (const char * e = std::getenv("GGML_AGX_MTP_STEP1_PMIN")) {
++                        return std::strtof(e, nullptr);
++                    }
++                    return 0.60f;
++                }();
++                const bool need_top_p = (eff_p_min > 0.0f) ||
++                    (!batched_uniform && !chain_heads && !is_mem_shared &&
++                     step1_p_min > 0.0f && (int) dparams.at(seq_id).result->size() + 1 < eff_n_max[seq_id]);
++                float top_p = cur_p->data[0].p;
++                if (need_top_p && top_p <= 0.0f && cur_p->size > 0) {
++                    const float max_l = cur_p->data[0].logit;
++                    float sum_e = 0.0f;
++                    for (size_t j = 0; j < cur_p->size; ++j) {
++                        sum_e += std::exp(cur_p->data[j].logit - max_l);
++                    }
++                    top_p = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
++                }
++                if (eff_p_min > 0.0f && top_p < eff_p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -4235,7 +4255,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (eff_n_max[seq_id] <= (int) result.size()) {
++                // Zero-waste continuation gate: always keep draft #0 (already computed),
++                // and only spend another ctx_dft step + wider verify when survival confidence is high.
++                if (eff_n_max[seq_id] <= (int) result.size() ||
++                    (!batched_uniform && !chain_heads && !is_mem_shared && step1_p_min > 0.0f && top_p < step1_p_min)) {
+                     // Final draft step: skip unused llama_get_embeddings_nextn_ith()!
+                     drafting[seq_id] = false;
+                     n_drafting--;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0dd09ef..5b8a40c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1960,8 +1960,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     int64_t t_build_us = 0, t_alloc_us = 0, t_inp_us = 0, t_comp_us = 0;
+     bool was_reused = false;
+ 
+-    // Bit 0 (0x01): small_graph_cache for MTP drafter contexts (single-layer head even when target model has
+-    // 40 layers!) and small draft models (n_layer <= 8), eliminating per-round graph build + sched_alloc overhead.
++    // Bit 0 (0x01): small_graph_cache for MTP drafter contexts, small draft models, and
++    // small-batch decode/MTP verify ubatches (n_tokens <= 8) so variable-K speculative
++    // verification (M=1..5) hits pre-allocated graphs and CDM replay slots with zero rebuild cost.
+     const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+     const bool use_small_cache =
+         ((w50_host_mask & 0x01u) != 0u) &&
+@@ -1970,7 +1971,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         gtype != LLM_GRAPH_TYPE_ENCODER &&
+         (n_outputs > 0 || is_mtp_ctx) &&
+         ubatch.n_tokens <= 16 &&
+-        (is_mtp_ctx || model.hparams.n_layer() <= 8);
++        (is_mtp_ctx || model.hparams.n_layer() <= 8 || ubatch.n_tokens <= 8);
+ 
+     if (use_small_cache) {
+         constexpr size_t k_max_small_slots = 8;

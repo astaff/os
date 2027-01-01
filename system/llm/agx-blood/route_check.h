@@ -19,13 +19,13 @@ inline bool check_routes(const uint32_t *codes, const uint32_t *ids, uint32_t st
     uint32_t expected = 0;
     for (uint32_t i = 0; i < tiles; ++i) {
         const uint32_t word = codes[slots + 1 + i];
-        const uint32_t count = word >> 28, id = (word >> 16) & 4095, first = word & 65535;
-        if (first != expected || !count || count > 8 || first + count > slots) return false;
+        const uint32_t count = (word >> 28) + 1, id = (word >> 16) & 511, first = word & 65535;
+        if (first != expected || !count || count > 16 || first + count > slots) return false;
         for (unsigned j = 0; j < count; ++j) {
             if ((codes[first + j] >> 16) != id) return false;
         }
         expected += count;
-        if (count < 8 && expected < slots && (codes[expected] >> 16) == id) return false;
+        if (count < 16 && expected < slots && (codes[expected] >> 16) == id) return false;
     }
     return expected == slots;
 }

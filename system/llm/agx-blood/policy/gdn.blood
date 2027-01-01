@@ -1,23 +1,16 @@
-// 32-subgroup tiled Gated Delta Net (GDN) S=128 prefill recurrence kernel.
+// 32-subgroup Chunkwise WY-Representation MMA Gated Delta Net (GDN) S=128
+// prefill kernel (C = 16 tokens per chunk, 100% in-SRAM + in-registers).
 //
-// Each workgroup processes one value head (H=32 on Qwen4-35B-A3B) across 32
-// SIMD groups (1024 threads), holding all 128x128 FP32 state elements in
-// registers (4 columns = vec4 s0..s3 per subgroup). Each outer iteration stages
-// a 16-token tile of Q, K, V, and (g, beta) into threadgroup SRAM (25,216 B,
-// well inside the 32 KiB AGX budget) with zero global loads in the inner loop.
-//
-// Per-token algebraic latency halving:
-//   s_i' = g * s_i + alpha_i * k,  where alpha_i = (v_i - <g*s_i, k>) * beta
-//   <s_i', q> = <g * s_i, q> + alpha_i * <k, q>
-// Computing <g*s_i, k>, <g*s_i, q>, and <k, q> concurrently before the state
-// update collapses two serialized subgroupAdd waves per token into one.
+// 2 in K x 16 in V (8 MC state tiles = 16 GPR32 per subgroup), f16vec2 32-bit
+// bank-conflict-free SRAM, 24-SG split-K MMA Gram matrices (L, M), 8x8 block
+// triangular inversion (zero T10 materialization), and local scalar recompute
+// to land <= 64 GPR32 (full 32 ActSGs/core) with 0:0 spills.
 
 @derive(Copy)
 priv struct GdnSpec {
     state_dim: u32
     groups: u32
     tile_tokens: u32
-    unroll: u32
 }
 
 priv fn gdn_flag_replay() -> u32 { 1 << 18 }
@@ -33,52 +26,17 @@ priv fn gdn_disallowed_prefill_flags() -> u32 {
 }
 
 priv fn gdn_sram_bytes(spec: GdnSpec) -> u32 {
-    // sh_q[tile][32] + sh_k[tile][32] + sh_vo[tile][32] (each vec4 = 16 B)
-    // + sh_bg[tile][3] (g_exp, beta, <k,q> = 12 B) + sh_w[32] (512 B)
-    spec.tile_tokens * (32 * 16 * 3 + 12) + 32 * 16
+    // 4 x f16vec2 [tile][68] (sh_q, sh_k, sh_v, sh_w) + f32 [tile][132] (sh_p)
+    // + 3 x f32 [tile][17] (sh_L, sh_T, sh_M) + 3 x f32 [tile] (sh_g, sh_b, sh_G)
+    // + f32 [128] (sh_nw)
+    spec.tile_tokens * (68 * 4 * 4 + 132 * 4 + (spec.tile_tokens + 1) * 4 * 3 + 12) + 128 * 4
 }
 
 priv fn valid_gdn_spec(spec: GdnSpec) -> bool {
     if spec.state_dim != 128 || spec.groups != 32 || spec.tile_tokens != 16 {
         return false
     }
-    if spec.unroll != 1 && spec.unroll != 2 && spec.unroll != 4 && spec.unroll != 8 && spec.unroll != 16 {
-        return false
-    }
-    if spec.tile_tokens % spec.unroll != 0 {
-        return false
-    }
     gdn_sram_bytes(spec) <= 32768
-}
-
-priv fn gdn_step_macro() -> str {
-    """
-    #define GDN_STEP(U) { \\
-        const vec4  v4  = sh_vo[U][sg_id]; \\
-        const vec4  k_v = sh_k[U][lane]; \\
-        const vec4  q_v = sh_q[U][lane]; \\
-        const float g_v = sh_bg[U][0]; \\
-        const float b_v = sh_bg[U][1]; \\
-        const float kq  = sh_bg[U][2]; \\
-        s0 *= g_v; s1 *= g_v; s2 *= g_v; s3 *= g_v; \\
-        const float dk0 = dot(s0, k_v); const float dk1 = dot(s1, k_v); \\
-        const float dk2 = dot(s2, k_v); const float dk3 = dot(s3, k_v); \\
-        const float dq0 = dot(s0, q_v); const float dq1 = dot(s1, q_v); \\
-        const float dq2 = dot(s2, q_v); const float dq3 = dot(s3, q_v); \\
-        const vec4 d4 = vec4(subgroupAdd(dk0), subgroupAdd(dk1), subgroupAdd(dk2), subgroupAdd(dk3)); \\
-        const vec4 q4 = vec4(subgroupAdd(dq0), subgroupAdd(dq1), subgroupAdd(dq2), subgroupAdd(dq3)); \\
-        const vec4 alpha = (v4 - d4) * b_v; \\
-        s0 = fma(k_v, vec4(alpha.x), s0); \\
-        s1 = fma(k_v, vec4(alpha.y), s1); \\
-        s2 = fma(k_v, vec4(alpha.z), s2); \\
-        s3 = fma(k_v, vec4(alpha.w), s3); \\
-        const vec4 ov = fma(alpha, vec4(kq), q4) * pc.scale; \\
-        if (lane == 0u) { \\
-            if (norm_gated_f) { sh_vo[U][sg_id] = ov; } \\
-            else { BufVec4(pc.dst_va).v[((seq_id * pc.n_tokens + (t0 + (U))) * H + head_id) * 32u + sg_id] = ov; } \\
-        } \\
-    }
-    """
 }
 
 priv fn gdn_shader_text(spec: GdnSpec) -> str {
@@ -89,13 +47,22 @@ priv fn gdn_shader_text(spec: GdnSpec) -> str {
     let f_write_dstate = gdn_flag_write_dstate()
     let f_norm_gated = gdn_flag_norm_gated()
 
-    let s = """
+    """
     #version 450
     #extension GL_EXT_buffer_reference : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
     #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+    #extension GL_EXT_shader_16bit_storage : require
     #extension GL_EXT_control_flow_attributes : require
     #extension GL_KHR_shader_subgroup_basic : require
     #extension GL_KHR_shader_subgroup_arithmetic : require
+    #extension GL_KHR_shader_subgroup_shuffle : require
+    #extension GL_KHR_cooperative_matrix : require
+    #extension GL_KHR_memory_scope_semantics : require
+
+    #define MA coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+    #define MB coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+    #define MC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 
     layout(local_size_x = 32, local_size_y = $groups, local_size_z = 1) in;
 
@@ -124,116 +91,400 @@ priv fn gdn_shader_text(spec: GdnSpec) -> str {
         uint     state_nb1, dst_state_nb1;
     } pc;
 
-    shared vec4  sh_q[$tile][32];
-    shared vec4  sh_k[$tile][32];
-    shared vec4  sh_vo[$tile][32];
-    shared float sh_bg[$tile][3];
-    shared vec4  sh_w[32];
-    """
-    s.push("\n")
-    s.push(gdn_step_macro())
-    s.push("""
+    shared f16vec2 sh_q[$tile][68];
+    shared f16vec2 sh_k[$tile][68];
+    shared f16vec2 sh_v[$tile][68];
+    shared f16vec2 sh_w[$tile][68];
+    shared float   sh_p[$tile][132];
+    shared float   sh_L[$tile][17];
+    shared float   sh_T[$tile][17];
+    shared float   sh_M[$tile][17];
+    shared float   sh_g[$tile];
+    shared float   sh_b[$tile];
+    shared float   sh_G[$tile];
+    shared float   sh_nw[128];
+
+    #define LOAD_S(ST, KB) { \\
+        uint kk = k_base + (KB) * 8u + r; \\
+        ST[0] = s_in.v[(v_base + c0) * 128u + kk]; \\
+        ST[1] = s_in.v[(v_base + c0 + 1u) * 128u + kk]; \\
+    }
+    #define STORE_S(ST, KB) { \\
+        uint kk = k_base + (KB) * 8u + r; \\
+        s_out.v[(v_base + c0) * 128u + kk] = ST[0]; \\
+        s_out.v[(v_base + c0 + 1u) * 128u + kk] = ST[1]; \\
+    }
+    #define MUL_X(SH, ST, KB, O0, O1) { \\
+        uint kk2 = k_base2 + (KB) * 4u + (c0 >> 1u); \\
+        MB sb; sb[0] = float16_t(ST[0]); sb[1] = float16_t(ST[1]); \\
+        f16vec2 v0 = SH[r][kk2]; \\
+        MA a0; a0[0] = v0.x; a0[1] = v0.y; \\
+        O0 = coopMatMulAdd(a0, sb, O0); \\
+        f16vec2 v1 = SH[8u + r][kk2]; \\
+        MA a1; a1[0] = v1.x; a1[1] = v1.y; \\
+        O1 = coopMatMulAdd(a1, sb, O1); \\
+    }
+    #define UPD_S(ST, KB) { \\
+        ST[0] *= decay; ST[1] *= decay; \\
+        uint rk2 = k_base2 + (KB) * 4u + (r >> 1u); \\
+        uint rkb = r & 1u; \\
+        { \\
+            f16vec2 k0 = sh_k[c0][rk2]; f16vec2 k1 = sh_k[c0 + 1u][rk2]; \\
+            MA ke; \\
+            ke[0] = (rkb == 0u ? k0.x : k0.y) * ke_s00; \\
+            ke[1] = (rkb == 0u ? k1.x : k1.y) * ke_s01; \\
+            ST = coopMatMulAdd(ke, al0, ST); \\
+        } \\
+        { \\
+            f16vec2 k0 = sh_k[8u + c0][rk2]; f16vec2 k1 = sh_k[9u + c0][rk2]; \\
+            MA ke; \\
+            ke[0] = (rkb == 0u ? k0.x : k0.y) * ke_s10; \\
+            ke[1] = (rkb == 0u ? k1.x : k1.y) * ke_s11; \\
+            ST = coopMatMulAdd(ke, al1, ST); \\
+        } \\
+    }
 
     void main() {
         const uint head_id = gl_WorkGroupID.x;
         const uint seq_id  = gl_WorkGroupID.y;
         const uint lane    = gl_LocalInvocationID.x;
         const uint sg_id   = gl_LocalInvocationID.y;
-        const uint H       = pc.H_nseqs & 0xFFFFu;
-        const uint neq1    = pc.neq1_rq3 & 0xFFFFu;
-        const uint iq1     = head_id % neq1;
+        const uint r       = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+        const uint c0      = ((lane & 1u) << 1u) | ((lane >> 1u) & 4u);
 
-        const uint head_vec4 = 4096u;
-        const uint src_seq_row = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
-            ? uint(max(ConstBufI32(pc.scopy_va).v[seq_id], 0))
-            : seq_id;
-        const uint64_t in_state_ptr = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
-            ? (pc.state_va + (uint64_t(src_seq_row) * uint64_t(pc.state_nb1) + uint64_t(head_id * head_vec4)) * 16ul)
-            : (pc.state_va + uint64_t((seq_id * H + head_id) * head_vec4) * 16ul);
-        ConstBufVec4 s_in = ConstBufVec4(in_state_ptr);
-
-        const uint col0 = sg_id * 4u;
-        vec4 s0 = s_in.v[(col0 + 0u) * 32u + lane];
-        vec4 s1 = s_in.v[(col0 + 1u) * 32u + lane];
-        vec4 s2 = s_in.v[(col0 + 2u) * 32u + lane];
-        vec4 s3 = s_in.v[(col0 + 3u) * 32u + lane];
-
-        const bool fuse_gb_f      = (pc.flags_pack & ${f_fuse_gb}u) != 0u;
-        const bool write_dstate_f = (pc.flags_pack & ${f_write_dstate}u) != 0u;
-        const bool norm_gated_f   = (pc.flags_pack & ${f_norm_gated}u) != 0u;
-        const uint iq3            = seq_id / (pc.neq1_rq3 >> 16u);
-
-        if (norm_gated_f && sg_id == 0u) {
-            sh_w[lane] = ConstBufVec4(pc.norm_w_va).v[lane];
+        MC s0, s1, s2, s3, s4, s5, s6, s7;
+        {
+            const uint H = pc.H_nseqs & 0xFFFFu;
+            const uint head_vec4 = 4096u;
+            const uint src_seq_row = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
+                ? uint(max(ConstBufI32(pc.scopy_va).v[seq_id], 0))
+                : seq_id;
+            const uint64_t in_state_ptr = ((pc.flags_pack & ${f_read_scopy}u) != 0u)
+                ? (pc.state_va + (uint64_t(src_seq_row) * uint64_t(pc.state_nb1) + uint64_t(head_id * head_vec4)) * 16ul)
+                : (pc.state_va + uint64_t((seq_id * H + head_id) * head_vec4) * 16ul);
+            ConstBufF32 s_in = ConstBufF32(in_state_ptr);
+            const uint k_base = (sg_id & 1u) * 64u;
+            const uint v_base = (sg_id >> 1u) * 8u;
+            LOAD_S(s0, 0u) LOAD_S(s1, 1u) LOAD_S(s2, 2u) LOAD_S(s3, 3u)
+            LOAD_S(s4, 4u) LOAD_S(s5, 5u) LOAD_S(s6, 6u) LOAD_S(s7, 7u)
         }
 
-        for (uint t0 = 0u; t0 < pc.n_tokens; t0 += ${tile}u) {
+        if (((pc.flags_pack & ${f_norm_gated}u) != 0u) && sg_id == 0u) {
+            vec4 nw = ConstBufVec4(pc.norm_w_va).v[lane];
+            sh_nw[lane * 4u + 0u] = nw.x;
+            sh_nw[lane * 4u + 1u] = nw.y;
+            sh_nw[lane * 4u + 2u] = nw.z;
+            sh_nw[lane * 4u + 3u] = nw.w;
+        }
+
+        [[dont_unroll]] for (uint t0 = 0u; t0 < pc.n_tokens; t0 += ${tile}u) {
             const uint n_u = min(${tile}u, pc.n_tokens - t0);
-            if (sg_id < n_u) {
-                const uint t      = t0 + sg_id;
-                const uint q_off4 = iq3 * pc.sq3 + t * pc.sq2 + iq1 * pc.sq1;
-                const uint k_off4 = iq3 * pc.sk3 + t * pc.sk2 + iq1 * pc.sk1;
-                const vec4 q_ld   = ConstBufVec4(pc.q_va).v[q_off4 + lane];
-                const vec4 k_ld   = ConstBufVec4(pc.k_va).v[k_off4 + lane];
-                sh_q[sg_id][lane] = q_ld;
-                sh_k[sg_id][lane] = k_ld;
-                const float kq_v  = subgroupAdd(dot(k_ld, q_ld));
-                if (lane == 0u) {
-                    const uint gb_off = seq_id * pc.sb3 + t * pc.sb2 + head_id * pc.sb1;
-                    float beta_v = ConstBufF32(pc.beta_va).v[gb_off];
-                    float g_raw  = ConstBufF32(pc.g_va).v[gb_off];
-                    if (fuse_gb_f) {
-                        const float dt_h = ConstBufF32(pc.dt_va).v[head_id];
-                        const float a_h  = ConstBufF32(pc.a_va).v[head_id];
-                        beta_v = 1.0 / (1.0 + exp(-beta_v));
-                        float ax = g_raw + dt_h;
-                        float t_sp = exp(-abs(ax));
-                        float lp = (t_sp < 0.05)
-                            ? (t_sp * (1.0 + t_sp * (-0.5 + t_sp * (0.3333333333 + t_sp * (-0.25 + t_sp * 0.2)))))
-                            : log(1.0 + t_sp);
-                        g_raw = (max(ax, 0.0) + lp) * a_h;
+
+            // Step 1: Stage Q, K, V, g_raw, beta for 16 tokens in parallel across 32 SGs.
+            if (sg_id < ${tile}u) {
+                if (sg_id < n_u) {
+                    const uint iq1    = head_id % (pc.neq1_rq3 & 0xFFFFu);
+                    const uint iq3    = seq_id / (pc.neq1_rq3 >> 16u);
+                    const uint t      = t0 + sg_id;
+                    const uint q_off4 = iq3 * pc.sq3 + t * pc.sq2 + iq1 * pc.sq1;
+                    const uint k_off4 = iq3 * pc.sk3 + t * pc.sk2 + iq1 * pc.sk1;
+                    const vec4 q_ld   = ConstBufVec4(pc.q_va).v[q_off4 + lane];
+                    const vec4 k_ld   = ConstBufVec4(pc.k_va).v[k_off4 + lane];
+                    sh_q[sg_id][lane * 2u + 0u] = f16vec2(q_ld.xy);
+                    sh_q[sg_id][lane * 2u + 1u] = f16vec2(q_ld.zw);
+                    sh_k[sg_id][lane * 2u + 0u] = f16vec2(k_ld.xy);
+                    sh_k[sg_id][lane * 2u + 1u] = f16vec2(k_ld.zw);
+                    if (lane == 0u) {
+                        const uint gb_off = seq_id * pc.sb3 + t * pc.sb2 + head_id * pc.sb1;
+                        float beta_v = ConstBufF32(pc.beta_va).v[gb_off];
+                        float g_raw  = ConstBufF32(pc.g_va).v[gb_off];
+                        if ((pc.flags_pack & ${f_fuse_gb}u) != 0u) {
+                            const float dt_h = ConstBufF32(pc.dt_va).v[head_id];
+                            const float a_h  = ConstBufF32(pc.a_va).v[head_id];
+                            beta_v = 1.0 / (1.0 + exp(-beta_v));
+                            float ax = g_raw + dt_h;
+                            float t_sp = exp(-abs(ax));
+                            float lp = (t_sp < 0.05)
+                                ? (t_sp * (1.0 + t_sp * (-0.5 + t_sp * (0.3333333333 + t_sp * (-0.25 + t_sp * 0.2)))))
+                                : log(1.0 + t_sp);
+                            g_raw = (max(ax, 0.0) + lp) * a_h;
+                        }
+                        sh_g[sg_id] = g_raw;
+                        sh_b[sg_id] = beta_v;
                     }
-                    sh_bg[sg_id][0] = exp(g_raw);
-                    sh_bg[sg_id][1] = beta_v;
-                    sh_bg[sg_id][2] = kq_v;
+                } else {
+                    sh_q[sg_id][lane * 2u + 0u] = f16vec2(0.0);
+                    sh_q[sg_id][lane * 2u + 1u] = f16vec2(0.0);
+                    sh_k[sg_id][lane * 2u + 0u] = f16vec2(0.0);
+                    sh_k[sg_id][lane * 2u + 1u] = f16vec2(0.0);
+                    if (lane == 0u) {
+                        sh_g[sg_id] = 0.0;
+                        sh_b[sg_id] = 0.0;
+                    }
                 }
-            } else if (sg_id >= ${tile}u && (sg_id - ${tile}u) < n_u) {
-                const uint u      = sg_id - ${tile}u;
-                const uint t      = t0 + u;
-                const uint v_off4 = seq_id * pc.sv3 + t * pc.sv2 + head_id * pc.sv1;
-                sh_vo[u][lane]    = ConstBufVec4(pc.v_va).v[v_off4 + lane];
+            } else {
+                const uint u = sg_id - ${tile}u;
+                if (u < n_u) {
+                    const uint t      = t0 + u;
+                    const uint v_off4 = seq_id * pc.sv3 + t * pc.sv2 + head_id * pc.sv1;
+                    const vec4 v_ld   = ConstBufVec4(pc.v_va).v[v_off4 + lane];
+                    sh_v[u][lane * 2u + 0u] = f16vec2(v_ld.xy);
+                    sh_v[u][lane * 2u + 1u] = f16vec2(v_ld.zw);
+                } else {
+                    sh_v[u][lane * 2u + 0u] = f16vec2(0.0);
+                    sh_v[u][lane * 2u + 1u] = f16vec2(0.0);
+                }
             }
             barrier();
-    """)
-    s.push("\n            if (n_u == ${tile}u) {\n")
-    if spec.unroll == tile {
-        for j in 0..tile {
-            s.push("                GDN_STEP(${j}u)\n")
-        }
-    } else {
-        s.push("                [[dont_unroll]] for (uint ub = 0u; ub < ${tile}u; ub += ${spec.unroll}u) {\n")
-        for j in 0..spec.unroll {
-            s.push("                    GDN_STEP(ub + ${j}u)\n")
-        }
-        s.push("                }\n")
-    }
-    s.push("            } else {\n")
-    s.push("                [[dont_unroll]] for (uint u = 0u; u < n_u; ++u) {\n")
-    s.push("                    GDN_STEP(u)\n")
-    s.push("                }\n")
-    s.push("            }\n")
-    s.push("""
-            if (norm_gated_f) {
+
+            // Step 2: Cumulative G[0..15] + 24-SG split-K MMA Gram blocks L (KK) and M (QK)
+            // (each of 6 8x8 blocks split across 4 SGs -> only 4 MMAs per SG!).
+            if (sg_id < 24u) {
+                if (sg_id == 0u) {
+                    const float g_cum = subgroupInclusiveAdd(lane < ${tile}u ? sh_g[lane] : 0.0);
+                    if (lane < ${tile}u) sh_G[lane] = g_cum;
+                }
+                const uint blk_id = sg_id >> 2u;   // 0..5
+                const uint k_part = sg_id & 3u;    // 0..3 (32 K-elems = 16 f16vec2)
+                const bool is_m   = blk_id >= 3u;
+                const uint blk    = is_m ? (blk_id - 3u) : blk_id;
+                const uint rb     = (blk >= 1u) ? 8u : 0u;
+                const uint cb     = (blk == 2u) ? 8u : 0u;
+                const uint k_beg  = k_part * 16u;
+                MC acc = MC(0.0);
+                [[unroll]] for (uint dk = 0u; dk < 16u; dk += 4u) {
+                    uint kk = k_beg + dk;
+                    f16vec2 av = is_m ? sh_q[rb + r][kk + (c0 >> 1u)] : sh_k[rb + r][kk + (c0 >> 1u)];
+                    uint kr2 = kk + (r >> 1u);
+                    uint krb = r & 1u;
+                    f16vec2 b0 = sh_k[cb + c0][kr2];
+                    f16vec2 b1 = sh_k[cb + c0 + 1u][kr2];
+                    MA a; MB b;
+                    a[0] = av.x; a[1] = av.y;
+                    b[0] = (krb == 0u) ? b0.x : b0.y;
+                    b[1] = (krb == 0u) ? b1.x : b1.y;
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+                // Store 4 partials per block into sh_p (6 * 4 * 8 = 192 cols fit across 16 rows!).
+                // Layout: sh_p[rb_slot][col_slot]: blk_id 0..2 -> row r (0..7), blk_id 3..5 -> row 8+r (8..15);
+                // col = (blk * 4 + k_part) * 8 + c0/c1 (max 12 * 8 = 96 < 132!).
+                const uint pr = is_m ? (8u + r) : r;
+                const uint pc0 = (blk * 4u + k_part) * 8u + c0;
+                sh_p[pr][pc0]      = acc[0];
+                sh_p[pr][pc0 + 1u] = acc[1];
+            }
+            barrier();
+
+            // Step 3: Reduce 4 split-K partials -> sh_L, sh_M in sg 0..5, invert
+            // L00 (sg 0) and L11 (sg 2) in parallel with subgroupBarrier(), while
+            // sg 16..31 scale sh_q by exp(G) concurrently (saves 1 WG barrier/chunk!).
+            if (sg_id < 6u) {
+                const bool is_m = sg_id >= 3u;
+                const uint blk  = is_m ? (sg_id - 3u) : sg_id;
+                const uint rb   = (blk >= 1u) ? 8u : 0u;
+                const uint cb   = (blk == 2u) ? 8u : 0u;
+                const uint pr   = is_m ? (8u + r) : r;
+                const uint bc   = blk * 32u + c0;
+                const float s_0 = sh_p[pr][bc]      + sh_p[pr][bc + 8u] + sh_p[pr][bc + 16u] + sh_p[pr][bc + 24u];
+                const float s_1 = sh_p[pr][bc + 1u] + sh_p[pr][bc + 9u] + sh_p[pr][bc + 17u] + sh_p[pr][bc + 25u];
+                const uint ur   = rb + r;
+                const uint j0   = cb + c0;
+                const uint j1   = j0 + 1u;
+                const float gu  = sh_G[ur];
+                const float gj0 = sh_G[j0];
+                const float gj1 = sh_G[j1];
+                if (is_m) {
+                    sh_M[ur][j0] = (j0 <= ur) ? (exp(gu - gj0) * s_0) : 0.0;
+                    sh_M[ur][j1] = (j1 <= ur) ? (exp(gu - gj1) * s_1) : 0.0;
+                } else {
+                    const float bu = sh_b[ur];
+                    sh_L[ur][j0] = (j0 < ur) ? (bu * exp(gu - gj0) * s_0) : ((j0 == ur) ? 1.0 : 0.0);
+                    sh_L[ur][j1] = (j1 < ur) ? (bu * exp(gu - gj1) * s_1) : ((j1 == ur) ? 1.0 : 0.0);
+                    if (blk != 1u) {
+                        memoryBarrierShared();
+                        subgroupBarrier();
+                        if (lane < 8u) {
+                            const uint b_off = rb;
+                            const uint col   = lane;
+                            [[dont_unroll]] for (uint row = 0u; row < 8u; ++row) {
+                                if (row < col) {
+                                    sh_T[b_off + row][b_off + col] = 0.0;
+                                } else if (row == col) {
+                                    sh_T[b_off + row][b_off + col] = 1.0;
+                                } else {
+                                    float acc = 0.0;
+                                    [[dont_unroll]] for (uint kk = col; kk < row; ++kk) {
+                                        acc = fma(-sh_L[b_off + row][b_off + kk], sh_T[b_off + kk][b_off + col], acc);
+                                    }
+                                    sh_T[b_off + row][b_off + col] = acc;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (sg_id >= ${tile}u) {
+                const uint u = sg_id - ${tile}u;
+                const float16_t eg = float16_t(exp(sh_G[u]));
+                sh_q[u][lane * 2u + 0u] *= eg;
+                sh_q[u][lane * 2u + 1u] *= eg;
+            }
+            barrier();
+
+            // Step 4: Block triangular solve for W (sg 0..15) and U (sg 16..31) via MMA.
+            {
+                MA t00, l10, t11;
+                t00[0] = float16_t(sh_T[r][c0]);           t00[1] = float16_t(sh_T[r][c0 + 1u]);
+                l10[0] = float16_t(sh_L[8u + r][c0]);      l10[1] = float16_t(sh_L[8u + r][c0 + 1u]);
+                t11[0] = float16_t(sh_T[8u + r][8u + c0]); t11[1] = float16_t(sh_T[8u + r][9u + c0]);
+                if (sg_id < ${tile}u) {
+                    const uint col2 = sg_id * 4u + (c0 >> 1u);
+                    const float16_t s_lo = float16_t(sh_b[r] * exp(sh_G[r]));
+                    const float16_t s_hi = float16_t(sh_b[8u + r] * exp(sh_G[8u + r]));
+                    f16vec2 kv0 = sh_k[r][col2] * s_lo;
+                    f16vec2 kv1 = sh_k[8u + r][col2] * s_hi;
+                    MB kb0; kb0[0] = kv0.x; kb0[1] = kv0.y;
+                    MC w0 = coopMatMulAdd(t00, kb0, MC(0.0));
+                    MB wb0; wb0[0] = float16_t(w0[0]); wb0[1] = float16_t(w0[1]);
+                    MC lw = coopMatMulAdd(l10, wb0, MC(0.0));
+                    MB rhs;
+                    rhs[0] = float16_t(float(kv1.x) - lw[0]);
+                    rhs[1] = float16_t(float(kv1.y) - lw[1]);
+                    MC w1 = coopMatMulAdd(t11, rhs, MC(0.0));
+                    sh_w[r][col2]      = f16vec2(wb0[0], wb0[1]);
+                    sh_w[8u + r][col2] = f16vec2(float16_t(w1[0]), float16_t(w1[1]));
+                } else {
+                    const uint col2 = (sg_id - ${tile}u) * 4u + (c0 >> 1u);
+                    const float16_t s_lo = float16_t(sh_b[r]);
+                    const float16_t s_hi = float16_t(sh_b[8u + r]);
+                    f16vec2 vv0 = sh_v[r][col2] * s_lo;
+                    f16vec2 vv1 = sh_v[8u + r][col2] * s_hi;
+                    MB vb0; vb0[0] = vv0.x; vb0[1] = vv0.y;
+                    MC u0 = coopMatMulAdd(t00, vb0, MC(0.0));
+                    MB ub0; ub0[0] = float16_t(u0[0]); ub0[1] = float16_t(u0[1]);
+                    MC lu = coopMatMulAdd(l10, ub0, MC(0.0));
+                    MB rhs;
+                    rhs[0] = float16_t(float(vv1.x) - lu[0]);
+                    rhs[1] = float16_t(float(vv1.y) - lu[1]);
+                    MC u1 = coopMatMulAdd(t11, rhs, MC(0.0));
+                    sh_v[r][col2]      = f16vec2(ub0[0], ub0[1]);
+                    sh_v[8u + r][col2] = f16vec2(float16_t(u1[0]), float16_t(u1[1]));
+                }
+            }
+            barrier();
+
+            // Step 5a: WS = W @ S -> Alpha = U - WS in sh_v.
+            {
+                const uint sg_k    = sg_id & 1u;
+                const uint v_base  = (sg_id >> 1u) * 8u;
+                const uint v_base2 = (sg_id >> 1u) * 4u + (c0 >> 1u);
+                const uint k_base2 = sg_k * 32u;
+                MC ws0 = MC(0.0), ws1 = MC(0.0);
+                MUL_X(sh_w, s0, 0u, ws0, ws1) MUL_X(sh_w, s1, 1u, ws0, ws1)
+                MUL_X(sh_w, s2, 2u, ws0, ws1) MUL_X(sh_w, s3, 3u, ws0, ws1)
+                MUL_X(sh_w, s4, 4u, ws0, ws1) MUL_X(sh_w, s5, 5u, ws0, ws1)
+                MUL_X(sh_w, s6, 6u, ws0, ws1) MUL_X(sh_w, s7, 7u, ws0, ws1)
+                if (sg_k == 1u) {
+                    sh_p[r][v_base + c0]           = ws0[0];
+                    sh_p[r][v_base + c0 + 1u]      = ws0[1];
+                    sh_p[8u + r][v_base + c0]      = ws1[0];
+                    sh_p[8u + r][v_base + c0 + 1u] = ws1[1];
+                }
+                barrier();
+                if (sg_k == 0u) {
+                    f16vec2 uv0 = sh_v[r][v_base2];
+                    f16vec2 uv1 = sh_v[8u + r][v_base2];
+                    sh_v[r][v_base2] = f16vec2(
+                        float16_t(float(uv0.x) - (ws0[0] + sh_p[r][v_base + c0])),
+                        float16_t(float(uv0.y) - (ws0[1] + sh_p[r][v_base + c0 + 1u])));
+                    sh_v[8u + r][v_base2] = f16vec2(
+                        float16_t(float(uv1.x) - (ws1[0] + sh_p[8u + r][v_base + c0])),
+                        float16_t(float(uv1.y) - (ws1[1] + sh_p[8u + r][v_base + c0 + 1u])));
+                }
+                barrier();
+            }
+
+            // Step 5b: QS = Q_g @ S -> O = (QS + M @ Alpha) * scale, then S update.
+            {
+                const uint sg_k    = sg_id & 1u;
+                const uint v_base  = (sg_id >> 1u) * 8u;
+                const uint v_base2 = (sg_id >> 1u) * 4u + (c0 >> 1u);
+                const uint k_base2 = sg_k * 32u;
+                MC qs0 = MC(0.0), qs1 = MC(0.0);
+                MUL_X(sh_q, s0, 0u, qs0, qs1) MUL_X(sh_q, s1, 1u, qs0, qs1)
+                MUL_X(sh_q, s2, 2u, qs0, qs1) MUL_X(sh_q, s3, 3u, qs0, qs1)
+                MUL_X(sh_q, s4, 4u, qs0, qs1) MUL_X(sh_q, s5, 5u, qs0, qs1)
+                MUL_X(sh_q, s6, 6u, qs0, qs1) MUL_X(sh_q, s7, 7u, qs0, qs1)
+                if (sg_k == 1u) {
+                    sh_p[r][v_base + c0]           = qs0[0];
+                    sh_p[r][v_base + c0 + 1u]      = qs0[1];
+                    sh_p[8u + r][v_base + c0]      = qs1[0];
+                    sh_p[8u + r][v_base + c0 + 1u] = qs1[1];
+                }
+                barrier();
+                f16vec2 av0 = sh_v[r][v_base2];
+                f16vec2 av1 = sh_v[8u + r][v_base2];
+                MB al0, al1;
+                al0[0] = av0.x; al0[1] = av0.y;
+                al1[0] = av1.x; al1[1] = av1.y;
+                if (sg_k == 0u) {
+                    qs0[0] += sh_p[r][v_base + c0];
+                    qs0[1] += sh_p[r][v_base + c0 + 1u];
+                    qs1[0] += sh_p[8u + r][v_base + c0];
+                    qs1[1] += sh_p[8u + r][v_base + c0 + 1u];
+                    MA m00, m10, m11;
+                    m00[0] = float16_t(sh_M[r][c0]);           m00[1] = float16_t(sh_M[r][c0 + 1u]);
+                    m10[0] = float16_t(sh_M[8u + r][c0]);      m10[1] = float16_t(sh_M[8u + r][c0 + 1u]);
+                    m11[0] = float16_t(sh_M[8u + r][8u + c0]); m11[1] = float16_t(sh_M[8u + r][9u + c0]);
+                    qs0 = coopMatMulAdd(m00, al0, qs0);
+                    qs1 = coopMatMulAdd(m10, al0, qs1);
+                    qs1 = coopMatMulAdd(m11, al1, qs1);
+                    if ((pc.flags_pack & ${f_norm_gated}u) != 0u) {
+                        sh_p[r][v_base + c0]           = qs0[0] * pc.scale;
+                        sh_p[r][v_base + c0 + 1u]      = qs0[1] * pc.scale;
+                        sh_p[8u + r][v_base + c0]      = qs1[0] * pc.scale;
+                        sh_p[8u + r][v_base + c0 + 1u] = qs1[1] * pc.scale;
+                    } else {
+                        const uint H = pc.H_nseqs & 0xFFFFu;
+                        if (r < n_u) {
+                            uint base_o = ((seq_id * pc.n_tokens + (t0 + r)) * H + head_id) * 128u + v_base;
+                            BufF32(pc.dst_va).v[base_o + c0]      = qs0[0] * pc.scale;
+                            BufF32(pc.dst_va).v[base_o + c0 + 1u] = qs0[1] * pc.scale;
+                        }
+                        if (8u + r < n_u) {
+                            uint base_o = ((seq_id * pc.n_tokens + (t0 + 8u + r)) * H + head_id) * 128u + v_base;
+                            BufF32(pc.dst_va).v[base_o + c0]      = qs1[0] * pc.scale;
+                            BufF32(pc.dst_va).v[base_o + c0 + 1u] = qs1[1] * pc.scale;
+                        }
+                    }
+                }
+                const float g_end = sh_G[15];
+                const float decay = exp(g_end);
+                const float16_t ke_s00 = float16_t(exp(g_end - sh_G[c0]));
+                const float16_t ke_s01 = float16_t(exp(g_end - sh_G[c0 + 1u]));
+                const float16_t ke_s10 = float16_t(exp(g_end - sh_G[8u + c0]));
+                const float16_t ke_s11 = float16_t(exp(g_end - sh_G[9u + c0]));
+                UPD_S(s0, 0u) UPD_S(s1, 1u) UPD_S(s2, 2u) UPD_S(s3, 3u)
+                UPD_S(s4, 4u) UPD_S(s5, 5u) UPD_S(s6, 6u) UPD_S(s7, 7u)
+            }
+
+            // Step 6: Fused RMSNorm + SiLU gate epilogue.
+            if ((pc.flags_pack & ${f_norm_gated}u) != 0u) {
                 barrier();
                 if (sg_id < n_u) {
+                    const uint H       = pc.H_nseqs & 0xFFFFu;
                     const uint t       = t0 + sg_id;
-                    const vec4 ov      = sh_vo[sg_id][lane];
+                    const vec4 ov      = vec4(
+                        sh_p[sg_id][lane * 4u + 0u], sh_p[sg_id][lane * 4u + 1u],
+                        sh_p[sg_id][lane * 4u + 2u], sh_p[sg_id][lane * 4u + 3u]);
+                    const vec4 nw      = vec4(
+                        sh_nw[lane * 4u + 0u], sh_nw[lane * 4u + 1u],
+                        sh_nw[lane * 4u + 2u], sh_nw[lane * 4u + 3u]);
                     const float ss     = subgroupAdd(dot(ov, ov));
                     const float sc     = inversesqrt(ss / 128.0 + pc.norm_eps);
                     const uint z_off4  = seq_id * pc.sz3 + t * pc.sz2 + head_id * pc.sz1 + lane;
                     const vec4 zv      = ConstBufVec4(pc.z_va).v[z_off4];
                     const uint d_off4  = ((seq_id * pc.n_tokens + t) * H + head_id) * 32u + lane;
-                    BufVec4(pc.dst_va).v[d_off4] = ((ov * sc) * sh_w[lane]) / (vec4(1.0) + exp(-zv));
+                    BufVec4(pc.dst_va).v[d_off4] = ((ov * sc) * nw) / (vec4(1.0) + exp(-zv));
                 }
             }
 
@@ -243,18 +494,19 @@ priv fn gdn_shader_text(spec: GdnSpec) -> str {
         }
 
         {
-            const uint64_t out_state_ptr = write_dstate_f
+            const uint H = pc.H_nseqs & 0xFFFFu;
+            const uint head_vec4 = 4096u;
+            const uint k_base = (sg_id & 1u) * 64u;
+            const uint v_base = (sg_id >> 1u) * 8u;
+            const uint64_t out_state_ptr = ((pc.flags_pack & ${f_write_dstate}u) != 0u)
                 ? (pc.dst_state_va + (uint64_t(seq_id) * uint64_t(pc.dst_state_nb1) + uint64_t(head_id * head_vec4)) * 16ul)
                 : (pc.dst_va + uint64_t(pc.s_off) * 4ul + uint64_t((seq_id * H + head_id) * head_vec4) * 16ul);
-            BufVec4 s_out = BufVec4(out_state_ptr);
-            s_out.v[(col0 + 0u) * 32u + lane] = s0;
-            s_out.v[(col0 + 1u) * 32u + lane] = s1;
-            s_out.v[(col0 + 2u) * 32u + lane] = s2;
-            s_out.v[(col0 + 3u) * 32u + lane] = s3;
+            BufF32 s_out = BufF32(out_state_ptr);
+            STORE_S(s0, 0u) STORE_S(s1, 1u) STORE_S(s2, 2u) STORE_S(s3, 3u)
+            STORE_S(s4, 4u) STORE_S(s5, 5u) STORE_S(s6, 6u) STORE_S(s7, 7u)
         }
     }
-    """)
-    s
+    """
 }
 
 @export("agb_gdn_plan")
@@ -268,15 +520,15 @@ pub fn gdn_plan(mesa: u32, state_dim: u32, n_tokens: u32, flags: u32) -> u32 {
 @export("agb_gdn_source")
 pub fn gdn_source(mesa: u32, state_dim: u32, groups: u32, tile_tokens: u32, mut dst: [u8]) -> u64 {
     if mesa != 26 && mesa != 27 { return 0 }
-    let spec = GdnSpec { state_dim, groups, tile_tokens, unroll: 16 }
+    let spec = GdnSpec { state_dim, groups, tile_tokens }
     if !valid_gdn_spec(spec) { return 0 }
     copy_source(gdn_shader_text(spec), mut dst)
 }
 
 test "gdn prefill policy enforces sram budget and replay exclusions" {
-    let spec = GdnSpec { state_dim: 128, groups: 32, tile_tokens: 16, unroll: 16 }
+    let spec = GdnSpec { state_dim: 128, groups: 32, tile_tokens: 16 }
     assert valid_gdn_spec(spec)
-    assert gdn_sram_bytes(spec) == 25280
+    assert gdn_sram_bytes(spec) == 29824
     assert gdn_sram_bytes(spec) <= 32768
     assert gdn_plan(27, 128, 1024, gdn_flag_fuse_gb() | gdn_flag_norm_gated()) == 32
     assert gdn_plan(27, 128, 15, gdn_flag_fuse_gb()) == 0

@@ -118,7 +118,7 @@ const auto fuse_moe_down_wsum = [&](auto &ops) {
     if (wsum_it.kind != ITEM_MOE_WSUM || wsum_it.paired || wsum_it.n_reads != 2 || wsum_it.n_writes != 1) return;
     moe_wsum_push mpc{};
     std::memcpy(&mpc, wsum_it.push, sizeof(mpc));
-    if (mpc.D != 2048u || mpc.n_exp != 8u || mpc.n_tokens != 1u ||
+    if (mpc.D != 2048u || mpc.n_exp != 8u || mpc.n_tokens == 0u || mpc.n_tokens > 4u ||
         !mpc.exp_va || !mpc.w_va || !mpc.out_va) return;
     const auto out_r = wsum_it.writes[0];
     const auto w_range = wsum_it.reads[1];

@@ -42,7 +42,7 @@ priv fn generate(mesa: u32, bits: u32, k: u32, groups: u32, count: u32) -> str {
         s.push("layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer Q5Header { uvec4 v[]; };\n")
         if k == 2048 && mesa == 26 { s.push("#define KEEP_Q5_LOOP\n") }
     }
-    if bits == 45 || bits == 49 {
+    if bits == 45 || bits == 47 || bits == 49 {
         s.push("#extension GL_KHR_shader_subgroup_shuffle : require\n")
     }
     if bits == 4 && k == 2048 { s.push(planar_gate(groups)) }

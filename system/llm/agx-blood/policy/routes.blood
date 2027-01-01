@@ -24,8 +24,8 @@ priv fn routes() -> str {
             atomicAdd(cursor[read_expert(a)], 1u);
         }
         barrier();
-        // Two parallel prefix scans in a word. At most 8192 assignments
-        // and 768 tiles fit, so the lower total cannot carry into the upper.
+        // Two parallel prefix scans in a word. At most 16384 assignments
+        // and 1281 tiles fit, so the lower total cannot carry into the upper.
         uint size = cursor[i];
         uint packed = size | (((size + 15u) >> 4u) << 16u);
         uint start = subgroupExclusiveAdd(packed);

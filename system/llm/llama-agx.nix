@@ -67,6 +67,7 @@ stdenv.mkDerivation {
   patches = [
     ../patches/llama-agx-mesa-aurora-27.patch
     ./agx-blood/qsa-order.patch
+    ./agx-blood/mtp-k2-cache.patch
   ];
 
   postPatch = ''

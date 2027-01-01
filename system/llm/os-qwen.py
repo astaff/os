@@ -955,9 +955,9 @@ def launch(root: Path, serve: bool = False) -> None:
     draft_q8 = root / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
     draft = draft_q4 if draft_q4.is_file() else (draft_q8 if draft_q8.is_file() else None)
     if draft is not None:
-        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
+        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
     elif not is_q8:
-        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1", "-ngld", "99"]
+        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
     if serve:
         args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1"]
     os.execvp(args[0], args)

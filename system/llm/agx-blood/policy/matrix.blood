@@ -1,7 +1,8 @@
 // 16N x 16M (2x2 8x8 coopmat) routed MoE prefill GEMM per subgroup.
 // Four independent MC accumulators hide the 4-cycle AGX3 MMA latency while
 // reusing each unpacked weight pair across two 8-token M-tiles and each
-// activation pair across two 8-row N-tiles.
+// activation pair across two 8-row N-tiles. Wave-uniform `hi = limit > 8u`
+// skips the second M-tile on all tail tiles (1..8 tokens) with zero divergence.
 priv fn routed_matrix(bits: u32) -> str {
     let s = """
     #extension GL_KHR_cooperative_matrix : require
@@ -24,6 +25,7 @@ priv fn routed_matrix(bits: u32) -> str {
         uint expert = (desc >> 16u) & 511u;
         uint limit = (desc >> 28u) + 1u;
         uint end = i + limit - 1u;
+        bool hi = limit > 8u;
         if (expert >= pc.experts) {
             if (c < limit) {
                 uint p = codes.v[min(i + c, end)] & 65535u;
@@ -35,15 +37,17 @@ priv fn routed_matrix(bits: u32) -> str {
                 AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
                 AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
             }
-            if (8u + c < limit) {
-                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
-            }
-            if (9u + c < limit) {
-                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+            if (hi) {
+                if (8u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
+                if (9u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
             }
             return;
         }
@@ -51,8 +55,8 @@ priv fn routed_matrix(bits: u32) -> str {
         uint xstep = (WIDTH / 256u) * 65u;
         uint x00 = ((codes.v[min(i + c, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep;
         uint x01 = ((codes.v[min(i + c + 1u, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep;
-        uint x10 = ((codes.v[min(i + 8u + c, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep;
-        uint x11 = ((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep;
+        uint x10 = hi ? (((codes.v[min(i + 8u + c, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep) : x00;
+        uint x11 = hi ? (((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> (WIDTH == 2048u ? 3u : 0u)) * xstep) : x01;
         AgxBufU32R x = AgxBufU32R(pc.x);
         precise vec2 acc00 = vec2(0.0), acc01 = vec2(0.0);
         precise vec2 acc10 = vec2(0.0), acc11 = vec2(0.0);
@@ -71,36 +75,39 @@ priv fn routed_matrix(bits: u32) -> str {
             AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc00.y;
             AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc10.y;
         }
-        if (8u + c < limit) {
-            uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
-        }
-        if (9u + c < limit) {
-            uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+        if (hi) {
+            if (8u + c < limit) {
+                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
+            }
+            if (9u + c < limit) {
+                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+            }
         }
     }
     """)
     s
 }
 
-// Q5_K 16N x 16M MMA: compact register footprint (<= 68 GPR32, 24-32 ActSG),
-// in-register subgroupShuffleXor(2, 4, 16) for exact activation sub-block sums.
+// Q5_K 16N x 16M MMA: 2-lane cooperative header broadcast (cuts header loads &
+// bit-unpack ALU 2x, saves 6 GPR32) + wave-uniform `hi = limit > 8u` M1 skip.
 priv fn matrix_q5() -> str {
     """
         AgxBufU32R w = AgxBufU32R(pc.w);
         Q5Header headers = Q5Header(pc.w);
+        bool h_r1 = (lane & 1u) != 0u;
         [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
             uint o0 = (first0 + b) * 44u;
             uint o1 = o0 + 8u * (WIDTH / 256u) * 44u;
-            uvec4 h0 = headers.v[o0 / 4u];
-            uvec4 h1 = headers.v[o1 / 4u];
-            vec2 dm0 = unpackHalf2x16(h0.x);
-            vec2 dm1 = unpackHalf2x16(h1.x);
+            uvec4 h = headers.v[(h_r1 ? o1 : o0) / 4u];
+            uint dm_ot = subgroupShuffleXor(h.x, 1u);
+            vec2 dm0 = unpackHalf2x16(h_r1 ? dm_ot : h.x);
+            vec2 dm1 = unpackHalf2x16(h_r1 ? h.x : dm_ot);
             vec2 dx0 = vec2(uintBitsToFloat(x.v[x00 + 64u]), uintBitsToFloat(x.v[x01 + 64u]));
-            vec2 dx1 = vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u]));
+            vec2 dx1 = hi ? vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u])) : vec2(0.0);
             uvec2 high0 = uvec2(w.v[o0 + 4u + c], w.v[o0 + 5u + c]);
             uvec2 high1 = uvec2(w.v[o1 + 4u + c], w.v[o1 + 5u + c]);
             [[dont_unroll]] for (uint pair = 0u; pair < 4u; ++pair) {
@@ -109,78 +116,105 @@ priv fn matrix_q5() -> str {
                 uvec2 low0 = uvec2(w.v[off0], w.v[off0 + 1u]);
                 uvec2 low1 = uvec2(w.v[off1], w.v[off1 + 1u]);
                 uint pick = (pair & 1u) * 16u;
-                uint ls0 = h0.y >> pick, lm0 = h0.z >> pick, z0 = h0.w >> pick;
-                uint sc0 = pair < 2u ? (ls0 & 0x3f3fu) : ((z0 & 0x0f0fu) | ((ls0 & 0xc0c0u) >> 2u));
-                uint mn0 = pair < 2u ? (lm0 & 0x3f3fu) : (((z0 >> 4u) & 0x0f0fu) | ((lm0 & 0xc0c0u) >> 2u));
-                uint ls1 = h1.y >> pick, lm1 = h1.z >> pick, z1 = h1.w >> pick;
-                uint sc1 = pair < 2u ? (ls1 & 0x3f3fu) : ((z1 & 0x0f0fu) | ((ls1 & 0xc0c0u) >> 2u));
-                uint mn1 = pair < 2u ? (lm1 & 0x3f3fu) : (((z1 >> 4u) & 0x0f0fu) | ((lm1 & 0xc0c0u) >> 2u));
+                uint ls = h.y >> pick, lm = h.z >> pick, z = h.w >> pick;
+                uint sc = pair < 2u ? (ls & 0x3f3fu) : ((z & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u));
+                uint mn = pair < 2u ? (lm & 0x3f3fu) : (((z >> 4u) & 0x0f0fu) | ((lm & 0xc0c0u) >> 2u));
+                uint sm_my = (sc & 65535u) | (mn << 16u);
+                uint sm_ot = subgroupShuffleXor(sm_my, 1u);
+                uint sm0 = h_r1 ? sm_ot : sm_my;
+                uint sm1 = h_r1 ? sm_my : sm_ot;
                 MC s00 = MC(0.0), s01 = MC(0.0), s10 = MC(0.0), s11 = MC(0.0);
                 [[dont_unroll]] for (uint part = 0u; part < 2u; ++part) {
                     uint t = pair * 2u + part;
+                    float m0 = float((sm0 >> (16u + 8u * part)) & 255u);
+                    float m1 = float((sm1 >> (16u + 8u * part)) & 255u);
                     uint ux00 = x.v[x00 + t * 8u + r];
                     uint ux01 = x.v[x01 + t * 8u + r];
-                    uint ux10 = x.v[x10 + t * 8u + r];
-                    uint ux11 = x.v[x11 + t * 8u + r];
-                    ivec4 sx = ivec4(
-                        dotPacked4x8EXT(int(ux00), 0x01010101),
-                        dotPacked4x8EXT(int(ux01), 0x01010101),
-                        dotPacked4x8EXT(int(ux10), 0x01010101),
-                        dotPacked4x8EXT(int(ux11), 0x01010101));
-                    sx += subgroupShuffleXor(sx, 2u);
-                    sx += subgroupShuffleXor(sx, 4u);
-                    sx += subgroupShuffleXor(sx, 16u);
-                    float m0 = float((mn0 >> (8u * part)) & 255u);
-                    float m1 = float((mn1 >> (8u * part)) & 255u);
-                    acc00 = fma(-vec2(sx.xy), dx0 * (dm0.y * m0), acc00);
-                    acc01 = fma(-vec2(sx.zw), dx1 * (dm0.y * m0), acc01);
-                    acc10 = fma(-vec2(sx.xy), dx0 * (dm1.y * m1), acc10);
-                    acc11 = fma(-vec2(sx.zw), dx1 * (dm1.y * m1), acc11);
                     f16vec4 xv0 = agx_q8_u32_magic_to_f16vec4(ux00);
                     f16vec4 yv0 = agx_q8_u32_magic_to_f16vec4(ux01);
-                    f16vec4 xv1 = agx_q8_u32_magic_to_f16vec4(ux10);
-                    f16vec4 yv1 = agx_q8_u32_magic_to_f16vec4(ux11);
+                    f16vec4 xv1 = f16vec4(0.0), yv1 = f16vec4(0.0);
+                    if (hi) {
+                        uint ux10 = x.v[x10 + t * 8u + r];
+                        uint ux11 = x.v[x11 + t * 8u + r];
+                        ivec4 sx = ivec4(
+                            dotPacked4x8EXT(int(ux00), 0x01010101),
+                            dotPacked4x8EXT(int(ux01), 0x01010101),
+                            dotPacked4x8EXT(int(ux10), 0x01010101),
+                            dotPacked4x8EXT(int(ux11), 0x01010101));
+                        sx += subgroupShuffleXor(sx, 2u);
+                        sx += subgroupShuffleXor(sx, 4u);
+                        sx += subgroupShuffleXor(sx, 16u);
+                        acc00 = fma(-vec2(sx.xy), dx0 * (dm0.y * m0), acc00);
+                        acc01 = fma(-vec2(sx.zw), dx1 * (dm0.y * m0), acc01);
+                        acc10 = fma(-vec2(sx.xy), dx0 * (dm1.y * m1), acc10);
+                        acc11 = fma(-vec2(sx.zw), dx1 * (dm1.y * m1), acc11);
+                        xv1 = agx_q8_u32_magic_to_f16vec4(ux10);
+                        yv1 = agx_q8_u32_magic_to_f16vec4(ux11);
+                    } else {
+                        ivec2 sx = ivec2(
+                            dotPacked4x8EXT(int(ux00), 0x01010101),
+                            dotPacked4x8EXT(int(ux01), 0x01010101));
+                        sx += subgroupShuffleXor(sx, 2u);
+                        sx += subgroupShuffleXor(sx, 4u);
+                        sx += subgroupShuffleXor(sx, 16u);
+                        acc00 = fma(-vec2(sx), dx0 * (dm0.y * m0), acc00);
+                        acc10 = fma(-vec2(sx), dx0 * (dm1.y * m1), acc10);
+                    }
                     {
                         uvec2 q0 = ((low0 >> (part * 4u)) & 0x0f0f0f0fu) | (((high0 >> t) & 0x01010101u) << 4u);
-                        float16_t ds0 = float16_t((sc0 >> (8u * part)) & 255u);
+                        float16_t ds0 = float16_t((sm0 >> (8u * part)) & 255u);
                         f16vec4 wa0 = agx_q8_u32_magic_to_f16vec4(q0.x) * ds0;
                         f16vec4 wa1 = agx_q8_u32_magic_to_f16vec4(q0.y) * ds0;
                         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                            MA a0; MB d0, d1;
+                            MA a0; MB d0;
                             a0[0] = wa0[j]; a0[1] = wa1[j];
                             d0[0] = xv0[j]; d0[1] = yv0[j];
-                            d1[0] = xv1[j]; d1[1] = yv1[j];
                             s00 = coopMatMulAdd(a0, d0, s00);
-                            s01 = coopMatMulAdd(a0, d1, s01);
+                        }
+                        if (hi) {
+                            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                                MA a0; MB d1;
+                                a0[0] = wa0[j]; a0[1] = wa1[j];
+                                d1[0] = xv1[j]; d1[1] = yv1[j];
+                                s01 = coopMatMulAdd(a0, d1, s01);
+                            }
                         }
                     }
                     {
                         uvec2 q1 = ((low1 >> (part * 4u)) & 0x0f0f0f0fu) | (((high1 >> t) & 0x01010101u) << 4u);
-                        float16_t ds1 = float16_t((sc1 >> (8u * part)) & 255u);
+                        float16_t ds1 = float16_t((sm1 >> (8u * part)) & 255u);
                         f16vec4 wb0 = agx_q8_u32_magic_to_f16vec4(q1.x) * ds1;
                         f16vec4 wb1 = agx_q8_u32_magic_to_f16vec4(q1.y) * ds1;
                         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                            MA a1; MB d0, d1;
+                            MA a1; MB d0;
                             a1[0] = wb0[j]; a1[1] = wb1[j];
                             d0[0] = xv0[j]; d0[1] = yv0[j];
-                            d1[0] = xv1[j]; d1[1] = yv1[j];
                             s10 = coopMatMulAdd(a1, d0, s10);
-                            s11 = coopMatMulAdd(a1, d1, s11);
+                        }
+                        if (hi) {
+                            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                                MA a1; MB d1;
+                                a1[0] = wb0[j]; a1[1] = wb1[j];
+                                d1[0] = xv1[j]; d1[1] = yv1[j];
+                                s11 = coopMatMulAdd(a1, d1, s11);
+                            }
                         }
                     }
                 }
                 acc00 = fma(dx0 * dm0.x, vec2(s00[0], s00[1]), acc00);
-                acc01 = fma(dx1 * dm0.x, vec2(s01[0], s01[1]), acc01);
                 acc10 = fma(dx0 * dm1.x, vec2(s10[0], s10[1]), acc10);
-                acc11 = fma(dx1 * dm1.x, vec2(s11[0], s11[1]), acc11);
+                if (hi) {
+                    acc01 = fma(dx1 * dm0.x, vec2(s01[0], s01[1]), acc01);
+                    acc11 = fma(dx1 * dm1.x, vec2(s11[0], s11[1]), acc11);
+                }
             }
             x00 += 65u; x01 += 65u; x10 += 65u; x11 += 65u;
         }
     """
 }
 
-// Q6_K 16N x 16M MMA: hoist ql (2x reuse) and qh (4x reuse) across side=0..3
-// with [[dont_unroll]] on side to stay <= 64 GPR32 (24-32 ActSG).
+// Q6_K 16N x 16M MMA: hoist MC accumulators across part/which (eliminates tot00..tot11
+// integer conversions, drops GPR32 <= 68) and skip M1 completely on tail tiles (limit <= 8).
 priv fn matrix_q6() -> str {
     """
         AgxBufU16R w = AgxBufU16R(pc.w);
@@ -191,9 +225,8 @@ priv fn matrix_q6() -> str {
             float d0 = unpackHalf2x16(uint(w.v[o0 + 104u])).x;
             float d1 = unpackHalf2x16(uint(w.v[o1 + 104u])).x;
             vec2 dx0 = vec2(uintBitsToFloat(x.v[x00 + 64u]), uintBitsToFloat(x.v[x01 + 64u]));
-            vec2 dx1 = vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u]));
-            ivec2 tot00 = ivec2(0), tot01 = ivec2(0);
-            ivec2 tot10 = ivec2(0), tot11 = ivec2(0);
+            vec2 dx1 = hi ? vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u])) : vec2(0.0);
+            MC s00 = MC(0.0), s01 = MC(0.0), s10 = MC(0.0), s11 = MC(0.0);
             [[dont_unroll]] for (uint part = 0u; part < 2u; ++part) {
                 [[dont_unroll]] for (uint which = 0u; which < 2u; ++which) {
                     uint la = part * 32u + which * 8u + c;
@@ -205,7 +238,6 @@ priv fn matrix_q6() -> str {
                     uint p1a = uint(w.v[o1 + la]) | (uint(w.v[o1 + la + 1u]) << 16u);
                     uint p1b = uint(w.v[o1 + lb]) | (uint(w.v[o1 + lb + 1u]) << 16u);
                     uint z1  = uint(w.v[o1 + ho]) | (uint(w.v[o1 + ho + 1u]) << 16u);
-                    MC s00 = MC(0.0), s01 = MC(0.0), s10 = MC(0.0), s11 = MC(0.0);
                     [[dont_unroll]] for (uint side = 0u; side < 4u; ++side) {
                         uint sub = part * 8u + side * 2u + which;
                         uint soff = 96u + part * 4u + side;
@@ -218,39 +250,48 @@ priv fn matrix_q6() -> str {
                         f16vec4 wa = (agx_q8_u32_magic_to_f16vec4(q0) - f16vec4(float16_t(32.0))) * sc0;
                         f16vec4 wb = (agx_q8_u32_magic_to_f16vec4(q1) - f16vec4(float16_t(32.0))) * sc1;
                         uint xw0 = uint(xs.v[x00 * 2u + sub * 8u + r]) | (uint(xs.v[x01 * 2u + sub * 8u + r]) << 16u);
-                        uint xw1 = uint(xs.v[x10 * 2u + sub * 8u + r]) | (uint(xs.v[x11 * 2u + sub * 8u + r]) << 16u);
                         f16vec4 xx0 = agx_q8_u32_magic_to_f16vec4(xw0);
-                        f16vec4 xx1 = agx_q8_u32_magic_to_f16vec4(xw1);
-                        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-                            MA a0, a1; MB act0, act1;
-                            a0[0] = wa[j];   a0[1] = wa[j + 2u];
-                            a1[0] = wb[j];   a1[1] = wb[j + 2u];
-                            act0[0] = xx0[j]; act0[1] = xx0[j + 2u];
-                            act1[0] = xx1[j]; act1[1] = xx1[j + 2u];
-                            s00 = coopMatMulAdd(a0, act0, s00);
-                            s01 = coopMatMulAdd(a0, act1, s01);
-                            s10 = coopMatMulAdd(a1, act0, s10);
-                            s11 = coopMatMulAdd(a1, act1, s11);
+                        if (hi) {
+                            uint xw1 = uint(xs.v[x10 * 2u + sub * 8u + r]) | (uint(xs.v[x11 * 2u + sub * 8u + r]) << 16u);
+                            f16vec4 xx1 = agx_q8_u32_magic_to_f16vec4(xw1);
+                            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                                MA a0, a1; MB act0, act1;
+                                a0[0] = wa[j];   a0[1] = wa[j + 2u];
+                                a1[0] = wb[j];   a1[1] = wb[j + 2u];
+                                act0[0] = xx0[j]; act0[1] = xx0[j + 2u];
+                                act1[0] = xx1[j]; act1[1] = xx1[j + 2u];
+                                s00 = coopMatMulAdd(a0, act0, s00);
+                                s01 = coopMatMulAdd(a0, act1, s01);
+                                s10 = coopMatMulAdd(a1, act0, s10);
+                                s11 = coopMatMulAdd(a1, act1, s11);
+                            }
+                        } else {
+                            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                                MA a0, a1; MB act0;
+                                a0[0] = wa[j];   a0[1] = wa[j + 2u];
+                                a1[0] = wb[j];   a1[1] = wb[j + 2u];
+                                act0[0] = xx0[j]; act0[1] = xx0[j + 2u];
+                                s00 = coopMatMulAdd(a0, act0, s00);
+                                s10 = coopMatMulAdd(a1, act0, s10);
+                            }
                         }
                     }
-                    tot00 += ivec2(s00[0], s00[1]);
-                    tot01 += ivec2(s01[0], s01[1]);
-                    tot10 += ivec2(s10[0], s10[1]);
-                    tot11 += ivec2(s11[0], s11[1]);
                 }
             }
-            acc00 = fma(dx0 * d0, vec2(tot00), acc00);
-            acc01 = fma(dx1 * d0, vec2(tot01), acc01);
-            acc10 = fma(dx0 * d1, vec2(tot10), acc10);
-            acc11 = fma(dx1 * d1, vec2(tot11), acc11);
+            acc00 = fma(dx0 * d0, vec2(s00[0], s00[1]), acc00);
+            acc10 = fma(dx0 * d1, vec2(s10[0], s10[1]), acc10);
+            if (hi) {
+                acc01 = fma(dx1 * d0, vec2(s01[0], s01[1]), acc01);
+                acc11 = fma(dx1 * d1, vec2(s11[0], s11[1]), acc11);
+            }
             x00 += 65u; x01 += 65u; x10 += 65u; x11 += 65u;
         }
     """
 }
 
 // Fused planar Q4_K gate + up + SwiGLU 16N x 16M MMA (bits == 47).
-// Reads AGX_Q4_K_PLANAR weights and FP32 x directly (no Q8_K pack needed),
-// shares routing and x loads across gate and up, and emits silu(gate) * up.
+// 4-lane cooperative header broadcast cuts dm/sc header loads 32x and header
+// scale/min decode ALU 4x; wave-uniform `hi = limit > 8u` skips M1 on tail tiles.
 priv fn routed_matrix_q4_glu() -> str {
     """
     #extension GL_KHR_cooperative_matrix : require
@@ -272,6 +313,7 @@ priv fn routed_matrix_q4_glu() -> str {
         uint expert = (desc >> 16u) & 511u;
         uint limit = (desc >> 28u) + 1u;
         uint end = i + limit - 1u;
+        bool hi = limit > 8u;
         if (expert >= pc.experts) {
             if (c < limit) {
                 uint p = codes.v[min(i + c, end)] & 65535u;
@@ -283,15 +325,17 @@ priv fn routed_matrix_q4_glu() -> str {
                 AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
                 AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
             }
-            if (8u + c < limit) {
-                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
-            }
-            if (9u + c < limit) {
-                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+            if (hi) {
+                if (8u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
+                if (9u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
             }
             return;
         }
@@ -303,69 +347,113 @@ priv fn routed_matrix_q4_glu() -> str {
         uint xstep = WIDTH / 4u;
         uint x00 = ((codes.v[min(i + c, end)] & 65535u) >> 3u) * xstep;
         uint x01 = ((codes.v[min(i + c + 1u, end)] & 65535u) >> 3u) * xstep;
-        uint x10 = ((codes.v[min(i + 8u + c, end)] & 65535u) >> 3u) * xstep;
-        uint x11 = ((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> 3u) * xstep;
+        uint x10 = hi ? (((codes.v[min(i + 8u + c, end)] & 65535u) >> 3u) * xstep) : x00;
+        uint x11 = hi ? (((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> 3u) * xstep) : x01;
         AgxBufQ4_KPlanarST wg = AgxBufQ4_KPlanarST(pc.w);
         AgxBufQ4_KPlanarST wu = AgxBufQ4_KPlanarST(pc.w2);
         AgxBufVec4R x = AgxBufVec4R(pc.x);
         MC g00 = MC(0.0), g01 = MC(0.0), g10 = MC(0.0), g11 = MC(0.0);
         MC u00 = MC(0.0), u01 = MC(0.0), u10 = MC(0.0), u11 = MC(0.0);
+        // Lanes sharing (lane & ~9u) have identical agx_cmat8_row(lane) = ((lane>>1)&3)|((lane>>2)&4):
+        // (lane & 9u) == 0: wg lr0, 1: wg lr1, 8: wu lr0, 9: wu lr1.
+        uint h_lane_base = lane & ~9u;
+        uint h_lr = ((lane & 1u) != 0u) ? lr1 : lr0;
+        AgxBufQ4_KPlanarST wh = AgxBufQ4_KPlanarST(((lane & 8u) != 0u) ? pc.w2 : pc.w);
         [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
             uint t = base_tile + b;
+            uint h_dm  = wh.st[t].dm[h_lr];
+            uint h_sc0 = wh.st[t].sc[0][h_lr];
+            uint h_sc1 = wh.st[t].sc[1][h_lr];
+            uint h_sc2 = wh.st[t].sc[2][h_lr];
             [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint p_my = packFloat2x16(agx_q4_k_sub_scale_min_f16(h_dm, h_sc0, h_sc1, h_sc2, j));
                 uint xo = b * 64u + j * 8u + r;
                 f16vec4 xv0 = f16vec4(x.v[x00 + xo]);
                 f16vec4 yv0 = f16vec4(x.v[x01 + xo]);
-                f16vec4 xv1 = f16vec4(x.v[x10 + xo]);
-                f16vec4 yv1 = f16vec4(x.v[x11 + xo]);
-                {
-                    f16vec2 ds0 = agx_q4_k_sub_scale_min_f16(wg.st[t].dm[lr0], wg.st[t].sc[0][lr0], wg.st[t].sc[1][lr0], wg.st[t].sc[2][lr0], j);
-                    f16vec2 ds1 = agx_q4_k_sub_scale_min_f16(wg.st[t].dm[lr1], wg.st[t].sc[0][lr1], wg.st[t].sc[1][lr1], wg.st[t].sc[2][lr1], j);
-                    uint q0 = wg.st[t].qs[j][lr0][icol];
-                    uint q1 = wg.st[t].qs[j][lr1][icol];
-                    [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
-                        MB d0, d1;
-                        d0[0] = xv0[ks]; d0[1] = yv0[ks];
-                        d1[0] = xv1[ks]; d1[1] = yv1[ks];
-                        f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
-                        f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
-                        MA ma0, ma1;
-                        ma0[0] = a0.x; ma0[1] = a0.y;
-                        ma1[0] = a1.x; ma1[1] = a1.y;
-                        g00 = coopMatMulAdd(ma0, d0, g00);
-                        g01 = coopMatMulAdd(ma0, d1, g01);
-                        g10 = coopMatMulAdd(ma1, d0, g10);
-                        g11 = coopMatMulAdd(ma1, d1, g11);
+                if (hi) {
+                    f16vec4 xv1 = f16vec4(x.v[x10 + xo]);
+                    f16vec4 yv1 = f16vec4(x.v[x11 + xo]);
+                    {
+                        f16vec2 ds0 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base));
+                        f16vec2 ds1 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 1u));
+                        uint q0 = wg.st[t].qs[j][lr0][icol];
+                        uint q1 = wg.st[t].qs[j][lr1][icol];
+                        [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                            MB d0, d1;
+                            d0[0] = xv0[ks]; d0[1] = yv0[ks];
+                            d1[0] = xv1[ks]; d1[1] = yv1[ks];
+                            f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
+                            f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
+                            MA ma0, ma1;
+                            ma0[0] = a0.x; ma0[1] = a0.y;
+                            ma1[0] = a1.x; ma1[1] = a1.y;
+                            g00 = coopMatMulAdd(ma0, d0, g00);
+                            g01 = coopMatMulAdd(ma0, d1, g01);
+                            g10 = coopMatMulAdd(ma1, d0, g10);
+                            g11 = coopMatMulAdd(ma1, d1, g11);
+                        }
                     }
-                }
-                {
-                    f16vec2 ds0 = agx_q4_k_sub_scale_min_f16(wu.st[t].dm[lr0], wu.st[t].sc[0][lr0], wu.st[t].sc[1][lr0], wu.st[t].sc[2][lr0], j);
-                    f16vec2 ds1 = agx_q4_k_sub_scale_min_f16(wu.st[t].dm[lr1], wu.st[t].sc[0][lr1], wu.st[t].sc[1][lr1], wu.st[t].sc[2][lr1], j);
-                    uint q0 = wu.st[t].qs[j][lr0][icol];
-                    uint q1 = wu.st[t].qs[j][lr1][icol];
-                    [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
-                        MB d0, d1;
-                        d0[0] = xv0[ks]; d0[1] = yv0[ks];
-                        d1[0] = xv1[ks]; d1[1] = yv1[ks];
-                        f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
-                        f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
-                        MA ma0, ma1;
-                        ma0[0] = a0.x; ma0[1] = a0.y;
-                        ma1[0] = a1.x; ma1[1] = a1.y;
-                        u00 = coopMatMulAdd(ma0, d0, u00);
-                        u01 = coopMatMulAdd(ma0, d1, u01);
-                        u10 = coopMatMulAdd(ma1, d0, u10);
-                        u11 = coopMatMulAdd(ma1, d1, u11);
+                    {
+                        f16vec2 ds0 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 8u));
+                        f16vec2 ds1 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 9u));
+                        uint q0 = wu.st[t].qs[j][lr0][icol];
+                        uint q1 = wu.st[t].qs[j][lr1][icol];
+                        [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                            MB d0, d1;
+                            d0[0] = xv0[ks]; d0[1] = yv0[ks];
+                            d1[0] = xv1[ks]; d1[1] = yv1[ks];
+                            f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
+                            f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
+                            MA ma0, ma1;
+                            ma0[0] = a0.x; ma0[1] = a0.y;
+                            ma1[0] = a1.x; ma1[1] = a1.y;
+                            u00 = coopMatMulAdd(ma0, d0, u00);
+                            u01 = coopMatMulAdd(ma0, d1, u01);
+                            u10 = coopMatMulAdd(ma1, d0, u10);
+                            u11 = coopMatMulAdd(ma1, d1, u11);
+                        }
+                    }
+                } else {
+                    {
+                        f16vec2 ds0 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base));
+                        f16vec2 ds1 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 1u));
+                        uint q0 = wg.st[t].qs[j][lr0][icol];
+                        uint q1 = wg.st[t].qs[j][lr1][icol];
+                        [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                            MB d0;
+                            d0[0] = xv0[ks]; d0[1] = yv0[ks];
+                            f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
+                            f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
+                            MA ma0, ma1;
+                            ma0[0] = a0.x; ma0[1] = a0.y;
+                            ma1[0] = a1.x; ma1[1] = a1.y;
+                            g00 = coopMatMulAdd(ma0, d0, g00);
+                            g10 = coopMatMulAdd(ma1, d0, g10);
+                        }
+                    }
+                    {
+                        f16vec2 ds0 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 8u));
+                        f16vec2 ds1 = unpackFloat2x16(subgroupShuffle(p_my, h_lane_base | 9u));
+                        uint q0 = wu.st[t].qs[j][lr0][icol];
+                        uint q1 = wu.st[t].qs[j][lr1][icol];
+                        [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                            MB d0;
+                            d0[0] = xv0[ks]; d0[1] = yv0[ks];
+                            f16vec2 a0 = agx_q4_k_swar2_to_f16vec2(q0 >> (ks * 4u), ds0.xx, ds0.yy);
+                            f16vec2 a1 = agx_q4_k_swar2_to_f16vec2(q1 >> (ks * 4u), ds1.xx, ds1.yy);
+                            MA ma0, ma1;
+                            ma0[0] = a0.x; ma0[1] = a0.y;
+                            ma1[0] = a1.x; ma1[1] = a1.y;
+                            u00 = coopMatMulAdd(ma0, d0, u00);
+                            u10 = coopMatMulAdd(ma1, d0, u10);
+                        }
                     }
                 }
             }
         }
-        vec2 gv00 = vec2(g00[0], g00[1]), gv01 = vec2(g01[0], g01[1]);
-        vec2 gv10 = vec2(g10[0], g10[1]), gv11 = vec2(g11[0], g11[1]);
+        vec2 gv00 = vec2(g00[0], g00[1]), gv10 = vec2(g10[0], g10[1]);
         vec2 acc00 = (gv00 / (vec2(1.0) + exp(-gv00))) * vec2(u00[0], u00[1]);
-        vec2 acc01 = (gv01 / (vec2(1.0) + exp(-gv01))) * vec2(u01[0], u01[1]);
         vec2 acc10 = (gv10 / (vec2(1.0) + exp(-gv10))) * vec2(u10[0], u10[1]);
-        vec2 acc11 = (gv11 / (vec2(1.0) + exp(-gv11))) * vec2(u11[0], u11[1]);
         if (c < limit) {
             uint p = codes.v[min(i + c, end)] & 65535u;
             AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc00.x;
@@ -376,23 +464,27 @@ priv fn routed_matrix_q4_glu() -> str {
             AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc00.y;
             AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc10.y;
         }
-        if (8u + c < limit) {
-            uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
-        }
-        if (9u + c < limit) {
-            uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+        if (hi) {
+            vec2 gv01 = vec2(g01[0], g01[1]), gv11 = vec2(g11[0], g11[1]);
+            vec2 acc01 = (gv01 / (vec2(1.0) + exp(-gv01))) * vec2(u01[0], u01[1]);
+            vec2 acc11 = (gv11 / (vec2(1.0) + exp(-gv11))) * vec2(u11[0], u11[1]);
+            if (8u + c < limit) {
+                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
+            }
+            if (9u + c < limit) {
+                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+            }
         }
     }
     """
 }
 
 // Fused Q5_K gate + up + SwiGLU 16N x 16M MMA (bits == 49).
-// Two-pass loop (pass 0 = gate, pass 1 = up) shares routing, Q8_K packing,
-// and L1-hot activations while keeping GPR32 <= 80 with 0:0 spills.
+// Hoists MC accumulators across all 4 pairs and skips M1 on tail tiles (limit <= 8).
 priv fn routed_matrix_q5_glu() -> str {
     """
     #extension GL_KHR_cooperative_matrix : require
@@ -414,6 +506,7 @@ priv fn routed_matrix_q5_glu() -> str {
         uint expert = (desc >> 16u) & 511u;
         uint limit = (desc >> 28u) + 1u;
         uint end = i + limit - 1u;
+        bool hi = limit > 8u;
         if (expert >= pc.experts) {
             if (c < limit) {
                 uint p = codes.v[min(i + c, end)] & 65535u;
@@ -425,15 +518,17 @@ priv fn routed_matrix_q5_glu() -> str {
                 AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
                 AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
             }
-            if (8u + c < limit) {
-                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
-            }
-            if (9u + c < limit) {
-                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-                AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
-                AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+            if (hi) {
+                if (8u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
+                if (9u + c < limit) {
+                    uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row0] = 0.0;
+                    AgxBufF32RW(pc.y).v[p * pc.n + row1] = 0.0;
+                }
             }
             return;
         }
@@ -441,11 +536,12 @@ priv fn routed_matrix_q5_glu() -> str {
         uint xstep = (WIDTH / 256u) * 65u;
         uint xb00 = ((codes.v[min(i + c, end)] & 65535u) >> 3u) * xstep;
         uint xb01 = ((codes.v[min(i + c + 1u, end)] & 65535u) >> 3u) * xstep;
-        uint xb10 = ((codes.v[min(i + 8u + c, end)] & 65535u) >> 3u) * xstep;
-        uint xb11 = ((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> 3u) * xstep;
+        uint xb10 = hi ? (((codes.v[min(i + 8u + c, end)] & 65535u) >> 3u) * xstep) : xb00;
+        uint xb11 = hi ? (((codes.v[min(i + 8u + c + 1u, end)] & 65535u) >> 3u) * xstep) : xb01;
         AgxBufU32R x = AgxBufU32R(pc.x);
         vec2 g00 = vec2(0.0), g01 = vec2(0.0), g10 = vec2(0.0), g11 = vec2(0.0);
         vec2 acc00 = vec2(0.0), acc01 = vec2(0.0), acc10 = vec2(0.0), acc11 = vec2(0.0);
+        bool h_r1 = (lane & 1u) != 0u;
         [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
             uint64_t w_va = (pass == 0u) ? pc.w : pc.w2;
             AgxBufU32R w = AgxBufU32R(w_va);
@@ -455,12 +551,12 @@ priv fn routed_matrix_q5_glu() -> str {
             [[dont_unroll]] for (uint b = 0u; b < WIDTH / 256u; ++b) {
                 uint o0 = (first0 + b) * 44u;
                 uint o1 = o0 + 8u * (WIDTH / 256u) * 44u;
-                uvec4 h0 = headers.v[o0 / 4u];
-                uvec4 h1 = headers.v[o1 / 4u];
-                vec2 dm0 = unpackHalf2x16(h0.x);
-                vec2 dm1 = unpackHalf2x16(h1.x);
+                uvec4 h = headers.v[(h_r1 ? o1 : o0) / 4u];
+                uint dm_ot = subgroupShuffleXor(h.x, 1u);
+                vec2 dm0 = unpackHalf2x16(h_r1 ? dm_ot : h.x);
+                vec2 dm1 = unpackHalf2x16(h_r1 ? h.x : dm_ot);
                 vec2 dx0 = vec2(uintBitsToFloat(x.v[x00 + 64u]), uintBitsToFloat(x.v[x01 + 64u]));
-                vec2 dx1 = vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u]));
+                vec2 dx1 = hi ? vec2(uintBitsToFloat(x.v[x10 + 64u]), uintBitsToFloat(x.v[x11 + 64u])) : vec2(0.0);
                 uvec2 high0 = uvec2(w.v[o0 + 4u + c], w.v[o0 + 5u + c]);
                 uvec2 high1 = uvec2(w.v[o1 + 4u + c], w.v[o1 + 5u + c]);
                 [[dont_unroll]] for (uint pair = 0u; pair < 4u; ++pair) {
@@ -469,70 +565,97 @@ priv fn routed_matrix_q5_glu() -> str {
                     uvec2 low0 = uvec2(w.v[off0], w.v[off0 + 1u]);
                     uvec2 low1 = uvec2(w.v[off1], w.v[off1 + 1u]);
                     uint pick = (pair & 1u) * 16u;
-                    uint ls0 = h0.y >> pick, lm0 = h0.z >> pick, z0 = h0.w >> pick;
-                    uint sc0 = pair < 2u ? (ls0 & 0x3f3fu) : ((z0 & 0x0f0fu) | ((ls0 & 0xc0c0u) >> 2u));
-                    uint mn0 = pair < 2u ? (lm0 & 0x3f3fu) : (((z0 >> 4u) & 0x0f0fu) | ((lm0 & 0xc0c0u) >> 2u));
-                    uint ls1 = h1.y >> pick, lm1 = h1.z >> pick, z1 = h1.w >> pick;
-                    uint sc1 = pair < 2u ? (ls1 & 0x3f3fu) : ((z1 & 0x0f0fu) | ((ls1 & 0xc0c0u) >> 2u));
-                    uint mn1 = pair < 2u ? (lm1 & 0x3f3fu) : (((z1 >> 4u) & 0x0f0fu) | ((lm1 & 0xc0c0u) >> 2u));
+                    uint ls = h.y >> pick, lm = h.z >> pick, z = h.w >> pick;
+                    uint sc = pair < 2u ? (ls & 0x3f3fu) : ((z & 0x0f0fu) | ((ls & 0xc0c0u) >> 2u));
+                    uint mn = pair < 2u ? (lm & 0x3f3fu) : (((z >> 4u) & 0x0f0fu) | ((lm & 0xc0c0u) >> 2u));
+                    uint sm_my = (sc & 65535u) | (mn << 16u);
+                    uint sm_ot = subgroupShuffleXor(sm_my, 1u);
+                    uint sm0 = h_r1 ? sm_ot : sm_my;
+                    uint sm1 = h_r1 ? sm_my : sm_ot;
                     MC s00 = MC(0.0), s01 = MC(0.0), s10 = MC(0.0), s11 = MC(0.0);
                     [[dont_unroll]] for (uint part = 0u; part < 2u; ++part) {
                         uint t = pair * 2u + part;
+                        float m0 = float((sm0 >> (16u + 8u * part)) & 255u);
+                        float m1 = float((sm1 >> (16u + 8u * part)) & 255u);
                         uint ux00 = x.v[x00 + t * 8u + r];
                         uint ux01 = x.v[x01 + t * 8u + r];
-                        uint ux10 = x.v[x10 + t * 8u + r];
-                        uint ux11 = x.v[x11 + t * 8u + r];
-                        ivec4 sx = ivec4(
-                            dotPacked4x8EXT(int(ux00), 0x01010101),
-                            dotPacked4x8EXT(int(ux01), 0x01010101),
-                            dotPacked4x8EXT(int(ux10), 0x01010101),
-                            dotPacked4x8EXT(int(ux11), 0x01010101));
-                        sx += subgroupShuffleXor(sx, 2u);
-                        sx += subgroupShuffleXor(sx, 4u);
-                        sx += subgroupShuffleXor(sx, 16u);
-                        float m0 = float((mn0 >> (8u * part)) & 255u);
-                        float m1 = float((mn1 >> (8u * part)) & 255u);
-                        acc00 = fma(-vec2(sx.xy), dx0 * (dm0.y * m0), acc00);
-                        acc01 = fma(-vec2(sx.zw), dx1 * (dm0.y * m0), acc01);
-                        acc10 = fma(-vec2(sx.xy), dx0 * (dm1.y * m1), acc10);
-                        acc11 = fma(-vec2(sx.zw), dx1 * (dm1.y * m1), acc11);
                         f16vec4 xv0 = agx_q8_u32_magic_to_f16vec4(ux00);
                         f16vec4 yv0 = agx_q8_u32_magic_to_f16vec4(ux01);
-                        f16vec4 xv1 = agx_q8_u32_magic_to_f16vec4(ux10);
-                        f16vec4 yv1 = agx_q8_u32_magic_to_f16vec4(ux11);
+                        f16vec4 xv1 = f16vec4(0.0), yv1 = f16vec4(0.0);
+                        if (hi) {
+                            uint ux10 = x.v[x10 + t * 8u + r];
+                            uint ux11 = x.v[x11 + t * 8u + r];
+                            ivec4 sx = ivec4(
+                                dotPacked4x8EXT(int(ux00), 0x01010101),
+                                dotPacked4x8EXT(int(ux01), 0x01010101),
+                                dotPacked4x8EXT(int(ux10), 0x01010101),
+                                dotPacked4x8EXT(int(ux11), 0x01010101));
+                            sx += subgroupShuffleXor(sx, 2u);
+                            sx += subgroupShuffleXor(sx, 4u);
+                            sx += subgroupShuffleXor(sx, 16u);
+                            acc00 = fma(-vec2(sx.xy), dx0 * (dm0.y * m0), acc00);
+                            acc01 = fma(-vec2(sx.zw), dx1 * (dm0.y * m0), acc01);
+                            acc10 = fma(-vec2(sx.xy), dx0 * (dm1.y * m1), acc10);
+                            acc11 = fma(-vec2(sx.zw), dx1 * (dm1.y * m1), acc11);
+                            xv1 = agx_q8_u32_magic_to_f16vec4(ux10);
+                            yv1 = agx_q8_u32_magic_to_f16vec4(ux11);
+                        } else {
+                            ivec2 sx = ivec2(
+                                dotPacked4x8EXT(int(ux00), 0x01010101),
+                                dotPacked4x8EXT(int(ux01), 0x01010101));
+                            sx += subgroupShuffleXor(sx, 2u);
+                            sx += subgroupShuffleXor(sx, 4u);
+                            sx += subgroupShuffleXor(sx, 16u);
+                            acc00 = fma(-vec2(sx), dx0 * (dm0.y * m0), acc00);
+                            acc10 = fma(-vec2(sx), dx0 * (dm1.y * m1), acc10);
+                        }
                         {
                             uvec2 q0 = ((low0 >> (part * 4u)) & 0x0f0f0f0fu) | (((high0 >> t) & 0x01010101u) << 4u);
-                            float16_t ds0 = float16_t((sc0 >> (8u * part)) & 255u);
+                            float16_t ds0 = float16_t((sm0 >> (8u * part)) & 255u);
                             f16vec4 wa0 = agx_q8_u32_magic_to_f16vec4(q0.x) * ds0;
                             f16vec4 wa1 = agx_q8_u32_magic_to_f16vec4(q0.y) * ds0;
                             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                                MA a0; MB d0, d1;
+                                MA a0; MB d0;
                                 a0[0] = wa0[j]; a0[1] = wa1[j];
                                 d0[0] = xv0[j]; d0[1] = yv0[j];
-                                d1[0] = xv1[j]; d1[1] = yv1[j];
                                 s00 = coopMatMulAdd(a0, d0, s00);
-                                s01 = coopMatMulAdd(a0, d1, s01);
+                            }
+                            if (hi) {
+                                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                                    MA a0; MB d1;
+                                    a0[0] = wa0[j]; a0[1] = wa1[j];
+                                    d1[0] = xv1[j]; d1[1] = yv1[j];
+                                    s01 = coopMatMulAdd(a0, d1, s01);
+                                }
                             }
                         }
                         {
                             uvec2 q1 = ((low1 >> (part * 4u)) & 0x0f0f0f0fu) | (((high1 >> t) & 0x01010101u) << 4u);
-                            float16_t ds1 = float16_t((sc1 >> (8u * part)) & 255u);
+                            float16_t ds1 = float16_t((sm1 >> (8u * part)) & 255u);
                             f16vec4 wb0 = agx_q8_u32_magic_to_f16vec4(q1.x) * ds1;
                             f16vec4 wb1 = agx_q8_u32_magic_to_f16vec4(q1.y) * ds1;
                             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                                MA a1; MB d0, d1;
+                                MA a1; MB d0;
                                 a1[0] = wb0[j]; a1[1] = wb1[j];
                                 d0[0] = xv0[j]; d0[1] = yv0[j];
-                                d1[0] = xv1[j]; d1[1] = yv1[j];
                                 s10 = coopMatMulAdd(a1, d0, s10);
-                                s11 = coopMatMulAdd(a1, d1, s11);
+                            }
+                            if (hi) {
+                                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                                    MA a1; MB d1;
+                                    a1[0] = wb0[j]; a1[1] = wb1[j];
+                                    d1[0] = xv1[j]; d1[1] = yv1[j];
+                                    s11 = coopMatMulAdd(a1, d1, s11);
+                                }
                             }
                         }
                     }
                     acc00 = fma(dx0 * dm0.x, vec2(s00[0], s00[1]), acc00);
-                    acc01 = fma(dx1 * dm0.x, vec2(s01[0], s01[1]), acc01);
                     acc10 = fma(dx0 * dm1.x, vec2(s10[0], s10[1]), acc10);
-                    acc11 = fma(dx1 * dm1.x, vec2(s11[0], s11[1]), acc11);
+                    if (hi) {
+                        acc01 = fma(dx1 * dm0.x, vec2(s01[0], s01[1]), acc01);
+                        acc11 = fma(dx1 * dm1.x, vec2(s11[0], s11[1]), acc11);
+                    }
                 }
                 x00 += 65u; x01 += 65u; x10 += 65u; x11 += 65u;
             }
@@ -541,9 +664,7 @@ priv fn routed_matrix_q5_glu() -> str {
             }
         }
         acc00 = (g00 / (vec2(1.0) + exp(-g00))) * acc00;
-        acc01 = (g01 / (vec2(1.0) + exp(-g01))) * acc01;
         acc10 = (g10 / (vec2(1.0) + exp(-g10))) * acc10;
-        acc11 = (g11 / (vec2(1.0) + exp(-g11))) * acc11;
         if (c < limit) {
             uint p = codes.v[min(i + c, end)] & 65535u;
             AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc00.x;
@@ -554,15 +675,19 @@ priv fn routed_matrix_q5_glu() -> str {
             AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc00.y;
             AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc10.y;
         }
-        if (8u + c < limit) {
-            uint p = codes.v[min(i + 8u + c, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
-        }
-        if (9u + c < limit) {
-            uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
-            AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
-            AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+        if (hi) {
+            acc01 = (g01 / (vec2(1.0) + exp(-g01))) * acc01;
+            acc11 = (g11 / (vec2(1.0) + exp(-g11))) * acc11;
+            if (8u + c < limit) {
+                uint p = codes.v[min(i + 8u + c, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.x;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.x;
+            }
+            if (9u + c < limit) {
+                uint p = codes.v[min(i + 8u + c + 1u, end)] & 65535u;
+                AgxBufF32RW(pc.y).v[p * pc.n + row0] = acc01.y;
+                AgxBufF32RW(pc.y).v[p * pc.n + row1] = acc11.y;
+            }
         }
     }
     """

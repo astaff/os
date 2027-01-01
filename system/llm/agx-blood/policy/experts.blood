@@ -45,10 +45,10 @@ priv fn experts(bits: u32) -> str {
 }
 
 // Fused Q5_K/Q6_K down projection + weighted MoE reduction + optional residual ADD
-// (bits == 65, 66) for M=1: 8 SIMD groups per workgroup (one SG per routing slot)
-// compute the same 4 output rows and reduce weighted outputs in 128B shared memory,
-// staying <= 52 GPR32 (32 ActSGs/core) while eliminating the intermediate down buffer,
-// MOE_WSUM dispatch, residual ADD, and barriers.
+// (bits == 65, 66) for M=1..4: 8 SIMD groups per workgroup (one SG per routing slot)
+// compute the same 4 output rows for token = gl_WorkGroupID.y and reduce weighted
+// outputs in 128B shared memory, staying <= 52 GPR32 (32 ActSGs/core) while
+// eliminating the intermediate down buffer, MOE_WSUM dispatch, residual ADD, and barriers.
 priv fn experts_down_wsum(bits: u32) -> str {
     let s = """
     #extension GL_KHR_shader_subgroup_shuffle : require
@@ -64,9 +64,10 @@ priv fn experts_down_wsum(bits: u32) -> str {
         uint lane = gl_SubgroupInvocationID & 7u;
         uint r = gl_SubgroupInvocationID >> 3u;
         uint sg = gl_SubgroupID;
+        uint token = gl_WorkGroupID.y;
         uint row = gl_WorkGroupID.x * 4u + r;
-        uint expert = AgxBufU32R(pc.ids).v[sg];
-        uint xbase = sg * WIDTH;
+        uint expert = AgxBufU32R(pc.ids).v[token * pc.stride + sg];
+        uint xbase = (token * pc.slots + sg) * WIDTH;
         precise float acc = 0.0;
         if (row < pc.n && expert < pc.experts) {
             uint first = (expert * pc.n + row) * (WIDTH / 256u);
@@ -76,7 +77,7 @@ priv fn experts_down_wsum(bits: u32) -> str {
     s.push("""
         }
         if (lane == 0u) {
-            float wt = (expert < pc.experts) ? AgxBufF32R(pc.w2).v[sg] : 0.0;
+            float wt = (expert < pc.experts) ? AgxBufF32R(pc.w2).v[token * pc.slots + sg] : 0.0;
             smem[sg][r] = acc * wt;
         }
         barrier();
@@ -91,8 +92,9 @@ priv fn experts_down_wsum(bits: u32) -> str {
                 res = res + smem[5][r0];
                 res = res + smem[6][r0];
                 res = res + smem[7][r0];
-                if (pc.res != 0ul) res = res + AgxBufF32R(pc.res).v[out_row];
-                AgxBufF32RW(pc.y).v[out_row] = res;
+                uint out_idx = token * pc.n + out_row;
+                if (pc.res != 0ul) res = res + AgxBufF32R(pc.res).v[out_idx];
+                AgxBufF32RW(pc.y).v[out_idx] = res;
             }
         }
     }

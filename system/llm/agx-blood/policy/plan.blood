@@ -8,7 +8,7 @@ pub fn plan(mesa: u32, bits: u32, k: u32, n: u32, m: u32) -> u32 {
     if mesa == 27 && m <= 8 {
         if (bits == 25 || bits == 55) && k == 2048 && n == 512 { return 2 }
         if (bits == 25 || bits == 26) && k == 512 && n == 2048 { return 4 }
-        if (bits == 65 || bits == 66) && m == 1 && k == 512 && n == 2048 { return 8 }
+        if (bits == 65 || bits == 66) && m <= 4 && k == 512 && n == 2048 { return 8 }
     }
     // ID 14 is planar Q4_K with a separately prepared half-vector.
     if bits == 14 && m == 1 && mesa == 26 {
@@ -109,7 +109,7 @@ test "hyper-connection fusion depends on batch size" {
 
 // Dense products split a row across groups. Direct Q4 computes two
 // adjacent rows per group. Direct Q5/Q6 use a subgroup reduction team.
-// The prefill matrix kernel writes a tile of eight rows per group.
+// The prefill matrix kernel writes a tile of sixteen rows per group.
 @export("agb_rows")
 pub fn rows(mesa: u32, bits: u32, k: u32, groups: u32) -> u32 {
     if (mesa != 26 && mesa != 27) || groups == 0 || groups > 16 { return 0 }
@@ -176,4 +176,8 @@ test "reuse short activation sums only within the reserved range" {
     assert plan(27, 26, 512, 2048, 0) == 0
     assert rows(27, 25, 2048, 2) == 8
     assert rows(27, 26, 512, 2) == 8
+    assert plan(27, 65, 512, 2048, 1) == 8
+    assert plan(27, 66, 512, 2048, 3) == 8
+    assert plan(27, 66, 512, 2048, 4) == 8
+    assert plan(27, 66, 512, 2048, 5) == 0
 }

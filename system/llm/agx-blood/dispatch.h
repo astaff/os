@@ -119,7 +119,7 @@ inline bool launch(agx_compiler *compiler, agx_cdm_stream *stream, agx_barrier_m
     Push lp = p;
     lp.tokens = m;
     return agx_cdm_dispatch(stream, kernel, (p.n + rows - 1) / rows,
-                            grouped ? (m >> 1) + 257 : down_wsum ? 1 : p.slots, (grouped || down_wsum) ? 1 : m, &lp, sizeof(lp), barrier);
+                            grouped ? (m >> 1) + 257 : down_wsum ? m : p.slots, (grouped || down_wsum) ? 1 : m, &lp, sizeof(lp), barrier);
 }
 
 // The CPU fallback also includes SwiGLU between the two Q5_K expert
