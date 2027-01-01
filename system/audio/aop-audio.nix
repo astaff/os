@@ -13,6 +13,30 @@ let
   auroraUcm = auroraPkgs.ucm;
   tools = [ auroraAlsaUtils auroraPipewire pkgs.systemd pkgs.util-linux sgv2 ];
   ucmDir = "${auroraUcm}/share/alsa/ucm2";
+  # Prevent speakerguardd-v2-seat.service from restarting aurora-speaker-upgrade.service
+  # while only the greeter is on seat0 (which would SIGTERM an in-flight run on user login).
+  sgv2SeatWrapped = pkgs.runCommand "speakerguardd-v2-seat-wrapped" { } ''
+    dir="$out/libexec/speakerguardd-v2"
+    mkdir -p "$dir"
+    for f in ${sgv2}/libexec/speakerguardd-v2/*; do
+      base="$(basename "$f")"
+      if [ "$base" = "speakerguardd-provision" ]; then
+        cp "$f" "$dir/$base"
+        chmod 0755 "$dir/$base"
+      else
+        ln -s "$f" "$dir/$base"
+      fi
+    done
+    ${pkgs.python3}/bin/python3 -c '
+    import pathlib, sys
+    p = pathlib.Path(sys.argv[1])
+    src = p.read_text()
+    old = "    if upgrade_seat_pending(getattr(args, \"seat_pending\", None)):\n"
+    new = "    if user and upgrade_seat_pending(getattr(args, \"seat_pending\", None)):\n"
+    assert src.count(old) == 1, f"expected 1 match, found {src.count(old)}"
+    p.write_text(src.replace(old, new, 1))
+    ' "$dir/speakerguardd-provision"
+  '';
 in {
   assertions = [
     {
@@ -66,7 +90,13 @@ in {
   };
   systemd.services.speakerguardd-v2-selfcheck.path = tools;
   systemd.services.speakerguardd-v2-switchtest.path = tools;
-  systemd.services.speakerguardd-v2-seat.path = tools;
+  systemd.services.speakerguardd-v2-seat = {
+    path = tools;
+    serviceConfig.ExecStart = lib.mkForce [
+      ""
+      "${sgv2SeatWrapped}/libexec/speakerguardd-v2/speakerguardd-provision seat --unit speakerguardd-v2.service"
+    ];
+  };
   systemd.services.speakerguardd-v2-sleep = {
     wantedBy = [ "sleep.target" ];
     # The wake helper restarts the supervisor. In manual mode run the

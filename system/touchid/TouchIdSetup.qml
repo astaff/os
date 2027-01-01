@@ -49,9 +49,6 @@ ShellRoot {
     property string enrollFingerId: ""
     property string enrollFingerLabel: "Right Index Finger"
     property int stage: 0
-    property int totalStages: 37
-    property int edgeStart: 22
-    property real smoothProgress: 0.0
     property bool fingerPresent: false
     property bool fingerNeeded: true
     property bool waitingForLift: false
@@ -63,13 +60,6 @@ ShellRoot {
     property string verifyBanner: ""
     property bool verifyOk: false
     property string matchedFingerId: ""
-
-    Behavior on smoothProgress {
-        NumberAnimation {
-            duration: 210
-            easing.type: Easing.OutCubic
-        }
-    }
 
     function sendCmd(obj) {
         if (backend.running)
@@ -197,9 +187,6 @@ ShellRoot {
             root.enrollFingerId = msg.finger || "";
             root.enrollFingerLabel = msg.label || "Finger";
             root.stage = msg.stage || 0;
-            root.totalStages = msg.total || 37;
-            root.edgeStart = msg.edge_start || 22;
-            root.smoothProgress = 0.0;
             root.fingerPresent = !!msg.finger_present;
             root.fingerNeeded = msg.finger_needed !== undefined ? !!msg.finger_needed : true;
             root.waitingForLift = false;
@@ -223,9 +210,6 @@ ShellRoot {
 
         case "stage_passed":
             root.stage = msg.stage || root.stage;
-            root.totalStages = msg.total || root.totalStages;
-            root.edgeStart = msg.edge_start || root.edgeStart;
-            root.smoothProgress = Math.min(1.0, root.stage / Math.max(1, root.totalStages));
             root.retryMessage = "";
             root.waitingForLift = root.fingerPresent;
             root.flashMode = "pass";
@@ -251,7 +235,6 @@ ShellRoot {
             root.enrollFingerLabel = msg.label || root.enrollFingerLabel;
             root.enrolledList = msg.enrolled || root.enrolledList;
             root.authCached = !!msg.auth_cached;
-            root.smoothProgress = 1.0;
             root.waitingForLift = false;
             root.fingerPresent = false;
             root.viewState = "completed";
@@ -280,12 +263,11 @@ ShellRoot {
         }
     }
 
-    onSmoothProgressChanged: ridgeCanvas.requestPaint()
+    onStageChanged: ridgeCanvas.requestPaint()
+    onFingerPresentChanged: ridgeCanvas.requestPaint()
+    onFlashModeChanged: ridgeCanvas.requestPaint()
 
     // Helper titles/coaching for enrolling view
-    readonly property bool isEdgePhase: root.stage >= root.edgeStart
-    readonly property int pctDone: Math.round(root.smoothProgress * 100)
-
     function enrollHeadline() {
         if (root.waitingForLift && root.fingerPresent)
             return "Lift Your Finger";
@@ -293,8 +275,8 @@ ShellRoot {
             return "Hold Steady…";
         if (root.retryMessage.length > 0)
             return "Touch Again";
-        if (root.isEdgePhase)
-            return root.stage === root.edgeStart ? "Now Capture the Edges" : "Tilt to Scan Another Edge";
+        if (root.stage >= 4)
+            return "Tilt & Capture Edges";
         return root.stage === 0 ? "Place Your Finger to Begin" : "Lift & Rest Again";
     }
 
@@ -305,7 +287,7 @@ ShellRoot {
             return root.cCyan;
         if (root.retryMessage.length > 0)
             return root.cAmber;
-        if (root.isEdgePhase)
+        if (root.stage >= 4)
             return root.cPurple;
         return root.cText;
     }
@@ -317,8 +299,8 @@ ShellRoot {
             return "Keep your fingertip still on the ring until it flashes green (don't click the key down).";
         if (root.retryMessage.length > 0)
             return root.retryMessage;
-        if (root.isEdgePhase)
-            return "Roll the tip and outer edges of your " + root.enrollFingerLabel.toLowerCase() + " slightly between touches so Touch ID works from any angle.";
+        if (root.stage >= 4)
+            return "Slightly roll the tip and outer edges of your " + root.enrollFingerLabel.toLowerCase() + " on the remaining touches so Touch ID works from any angle.";
         return "Rest the flat center of your " + root.enrollFingerLabel.toLowerCase() + " lightly on the top-right Touch ID ring, lift when it turns green, and repeat.";
     }
 
@@ -859,30 +841,7 @@ ShellRoot {
                             }
                         }
 
-                        // Step 1 (Center) vs Step 2 (Edges) Pill
-                        Rectangle {
-                            Layout.alignment: Qt.AlignHCenter
-                            implicitWidth: phaseLbl.implicitWidth + 24
-                            height: 26
-                            radius: 13
-                            color: root.isEdgePhase ? "#26bb9af7" : "#247aa2f7"
-                            border.width: 1
-                            border.color: root.isEdgePhase ? "#66bb9af7" : "#557aa2f7"
-
-                            Text {
-                                id: phaseLbl
-                                anchors.centerIn: parent
-                                text: root.isEdgePhase
-                                    ? "STEP 2 OF 2 · EDGES & TIP (TILT FINGER)"
-                                    : "STEP 1 OF 2 · CENTER OF FINGER"
-                                color: root.isEdgePhase ? root.cPurple : root.cCyan
-                                font.pixelSize: 11
-                                font.weight: Font.Bold
-                                font.letterSpacing: 0.6
-                            }
-                        }
-
-                        // Animated Biometric Fingerprint & Circular Ring
+                        // Animated Biometric Fingerprint & Circular Sensor Ring
                         Item {
                             id: scannerWrap
                             Layout.alignment: Qt.AlignHCenter
@@ -927,30 +886,26 @@ ShellRoot {
                                     const cx = width / 2;
                                     const cy = height / 2;
 
-                                    // 1. Outer circular progress track
+                                    // 1. Live Touch ID sensor ring
                                     const ringR = 84;
                                     ctx.beginPath();
                                     ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-                                    ctx.strokeStyle = "#3b4261";
-                                    ctx.lineWidth = 5.5;
+                                    if (root.flashMode === "pass") {
+                                        ctx.strokeStyle = "#9ece6a";
+                                        ctx.lineWidth = 5.5;
+                                    } else if (root.flashMode === "retry") {
+                                        ctx.strokeStyle = "#e0af68";
+                                        ctx.lineWidth = 5.5;
+                                    } else if (root.fingerPresent) {
+                                        ctx.strokeStyle = "#7dcfff";
+                                        ctx.lineWidth = 5.5;
+                                    } else {
+                                        ctx.strokeStyle = "#3b4261";
+                                        ctx.lineWidth = 4.5;
+                                    }
                                     ctx.stroke();
 
-                                    // 2. Active progress arc
-                                    if (root.smoothProgress > 0.002) {
-                                        const startA = -Math.PI / 2;
-                                        const endA = startA + Math.PI * 2 * root.smoothProgress;
-                                        ctx.beginPath();
-                                        ctx.arc(cx, cy, ringR, startA, endA);
-                                        ctx.strokeStyle = root.flashMode === "pass"
-                                            ? "#9ece6a"
-                                            : (root.isEdgePhase ? "#bb9af7" : "#7dcfff");
-                                        ctx.lineWidth = 5.5;
-                                        ctx.lineCap = "round";
-                                        ctx.stroke();
-                                    }
-
-                                    // 3. 24 segmented biometric fingerprint ridge arcs (inner core -> outer edges)
-                                    // Ordered so center whorls fill during Step 1 (0..60%) and outer ridges fill during Step 2 (60..100%).
+                                    // 2. 24 segmented biometric fingerprint ridge arcs (inner core -> outer edges)
                                     const segments = [
                                         // Core whorl (rings 1..2)
                                         { r: 12, a0: 0.95, a1: 2.20, dy: 8 },
@@ -968,7 +923,7 @@ ShellRoot {
                                         { r: 41, a0: -1.76, a1: -1.04, dy: 7 },
                                         { r: 41, a0: -0.84, a1: -0.18, dy: 7 },
                                         { r: 41, a0: 0.92, a1: 2.25, dy: 7 },
-                                        // Outer ridges & edges (rings 5..6 — Step 2 edge grip)
+                                        // Outer ridges & edges (rings 5..6)
                                         { r: 52, a0: -2.72, a1: -2.06, dy: 6 },
                                         { r: 52, a0: -1.88, a1: -1.22, dy: 6 },
                                         { r: 52, a0: -1.04, a1: -0.36, dy: 6 },
@@ -981,7 +936,7 @@ ShellRoot {
                                         { r: 63, a0: 1.85, a1: 2.38, dy: 5 }
                                     ];
 
-                                    const filledCount = Math.round(root.smoothProgress * segments.length);
+                                    const filledCount = Math.min(segments.length, root.stage * 3);
                                     ctx.lineWidth = 3.6;
                                     ctx.lineCap = "round";
 
@@ -995,7 +950,7 @@ ShellRoot {
                                                 : (i >= 14 ? "#bb9af7" : "#7aa2f7");
                                         } else if (root.fingerPresent && i < filledCount + 3) {
                                             ctx.strokeStyle = root.flashMode === "retry" ? "#e0af68" : "#7dcfff";
-                                        } else if (root.flashMode === "retry" && i === filledCount) {
+                                        } else if (root.flashMode === "retry" && i === Math.min(segments.length - 1, filledCount)) {
                                             ctx.strokeStyle = "#e0af68";
                                         } else {
                                             ctx.strokeStyle = "#3b4261";
@@ -1032,40 +987,23 @@ ShellRoot {
                             }
                         }
 
-                        // Smooth Linear Progress Bar + Exact Scan Count
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
+                        // Honest Accepted-Capture Readout
+                        Rectangle {
+                            Layout.alignment: Qt.AlignHCenter
+                            implicitWidth: captureCountLbl.implicitWidth + 24
+                            height: 28
+                            radius: 14
+                            color: root.cBg
+                            border.width: 1
+                            border.color: root.cBorder
 
-                            Rectangle {
-                                Layout.fillWidth: true
-                                height: 8
-                                radius: 4
-                                color: root.cBg
-
-                                Rectangle {
-                                    width: Math.max(root.stage > 0 ? 10 : 0, parent.width * root.smoothProgress)
-                                    height: parent.height
-                                    radius: 4
-                                    color: root.isEdgePhase ? root.cPurple : root.cCyan
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Text {
-                                    text: "Scan " + root.stage + " of " + root.totalStages
-                                    color: root.cDim
-                                    font.pixelSize: 12
-                                    font.weight: Font.Medium
-                                }
-                                Item { Layout.fillWidth: true }
-                                Text {
-                                    text: root.pctDone + "% complete"
-                                    color: root.cMuted
-                                    font.pixelSize: 12
-                                    font.weight: Font.DemiBold
-                                }
+                            Text {
+                                id: captureCountLbl
+                                anchors.centerIn: parent
+                                text: "Captures recorded: " + root.stage
+                                color: root.stage > 0 ? root.cMuted : root.cDim
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
                             }
                         }
 

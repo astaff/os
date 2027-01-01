@@ -183,6 +183,40 @@ in
     "kernel.sched_util_clamp_min_rt_default" = 0;
   };
 
+  # NixOS's sysctl.nix unconditionally emits vm.mmap_rnd_compat_bits when
+  # CONFIG_ARCH_MMAP_RND_COMPAT_BITS_MAX exists, even though 16K-page Apple
+  # Silicon kernels disable CONFIG_COMPAT (causing systemd-sysctl ENOENT).
+  environment.etc."sysctl.d/55-nixos-aslr-entropy.conf".source = lib.mkForce (
+    pkgs.runCommand "55-nixos-aslr-entropy.conf"
+      {
+        inherit (config.boot.kernelPackages.kernel) configfile;
+      }
+      (
+        ''
+          set +e
+          mmap_rnd_bits_max=$(grep "^CONFIG_ARCH_MMAP_RND_BITS_MAX=" "$configfile" | grep --only-matching "[0-9]*$")
+          set -e
+          if [[ -z "$mmap_rnd_bits_max" ]]; then
+            echo "Unable to determine mmap_rnd_bits_max. Check your kernel configfile is valid."
+            exit 1
+          fi
+          echo "vm.mmap_rnd_bits=$mmap_rnd_bits_max" >> "$out"
+        ''
+        + lib.optionalString (with pkgs.stdenv.hostPlatform; (!is32bit && !isLoongArch64)) ''
+          if grep -q "^CONFIG_COMPAT=y$" "$configfile"; then
+            set +e
+            mmap_rnd_compat_bits_max=$(grep "^CONFIG_ARCH_MMAP_RND_COMPAT_BITS_MAX=" "$configfile" | grep --only-matching "[0-9]*$")
+            set -e
+            if [[ -z "$mmap_rnd_compat_bits_max" ]]; then
+              echo "Unable to determine mmap_rnd_compat_bits_max. Check your kernel configfile is valid."
+              exit 1
+            fi
+            echo "vm.mmap_rnd_compat_bits=$mmap_rnd_compat_bits_max" >> "$out"
+          fi
+        ''
+      )
+  );
+
   # Refuse drivers that touch SMC reset, USB-PD I2C, efuses, or Touch ID SPI,
   # plus duplicate `drm_aurora` (`aurora-agx` UAPI) so `aurora.ko` (`drm_asahi`
   # UAPI, `gpu_mem_limit_pct`, `llama-cpp-agx`, Mesa Honeykrisp) exclusively

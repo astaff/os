@@ -105,10 +105,14 @@
   systemd.targets.hybrid-sleep.enable = false;
 
   # ── Panel & keyboard backlight (apple-panel-bl, apple::kbd_backlight) ──────
-  # niri's brightness keys run `brightnessctl` as the user; brightnessctl's udev
-  # rules let video write backlight/* and input write leds/* (both groups are
-  # assigned in configuration.nix / mac-keys.nix / oobe).
-  services.udev.packages = [ pkgs.brightnessctl ];
+  # niri's brightness keys run `brightnessctl` as the user; let video write
+  # backlight/* and input write leds/* (both groups are assigned in
+  # configuration.nix / mac-keys.nix / oobe). Guarded against transient
+  # hid-generic -> hid-apple device removals between udev match and RUN+=.
+  services.udev.extraRules = ''
+    ACTION=="add", SUBSYSTEM=="backlight", TEST=="brightness", RUN+="${pkgs.runtimeShell} -c 'test -e \"$$1\" && ${pkgs.coreutils}/bin/chgrp video \"$$1\" && ${pkgs.coreutils}/bin/chmod g+w \"$$1\" || true' -- /sys/class/backlight/%k/brightness"
+    ACTION=="add", SUBSYSTEM=="leds", TEST=="brightness", RUN+="${pkgs.runtimeShell} -c 'test -e \"$$1\" && ${pkgs.coreutils}/bin/chgrp input \"$$1\" && ${pkgs.coreutils}/bin/chmod g+w \"$$1\" || true' -- /sys/class/leds/%k/brightness"
+  '';
   environment.systemPackages = [ pkgs.brightnessctl ];
 
   # Fresh installs have no saved systemd-backlight state yet and boot with the

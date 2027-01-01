@@ -1,5 +1,5 @@
 # Core NixOS system configuration for J616c (MacBook Pro 16" M4 Max).
-{ lib, pkgs, host, ... }:
+{ config, lib, pkgs, host, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
 in
@@ -73,12 +73,20 @@ in
   };
 
   # ── Network: iwd (wifi) + systemd-networkd (DHCP) + resolved (DNS) ──────
-  # Leave /etc/hostname writable on the pre-built default image ("j616c"/"os") so
-  # os-oobe can persist the user's chosen hostname via `hostnamectl set-hostname`;
-  # once host.json sets a custom hostname, NixOS manages it declaratively.
+  # Leave /etc/hostname writable on the pre-built OEM image (isOem) so os-oobe
+  # can persist the user's chosen hostname via `hostnamectl hostname`; once OOBE
+  # writes a real user + hostname into host.json, NixOS manages it declaratively
+  # (including when the user keeps the pre-filled default "j616c").
   networking.hostName = lib.mkForce (
-    if host.hostname == "j616c" || host.hostname == "os" then "" else host.hostname
+    if isOem || (host.hostname or "") == "oem" then "" else (host.hostname or "")
   );
+  # In OEM / imperative-hostname mode (networking.hostName == ""), point systemd-hostnamed
+  # at writable /etc paths so `hostnamectl hostname` persists StaticHostname without hitting
+  # EROFS on the read-only /etc/static/* NixOS symlinks.
+  systemd.services."systemd-hostnamed".environment = lib.mkIf (config.networking.hostName == "") {
+    SYSTEMD_ETC_HOSTNAME = lib.mkForce "/etc/hostname";
+    SYSTEMD_ETC_MACHINE_INFO = lib.mkForce "/etc/machine-info";
+  };
   networking.useNetworkd = true;
   networking.useDHCP = true;
   networking.wireless.iwd = {

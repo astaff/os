@@ -19,7 +19,7 @@ in
     description = "J616c NixOS First-Boot Setup (OOBE TUI)";
     wantedBy = [ "multi-user.target" ];
     after = [ "os-firstboot.service" "systemd-user-sessions.service" "m4max-load-db.service" ];
-    before = [ "greetd.service" "display-manager.service" ];
+    before = [ "greetd.service" "display-manager.service" "bluetooth.service" "tailscaled.service" ];
     conflicts = [ "getty@tty1.service" ];
     unitConfig.ConditionPathExists = "!/var/lib/os/.oobe-done";
     path = with pkgs; [ coreutils openssl shadow nixos-rebuild nix git bash util-linux systemd kbd tailscale ];
@@ -43,6 +43,51 @@ in
       TTYPath = "/dev/tty8";
       TTYReset = true;
       TTYVHangup = true;
+    };
+  };
+
+  systemd.services.os-oobe-tailscale-operator = {
+    description = "J616c Post-OOBE Tailscale Operator Setup";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "tailscaled.service" ];
+    after = [ "os-oobe.service" "tailscaled.service" ];
+    before = [ "greetd.service" ];
+    unitConfig.ConditionPathExists = [
+      "/var/lib/os/.oobe-done"
+      "!/var/lib/os/.tailscale-operator-done"
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "os-oobe-tailscale-operator" ''
+        set -euo pipefail
+        ${pkgs.coreutils}/bin/mkdir -p /var/lib/os
+        user=""
+        if [ -r /etc/nixos/host.json ]; then
+          user="$(${pkgs.python3}/bin/python3 -c '
+import json
+try:
+    with open("/etc/nixos/host.json") as fh:
+        data = json.load(fh)
+    u = data.get("user", "")
+    if isinstance(u, str):
+        print(u.strip(), end="")
+except Exception:
+    pass
+' || true)"
+        fi
+        if [ -z "$user" ] || [ "$user" = "user" ]; then
+          exit 0
+        fi
+        for _ in $(${pkgs.coreutils}/bin/seq 1 20); do
+          if [ -S /run/tailscale/tailscaled.sock ] \
+            && ${pkgs.tailscale}/bin/tailscale set --operator="$user" >/dev/null 2>&1; then
+            ${pkgs.coreutils}/bin/touch /var/lib/os/.tailscale-operator-done
+            exit 0
+          fi
+          ${pkgs.coreutils}/bin/sleep 0.1
+        done
+        exit 0
+      '';
     };
   };
 }

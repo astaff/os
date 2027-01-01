@@ -16,8 +16,8 @@
 # Options:
 #   --system <path>          NixOS system toplevel (default: builds scrubbed nixosConfigurations.oem)
 #   --out <dir>              Output directory (default: ./build/os-image)
-#   --with-sources           Stage ~/os workspace (AGENTS.md, README.md, real upstream git clones: linux/mesa/aura/llama.cpp)
-#   --sources-cache <dir>    Cache dir for upstream git clones (default: ./build/src-cache)
+#   --with-sources           Stage ~/os/src/{linux,mesa,aura,llama.cpp} upstream source trees (without nested .git)
+#   --sources-cache <dir>    Cache dir for pinned upstream source checkouts (default: ./build/src-cache)
 #   --with-offline-sources   Pin devShell + offline-sources in /nix/store (implies --with-sources)
 #   --with-qwen4             Pre-bake verified 38.3 GB Qwen4-35B-A3B-UD-Q4_K_XL weights into /var/lib/models/qwen4-35b-a3b
 #   --qwen4-dir <dir>        Local directory containing Qwen4-35B-A3B-UD-Q4_K_XL GGUFs (implies --with-qwen4)
@@ -71,7 +71,7 @@ done
 need_tools() {
   local missing=0
   local tools=(mke2fs e2fsck debugfs tar zstd python3)
-  [[ "$WITH_SOURCES" == "1" ]] && tools+=(git)
+  [[ "$WITH_SOURCES" == "1" || -d "$OS_ROOT/.git" ]] && tools+=(git)
   for t in "${tools[@]}"; do
     if ! command -v "$t" >/dev/null 2>&1; then
       missing=1
@@ -269,28 +269,73 @@ if [[ "$WITH_OFFLINE" == "1" ]]; then
   ln -s "$SRC_OUT" "$ST/nix/var/nix/gcroots/os-offline-sources"
 fi
 
-# Stage ~/os workspace (moved into /home/<user>/os by os-oobe on first boot):
-#   - .gitignore, AGENTS.md & README.md (always included so ~/os is complete even without --with-sources)
-#   - src/{linux,mesa,aura,llama.cpp}: real shallow upstream git clones at exact pinned commits
+# Stage ~/os workspace (moved into /home/<user>/os by os-oobe on first boot, with
+# /etc/nixos relocated into ~/os/system):
+#   - Scrubbed .git at the exact commit this image was built from (no personal config/reflogs/paths)
+#   - .gitignore, AGENTS.md, README.md, experiments/, installer/ (source inputs only), and optional patches/
+#   - src/{linux,mesa,aura,llama.cpp}: clean upstream source trees at pinned commits (no nested .git)
 mkdir -p "$ST/var/lib/os/workspace"
 [[ -f "$OS_ROOT/.gitignore" ]] && cp "$OS_ROOT/.gitignore" "$ST/var/lib/os/workspace/.gitignore"
 [[ -f "$OS_ROOT/AGENTS.md" ]] && cp "$OS_ROOT/AGENTS.md" "$ST/var/lib/os/workspace/AGENTS.md"
 [[ -f "$OS_ROOT/README.md" ]] && cp "$OS_ROOT/README.md" "$ST/var/lib/os/workspace/README.md"
 
+if [[ -d "$OS_ROOT/experiments" ]]; then
+  tar -C "$OS_ROOT" \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='result' \
+    --exclude='result-*' \
+    --exclude='*.gguf' \
+    --exclude='*.key' \
+    --exclude='*.ed25519' \
+    -cf - experiments | tar -C "$ST/var/lib/os/workspace" -xf -
+fi
+
+if [[ -d "$OS_ROOT/patches" ]]; then
+  tar -C "$OS_ROOT" \
+    --exclude='*.key' \
+    --exclude='*.ed25519' \
+    -cf - patches | tar -C "$ST/var/lib/os/workspace" -xf -
+fi
+
+# A fresh install should be able to prepare the next installer and have a complete
+# tracked working tree. Copy only source inputs, never signing keys, build dirs, or releases.
+if [[ -d "$OS_ROOT/installer" ]]; then
+  (
+    cd "$OS_ROOT"
+    tar -cf - installer/{Cargo.toml,Cargo.lock,README.md} installer/docs/*.md \
+      installer/assets/*.{icns,png,svg} installer/scripts/*.{sh,py} \
+      installer/crates/*/Cargo.toml installer/crates/*/src/*.rs \
+      installer/crates/os-core/src/release-mldsa87.pub
+  ) | tar -C "$ST/var/lib/os/workspace" -xf -
+fi
+
+if [[ -d "$OS_ROOT/.git" ]] && OS_HEAD=$(git -C "$OS_ROOT" rev-parse --verify HEAD 2>/dev/null); then
+  log "staging scrubbed ~/os/.git at build commit ${OS_HEAD:0:12}"
+  OS_ORIGIN=$(git -C "$OS_ROOT" config --get remote.origin.url 2>/dev/null || true)
+  case "$OS_ORIGIN" in
+    git@github.com:*) OS_ORIGIN="https://github.com/${OS_ORIGIN#git@github.com:}" ;;
+  esac
+  if [[ -z "$OS_ORIGIN" || "$OS_ORIGIN" == file://* || "$OS_ORIGIN" == */home/* || "$OS_ORIGIN" == */Users/* || "$OS_ORIGIN" == *@* ]]; then
+    OS_ORIGIN="https://github.com/astaff/os.git"
+  fi
+  WS_GIT="$WORK/ws-git"
+  git init -q -b main "$WS_GIT"
+  git -C "$WS_GIT" remote add origin "$OS_ORIGIN"
+  git -C "$WS_GIT" fetch -q --update-shallow "file://$OS_ROOT" "$OS_HEAD"
+  git -C "$WS_GIT" update-ref refs/heads/main FETCH_HEAD
+  git -C "$WS_GIT" update-ref refs/remotes/origin/main FETCH_HEAD
+  git -C "$WS_GIT" symbolic-ref HEAD refs/heads/main
+  git -C "$WS_GIT" read-tree HEAD
+  rm -f "$WS_GIT/.git/FETCH_HEAD"
+  rm -rf "$WS_GIT/.git/logs" "$WS_GIT/.git/hooks"
+  mkdir -p "$WS_GIT/.git/hooks"
+  mv "$WS_GIT/.git" "$ST/var/lib/os/workspace/.git"
+  rm -rf "$WS_GIT"
+fi
+
 if [[ "$WITH_SOURCES" == "1" ]]; then
   mkdir -p "$ST/var/lib/os/workspace/src" "$SOURCES_CACHE"
-
-  # A fresh install should be able to prepare the next installer. Copy only
-  # source inputs, never signing keys, build directories or previous releases.
-  if [[ -d "$OS_ROOT/installer" ]]; then
-    (
-      cd "$OS_ROOT"
-      tar -cf - installer/{Cargo.toml,Cargo.lock,README.md} installer/docs/*.md \
-        installer/assets/*.{icns,png,svg} installer/scripts/*.{sh,py} \
-        installer/crates/*/Cargo.toml installer/crates/*/src/*.rs \
-        installer/crates/os-core/src/release-mldsa87.pub
-    ) | tar -C "$ST/var/lib/os/workspace" -xf -
-  fi
 
   AURORA_SOURCES=$(nix eval --raw "path:$SCRIPT_DIR#nixosConfigurations.oem.config.system.extraDependencies" --apply 'deps: builtins.head ( builtins.filter (p: builtins.pathExists (p + "/sources.json")) deps )')
 
@@ -344,13 +389,10 @@ for name, url, rev in specs:
         marker.write_text(rev + "\n")
     else:
         (cpath / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
-        print(f"[build-image] reusing cached git clone {name} @ {rev[:12]}", file=sys.stderr, flush=True)
+        print(f"[build-image] reusing cached source checkout {name} @ {rev[:12]}", file=sys.stderr, flush=True)
     dst = dst_root / name
-    shutil.copytree(cpath, dst, symlinks=True, ignore=shutil.ignore_patterns(".pinned-rev", "FETCH_HEAD"))
-    for gf in (dst / ".git").rglob("*"):
-        if gf.is_file() and not gf.is_symlink():
-            gbytes = gf.read_bytes()
-            assert b"file://" not in gbytes and b"/home/" not in gbytes, f"{gf} leaked local path!"
+    shutil.copytree(cpath, dst, symlinks=True, ignore=shutil.ignore_patterns(".git", ".pinned-rev", "FETCH_HEAD"))
+    assert not (dst / ".git").exists(), f"{dst} must not carry nested .git metadata!"
 CLONE_PY
 fi
 
@@ -395,6 +437,20 @@ fi
 [[ ! -e "$ST/var/lib/m4max/secrets/user-password.hash" ]] || die "stage tree must not contain user-password.hash"
 [[ -z "$(find "$ST/var/lib/m4max/ssh" -mindepth 1 -print -quit 2>/dev/null)" ]] || die "stage tree must not contain pre-generated SSH host keys"
 [[ -z "$(find "$ST/etc/nixos" \( -name '__pycache__' -o -name '*.pyc' \) -print -quit 2>/dev/null)" ]] || die "stage tree /etc/nixos must not contain __pycache__ or .pyc files"
+if [[ -d "$ST/var/lib/os/workspace/src" ]]; then
+  [[ -z "$(find "$ST/var/lib/os/workspace/src" -name '.git' -print -quit 2>/dev/null)" ]] || die "stage tree workspace/src must not contain nested .git metadata"
+fi
+if [[ -d "$ST/var/lib/os/workspace/.git" ]]; then
+  python3 - "$ST/var/lib/os/workspace/.git" <<'GIT_HYGIENE_PY'
+import pathlib, sys
+git_dir = pathlib.Path(sys.argv[1])
+for p in git_dir.rglob("*"):
+    if p.is_file() and not p.is_symlink() and "objects" not in p.parts:
+        b = p.read_bytes()
+        for pat in (b"file://", b"/home/", b"/Users/"):
+            assert pat not in b, f"{p} leaked local path ({pat.decode()})!"
+GIT_HYGIENE_PY
+fi
 
 # Build combined pax tar for mke2fs -d in-place (avoids doubling 11+ GiB on disk)
 log "packing rootfs archive"

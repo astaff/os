@@ -7,7 +7,7 @@
 #   ./system/build-all.sh [options]
 #     --out <dir>            Output bundle directory (default: ./build/release)
 #     --stage1 <path>        Optional Stage 1 m1n1.macho to verify and bundle alongside boot.bin
-#     --sources-cache <dir>  Reuse local git clones for ~/os/src/{linux,mesa,aura,llama.cpp}
+#     --sources-cache <dir>  Cache dir for pinned upstream sources staged into ~/os/src/{linux,mesa,aura,llama.cpp}
 #     --with-qwen4           Pre-bake verified 38.3 GB Qwen4-35B-A3B-UD-Q4_K_XL weights into the image
 #     --qwen4-dir <dir>      Local directory containing Qwen4-35B-A3B-UD-Q4_K_XL GGUFs (implies --with-qwen4)
 set -euo pipefail

@@ -137,8 +137,6 @@ class TouchIdBackend:
         self.active_finger = ""
         self.verify_selected_finger = ""
         self.stage = 0
-        self.total_stages = 37
-        self.edge_start = 22
         self.auth_pid: int | None = None
         self.auth_proc: sp.Popen | None = None
         self._stdin_buf = ""
@@ -392,9 +390,6 @@ class TouchIdBackend:
                     enrolled_now = list_enrolled(self.dev, self.user)
                     if finger in enrolled_now:
                         self.dev.DeleteEnrolledFinger(finger)
-                total = max(1, self.get_int_prop("num-enroll-stages", 37))
-                self.total_stages = total
-                self.edge_start = max(1, int(round(total * 0.60)))
                 self.stage = 0
                 self.active_finger = finger
                 self.dev.EnrollStart(finger)
@@ -405,8 +400,6 @@ class TouchIdBackend:
                         "finger": finger,
                         "label": FINGER_LABELS.get(finger, finger.replace("-", " ").title()),
                         "stage": 0,
-                        "total": self.total_stages,
-                        "edge_start": self.edge_start,
                         "finger_present": self.get_bool_prop("finger-present", False),
                         "finger_needed": self.get_bool_prop("finger-needed", True),
                     }
@@ -462,13 +455,11 @@ class TouchIdBackend:
         is_done = bool(done)
 
         if res == "enroll-stage-passed":
-            self.stage = min(self.total_stages, self.stage + 1)
+            self.stage += 1
             self.emit(
                 {
                     "event": "stage_passed",
                     "stage": self.stage,
-                    "total": self.total_stages,
-                    "edge_start": self.edge_start,
                 }
             )
             if is_done:
@@ -476,7 +467,6 @@ class TouchIdBackend:
             return
 
         if res == "enroll-completed":
-            self.stage = self.total_stages
             self._finish_enroll_success()
             return
 

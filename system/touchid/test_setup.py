@@ -185,8 +185,10 @@ class BackendStateMachineTests(unittest.TestCase):
                 dev.Claim.assert_called_once()
                 dev.EnrollStart.assert_called_once_with("right-index-finger")
                 self.assertEqual(events[-1]["event"], "enroll_started")
-                self.assertEqual(events[-1]["total"], 37)
-                self.assertEqual(events[-1]["edge_start"], 22)
+                self.assertEqual(events[-1]["finger"], "right-index-finger")
+                self.assertEqual(events[-1]["stage"], 0)
+                self.assertNotIn("total", events[-1])
+                self.assertNotIn("edge_start", events[-1])
 
     def test_stage_progression_retry_and_completion_marker(self):
         with tempfile.TemporaryDirectory() as d:
@@ -197,11 +199,14 @@ class BackendStateMachineTests(unittest.TestCase):
             backend.claimed = True
             backend.enrolling = True
             backend.active_finger = "right-index-finger"
-            backend.total_stages = 37
-            backend.edge_start = 22
 
             backend._on_enroll_status("enroll-stage-passed", False)
-            self.assertEqual(events[-1], {"event": "stage_passed", "stage": 1, "total": 37, "edge_start": 22})
+            self.assertEqual(events[-1], {"event": "stage_passed", "stage": 1})
+
+            # Verify stage count is uncapped (never clamped to 37)
+            backend.stage = 37
+            backend._on_enroll_status("enroll-stage-passed", False)
+            self.assertEqual(events[-1], {"event": "stage_passed", "stage": 38})
 
             backend._on_enroll_status("enroll-swipe-too-short", False)
             self.assertEqual(events[-1]["event"], "retry")
@@ -218,6 +223,7 @@ class BackendStateMachineTests(unittest.TestCase):
             self.assertTrue(marker.exists())
             self.assertFalse(backend.enrolling)
             self.assertFalse(backend.claimed)
+            self.assertEqual(backend.stage, 38)
             self.assertEqual(events[-1]["event"], "enroll_completed")
             self.assertEqual(events[-1]["enrolled"], ["right-index-finger"])
 
@@ -279,19 +285,37 @@ class BackendStateMachineTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(events[-1]["event"], "enroll_started")
+                self.assertNotIn("total", events[-1])
+                self.assertNotIn("edge_start", events[-1])
 
     def test_qml_ui_contract(self):
         qml = (HERE / "TouchIdSetup.qml").read_text(encoding="utf-8")
         for needle in (
             "WlrLayershell.namespace",
             'case "authorizing":',
-            "STEP 1 OF 2 · CENTER OF FINGER",
-            "STEP 2 OF 2 · EDGES & TIP",
             "Lift Your Finger",
             "Hold Steady",
             "ridgeCanvas",
+            "Captures recorded: ",
+            "root.stage >= 4",
+            "onStageChanged:",
+            "onFingerPresentChanged:",
+            "onFlashModeChanged:",
         ):
             self.assertIn(needle, qml)
+
+        for forbidden in (
+            "totalStages",
+            "edgeStart",
+            "smoothProgress",
+            "pctDone",
+            "% complete",
+            "STEP 1 OF 2",
+            "STEP 2 OF 2",
+            "/ 37",
+            '"Scan " + root.stage',
+        ):
+            self.assertNotIn(forbidden, qml)
 
 
 if __name__ == "__main__":

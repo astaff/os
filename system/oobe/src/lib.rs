@@ -280,6 +280,38 @@ pub fn seed_user_home_from_os_template(
     copy_tree_dereferencing(template_dir, target_home, true)
 }
 
+/// Write `hostname` to `path` unless `path` is already a symlink (such as a NixOS
+/// `/etc/static/hostname` managed link). Returns `Ok(true)` if written, `Ok(false)`
+/// if skipped due to an existing symlink.
+pub fn write_hostname_file_if_not_symlink(path: &Path, hostname: &str) -> Result<bool, String> {
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        return Ok(false);
+    }
+    fs::write(path, format!("{hostname}\n"))
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Run a child command with stdin/stdout disconnected from `/dev/tty8` and stderr
+/// captured so diagnostic or ANSI hint text never flashes onto the OOBE TTY.
+fn run_command_quiet(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+}
+
+fn service_is_active(unit: &str) -> bool {
+    run_command_quiet("systemctl", &["is-active", "--quiet", unit])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct ApplyConfig<'a> {
     pub host_json_path: &'a Path,
@@ -393,27 +425,20 @@ pub fn apply_oobe(
     // 3. Apply persistent hostname even if D-Bus is unavailable during setup,
     //    ensure user exists, seed writable user defaults from /etc/os, and set password via
     //    chpasswd immediately (instant, zero offline nixos-rebuild stall).
-    let hn_ok = Command::new("hostnamectl")
-        .args(["hostname", &hostname])
-        .status()
-        .map(|s| s.success())
+    let hn_ok = run_command_quiet("hostnamectl", &["hostname", &hostname])
+        .map(|o| o.status.success())
         .unwrap_or(false);
     if !hn_ok {
-        // OEM images leave /etc/hostname absent. Never overwrite a managed file.
-        if let Ok(mut file) = fs::File::create_new("/etc/hostname") {
-            writeln!(file, "{hostname}").map_err(|e| format!("write /etc/hostname: {e}"))?;
-        }
-        let _ = Command::new("hostnamectl")
-            .args(["--transient", "hostname", &hostname])
-            .status();
+        // Persist /etc/hostname when it is absent or a regular file, never clobbering
+        // a NixOS-managed `/etc/static/hostname` symlink, and update the live kernel
+        // UTS hostname directly even if D-Bus / systemd-hostnamed is unavailable.
+        write_hostname_file_if_not_symlink(Path::new("/etc/hostname"), &hostname)?;
+        let _ = fs::write("/proc/sys/kernel/hostname", format!("{hostname}\n"));
+        let _ = run_command_quiet("hostnamectl", &["--transient", "hostname", &hostname]);
     }
 
-    let user_exists = Command::new("id")
-        .args(["-u", &username])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    let user_exists = run_command_quiet("id", &["-u", &username])
+        .map(|o| o.status.success())
         .unwrap_or(false);
     if !user_exists {
         let mut groups = String::from("wheel,video,audio,render,input,uinput");
@@ -423,8 +448,9 @@ pub fn apply_oobe(
         {
             groups.push_str(",sep-key");
         }
-        let add_status = Command::new("useradd")
-            .args([
+        let add_out = run_command_quiet(
+            "useradd",
+            &[
                 "-m",
                 "-g",
                 "users",
@@ -433,11 +459,16 @@ pub fn apply_oobe(
                 "-s",
                 "/run/current-system/sw/bin/zsh",
                 &username,
-            ])
-            .status()
-            .map_err(|e| format!("spawn useradd: {e}"))?;
-        if !add_status.success() {
-            return Err(format!("useradd {username} failed (exit {add_status})"));
+            ],
+        )
+        .map_err(|e| format!("spawn useradd: {e}"))?;
+        if !add_out.status.success() {
+            let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("useradd {username} failed (exit {})", add_out.status)
+            } else {
+                format!("useradd {username} failed: {stderr}")
+            });
         }
     }
 
@@ -454,32 +485,28 @@ pub fn apply_oobe(
     if fs::create_dir_all(tuigreet_dir).is_ok() {
         let lastuser = tuigreet_dir.join("lastuser");
         if fs::write(&lastuser, username.as_bytes()).is_ok() {
-            let _ = Command::new("chown")
-                .args(["-R", "greeter:greeter", "/var/cache/tuigreet"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = run_command_quiet("chown", &["-R", "greeter:greeter", "/var/cache/tuigreet"]);
         }
     }
 
-    // Grant Tailscale operator access immediately so tailscale-systray works on
-    // the new user's very first login (and across reboots via tailscaled.state)
-    // before any `nixos-rebuild switch`. Ensure tailscaled is started first so
-    // /run/tailscale/tailscaled.sock is listening.
-    let _ = Command::new("systemctl")
-        .args(["start", "tailscaled.service"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("tailscale")
-        .args(["set", &format!("--operator={username}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // During first boot, `os-oobe.service` runs `Before=tailscaled.service` and
+    // `Before=bluetooth.service`, so neither daemon has started yet; avoid any
+    // synchronous `systemctl start` that would deadlock systemd. When invoked manually
+    // post-boot while those units are already active, update them cleanly here.
+    if service_is_active("tailscaled.service") {
+        let _ = run_command_quiet("tailscale", &["set", &format!("--operator={username}")]);
+    }
+    if service_is_active("bluetooth.service") {
+        let _ = run_command_quiet(
+            "systemctl",
+            &["try-restart", "--no-block", "bluetooth.service"],
+        );
+    }
 
     let mut chp = Command::new("chpasswd")
         .arg("-e")
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn chpasswd: {e}"))?;
@@ -500,7 +527,7 @@ pub fn apply_oobe(
 
     // 3b. Move staged /var/lib/os/workspace + /etc/nixos into /home/<username>/os
     //     (zero duplication) and symlink /etc/nixos -> /home/<username>/os/system so the
-    //     user owns their full writable NixOS flake + upstream git clones (linux/mesa/aura/llama.cpp).
+    //     user owns their full writable NixOS git repo + upstream source trees (linux/mesa/aura/llama.cpp).
     let user_os = user_home.join("os");
     let staged_ws = Path::new("/var/lib/os/workspace");
     if user_home.is_dir() && !user_os.exists() {
@@ -527,13 +554,9 @@ pub fn apply_oobe(
     }
 
     if user_home.is_dir() {
-        let _ = Command::new("chown")
-            .args([
-                "-R",
-                &format!("{username}:users"),
-                &user_home.to_string_lossy(),
-            ])
-            .status();
+        let user_group = format!("{username}:users");
+        let home_str = user_home.to_string_lossy();
+        let _ = run_command_quiet("chown", &["-R", &user_group, &home_str]);
     }
 
     // 4. Mark OOBE complete now that host.json, home dotfiles, password hash, and /etc/shadow are durable
@@ -747,5 +770,80 @@ mod tests {
         let updated = fs::read_to_string(&kdl).unwrap();
         assert!(updated.contains("layout \"de\""));
         assert!(!updated.contains("layout \"us\""));
+    }
+
+    #[test]
+    fn write_hostname_file_creates_and_updates_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let hn_path = dir.path().join("hostname");
+
+        assert_eq!(
+            write_hostname_file_if_not_symlink(&hn_path, "first-name").unwrap(),
+            true
+        );
+        assert_eq!(fs::read_to_string(&hn_path).unwrap(), "first-name\n");
+
+        assert_eq!(
+            write_hostname_file_if_not_symlink(&hn_path, "second-name").unwrap(),
+            true
+        );
+        assert_eq!(fs::read_to_string(&hn_path).unwrap(), "second-name\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_hostname_file_preserves_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let static_target = dir.path().join("static-hostname");
+        fs::write(&static_target, "nixos\n").unwrap();
+
+        let hn_link = dir.path().join("hostname");
+        std::os::unix::fs::symlink(&static_target, &hn_link).unwrap();
+
+        assert_eq!(
+            write_hostname_file_if_not_symlink(&hn_link, "custom-host").unwrap(),
+            false
+        );
+        assert!(fs::symlink_metadata(&hn_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&static_target).unwrap(), "nixos\n");
+
+        // Dangling symlinks must also remain untouched.
+        let dangling_link = dir.path().join("dangling-hostname");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling_link).unwrap();
+        assert_eq!(
+            write_hostname_file_if_not_symlink(&dangling_link, "custom-host").unwrap(),
+            false
+        );
+        assert!(fs::symlink_metadata(&dangling_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn run_command_quiet_isolates_stdio_and_captures_stderr() {
+        let out = run_command_quiet(
+            "sh",
+            &["-c", "printf 'noisy-stdout'; printf 'err-hint' >&2; exit 7"],
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, b"err-hint");
+
+        let ok = run_command_quiet("sh", &["-c", "printf 'ok-stdout'"]).unwrap();
+        assert!(ok.status.success());
+        assert!(ok.stdout.is_empty());
+        assert!(ok.stderr.is_empty());
+    }
+
+    #[test]
+    fn service_is_active_returns_false_for_unknown_unit() {
+        assert!(!service_is_active(
+            "os-oobe-nonexistent-unit-00000000.service"
+        ));
     }
 }

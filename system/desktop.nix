@@ -207,7 +207,7 @@ in
       pkgs.xdg-utils
       "/run/current-system/sw"
     ];
-    after = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" "dms.service" ];
     partOf = [ "graphical-session.target" ];
     wantedBy = [ "graphical-session.target" ];
     unitConfig.ConditionEnvironment = "WAYLAND_DISPLAY";
@@ -222,7 +222,7 @@ in
     description = "Tailscale tray icon";
     path = [ "/run/current-system/sw" ];
     partOf = [ "graphical-session.target" ];
-    after = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" "dms.service" ];
     wantedBy = [ "graphical-session.target" ];
     serviceConfig = {
       ExecStart = "${lib.getExe pkgs.tailscale} systray";
@@ -307,6 +307,7 @@ in
     libnotify
 
     # Coding agents
+    antigravity-cli
     agents.claude-code
     agents.codex
     agents.pi
