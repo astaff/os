@@ -1,7 +1,7 @@
-# M4 Max (T6041 / AGX3) graphics & GPU session guard:
+# Apple Silicon (AGX) graphics & GPU session guard:
 #   - Mesa / RustiCL / Lavapipe / AVD VA-API: configured via `aurora.hardware.graphics`
-#     from `nixos-aurora`'s binary cache (see j616c/default.nix).
-#   - LLM: bare-metal AGX3 llama.cpp (`ggml-agx`).
+#     from `nixos-aurora`'s binary cache (see macbook/default.nix).
+#   - LLM: bare-metal AGX llama.cpp (`ggml-agx`).
 #   - Optional fallback: set `"softwareEgl": true` in host.json to allow llvmpipe in niri.
 { lib, pkgs, host, ... }:
 let

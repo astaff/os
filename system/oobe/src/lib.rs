@@ -1,12 +1,33 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::collections::hash_map::RandomState;
 use std::fs;
-use std::io::Write;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_DT_MODEL_PATH: &str = "/sys/firmware/devicetree/base/model";
+pub const DEFAULT_OOBE_TITLE: &str = "NixOS on Apple Silicon — First-Boot Setup";
+
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string, integer, or null, got {other}"
+        ))),
+    }
+}
 
 /// Harvested macOS installer metadata written to `/var/lib/os/install-meta.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct InstallMeta {
     #[serde(default, alias = "timeZone")]
     pub timezone: Option<String>,
@@ -20,6 +41,24 @@ pub struct InstallMeta {
     pub machine_model: Option<String>,
     #[serde(default)]
     pub macos_version: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_u64"
+    )]
+    pub board_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_u64"
+    )]
+    pub chip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scale: Option<f64>,
 }
 
 impl InstallMeta {
@@ -64,6 +103,128 @@ impl InstallMeta {
             .filter(|s| !s.is_empty())
             .unwrap_or("us")
             .to_string()
+    }
+}
+
+/// Curated lowercase ASCII adjectives for `{adj}-{computer-scientist}` default hostnames.
+pub const HOSTNAME_ADJECTIVES: &[&str] = &[
+    "agile", "amber", "bold", "bright", "brisk", "calm", "clear", "clever", "crisp", "curious",
+    "deft", "eager", "earnest", "gentle", "keen", "kind", "lively", "lucid", "merry", "nimble",
+    "noble", "patient", "quiet", "rapid", "serene", "sharp", "silent", "solid", "steady", "sturdy",
+    "subtle", "swift", "vivid", "warm", "wise", "witty",
+];
+
+/// Curated lowercase ASCII computer scientist surnames for `{adj}-{computer-scientist}` hostnames.
+pub const HOSTNAME_SCIENTISTS: &[&str] = &[
+    "turing",
+    "lovelace",
+    "hopper",
+    "dijkstra",
+    "knuth",
+    "shannon",
+    "liskov",
+    "lamport",
+    "ritchie",
+    "thompson",
+    "babbage",
+    "church",
+    "curry",
+    "backus",
+    "mccarthy",
+    "hamming",
+    "hoare",
+    "rivest",
+    "nygaard",
+    "kay",
+    "engelbart",
+    "kernighan",
+    "stroustrup",
+    "goldwasser",
+    "karp",
+    "cook",
+    "tarjan",
+    "pearl",
+    "hinton",
+];
+
+/// Deterministically generate an RFC-1123 `{adj}-{computer-scientist}` hostname from `seed`.
+pub fn generate_hostname_from_seed(seed: u64) -> String {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+
+    let adj_idx = (z as usize) % HOSTNAME_ADJECTIVES.len();
+    let sci_idx = ((z >> 32) as usize) % HOSTNAME_SCIENTISTS.len();
+    format!(
+        "{}-{}",
+        HOSTNAME_ADJECTIVES[adj_idx], HOSTNAME_SCIENTISTS[sci_idx]
+    )
+}
+
+fn runtime_entropy_seed() -> u64 {
+    let mut seed = 0u64;
+
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            seed ^= u64::from_le_bytes(buf);
+        }
+    }
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    seed ^= hasher.finish();
+
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let nanos = dur.as_nanos();
+        seed ^= (nanos as u64) ^ ((nanos >> 64) as u64);
+    }
+
+    seed
+}
+
+/// Generate a runtime entropy-seeded `{adj}-{computer-scientist}` default hostname.
+pub fn generate_default_hostname() -> String {
+    generate_hostname_from_seed(runtime_entropy_seed())
+}
+
+/// Parse a DeviceTree `/sys/firmware/devicetree/base/model` byte buffer, stripping trailing NULs.
+pub fn parse_devicetree_model_bytes(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let first = text.split('\0').next().unwrap_or("");
+    let cleaned = first.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Read the DeviceTree machine model string from `dt_model_path`.
+pub fn read_devicetree_model_from(dt_model_path: &Path) -> Option<String> {
+    let bytes = fs::read(dt_model_path).ok()?;
+    parse_devicetree_model_bytes(&bytes)
+}
+
+/// Resolve the Mac product name from `InstallMeta::mac_product_name` or the DeviceTree model file.
+pub fn resolve_product_name(meta: &InstallMeta, dt_model_path: &Path) -> Option<String> {
+    if let Some(name) = meta
+        .mac_product_name
+        .as_deref()
+        .map(|s| s.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_string());
+    }
+    read_devicetree_model_from(dt_model_path)
+}
+
+/// Format the OOBE window title dynamically for the detected Mac model or generic Apple Silicon.
+pub fn format_oobe_title(meta: &InstallMeta, dt_model_path: &Path) -> String {
+    match resolve_product_name(meta, dt_model_path) {
+        Some(model) => format!("NixOS on {model} — First-Boot Setup"),
+        None => DEFAULT_OOBE_TITLE.to_string(),
     }
 }
 
@@ -197,6 +358,13 @@ pub fn merge_host_json(
     } else if !obj.contains_key("keyboard") {
         obj.insert("keyboard".into(), Value::String("us".into()));
     }
+    if !obj.contains_key("scale") {
+        if let Some(scale) = meta.default_scale.filter(|s| s.is_finite() && *s > 0.0) {
+            if let Some(num) = serde_json::Number::from_f64(scale) {
+                obj.insert("scale".into(), Value::Number(num));
+            }
+        }
+    }
 
     let mut out = serde_json::to_string_pretty(&Value::Object(obj))
         .map_err(|e| format!("Failed to serialize host.json: {e}"))?;
@@ -268,6 +436,35 @@ pub fn apply_keyboard_to_niri_config(niri_kdl_path: &Path, keyboard: &str) {
             let _ = fs::write(niri_kdl_path, updated);
         }
     }
+}
+
+/// Write the resolved HiDPI display scale into `niri/dms/outputs.kdl` so OOBE
+/// accounts start directly at the board's `default_scale` (or `host.json["scale"]`).
+pub fn apply_scale_to_niri_outputs(outputs_kdl_path: &Path, scale: f64) {
+    if !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+        return;
+    }
+    let scale_str = if (scale - scale.round()).abs() < 1e-6 {
+        format!("{}", scale.round() as i64)
+    } else {
+        format!("{scale}")
+    };
+    if let Some(parent) = outputs_kdl_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let content = format!(
+        "output \"Unknown-1\" {{ scale {scale_str}; }}\noutput \"eDP-1\" {{ scale {scale_str}; }}\n"
+    );
+    let _ = fs::write(outputs_kdl_path, content);
+}
+
+fn resolved_scale_from_host_json(host_json: &str, meta: &InstallMeta) -> f64 {
+    serde_json::from_str::<Value>(host_json)
+        .ok()
+        .and_then(|v| v.get("scale").and_then(Value::as_f64))
+        .or(meta.default_scale)
+        .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+        .unwrap_or(2.0)
 }
 
 pub fn seed_user_home_from_os_template(
@@ -352,7 +549,7 @@ pub fn apply_oobe(
         ));
     }
 
-    // 1. Atomic write of /etc/nixos/host.json (used by `sudo nixos-rebuild switch --flake "path:$HOME/os/system#j616c"` once online)
+    // 1. Atomic write of /etc/nixos/host.json (used by `sudo nixos-rebuild switch --flake "path:$HOME/os/system"` once online)
     if let Some(parent) = cfg.host_json_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -361,7 +558,7 @@ pub fn apply_oobe(
     fs::rename(&tmp, cfg.host_json_path)
         .map_err(|e| format!("rename -> {}: {e}", cfg.host_json_path.display()))?;
 
-    // 2. Write SHA-512 password hash for NixOS hashedPasswordFile (/var/lib/m4max/secrets/user-password.hash)
+    // 2. Write SHA-512 password hash for NixOS hashedPasswordFile (/var/lib/os/secrets/user-password.hash)
     //    inside a 0700 parent dir using a 0600 temp file so the hash is never briefly 0644.
     if let Some(parent) = cfg.password_hash_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -477,6 +674,11 @@ pub fn apply_oobe(
     apply_keyboard_to_niri_config(
         &user_home.join(".config/niri/config.kdl"),
         &meta.effective_keyboard(),
+    );
+    let resolved_scale = resolved_scale_from_host_json(&merged, meta);
+    apply_scale_to_niri_outputs(
+        &user_home.join(".config/niri/dms/outputs.kdl"),
+        resolved_scale,
     );
 
     // Pre-fill tuigreet (`--remember`) with the newly created OOBE username so
@@ -635,6 +837,7 @@ mod tests {
             keyboard: Some("us".into()),
             machine_model: Some("Mac16,5".into()),
             macos_version: Some("27.2.1".into()),
+            ..Default::default()
         };
         let merged = merge_host_json(Some(existing), "my-m4", "alice", &meta).unwrap();
         let v: Value = serde_json::from_str(&merged).unwrap();
@@ -679,7 +882,7 @@ mod tests {
             timezone: Some("America/New_York".into()),
             ..Default::default()
         };
-        let summary = apply_oobe(&cfg, "j616c", "alice", "hunter2", &meta).unwrap();
+        let summary = apply_oobe(&cfg, "curious-turing", "alice", "hunter2", &meta).unwrap();
         assert!(summary.contains("[dry-run]"));
         assert!(!pw_hash.exists());
         assert!(!done.exists());
@@ -845,5 +1048,209 @@ mod tests {
         assert!(!service_is_active(
             "os-oobe-nonexistent-unit-00000000.service"
         ));
+    }
+
+    #[test]
+    fn hostname_generator_all_pairs_valid_rfc1123_and_never_j616c() {
+        use std::collections::HashSet;
+
+        let adj_set: HashSet<&str> = HOSTNAME_ADJECTIVES.iter().copied().collect();
+        let sci_set: HashSet<&str> = HOSTNAME_SCIENTISTS.iter().copied().collect();
+        assert_eq!(adj_set.len(), HOSTNAME_ADJECTIVES.len());
+        assert_eq!(sci_set.len(), HOSTNAME_SCIENTISTS.len());
+        assert!(HOSTNAME_ADJECTIVES.len() >= 20);
+        assert!(HOSTNAME_SCIENTISTS.len() >= 25);
+
+        for adj in HOSTNAME_ADJECTIVES {
+            assert!(adj.bytes().all(|b| b.is_ascii_lowercase()));
+            for sci in HOSTNAME_SCIENTISTS {
+                assert!(sci.bytes().all(|b| b.is_ascii_lowercase()));
+                let candidate = format!("{adj}-{sci}");
+                assert!(candidate.len() <= 63);
+                assert_ne!(candidate, "j616c");
+                assert_ne!(candidate, "oem");
+                assert_eq!(validate_hostname(&candidate).unwrap(), candidate);
+            }
+        }
+    }
+
+    #[test]
+    fn hostname_generator_deterministic_and_runtime() {
+        let h1 = generate_hostname_from_seed(42);
+        let h2 = generate_hostname_from_seed(42);
+        assert_eq!(h1, h2);
+        assert!(validate_hostname(&h1).is_ok());
+
+        let mut distinct = std::collections::HashSet::new();
+        for seed in 0..64u64 {
+            let h = generate_hostname_from_seed(seed);
+            let parts: Vec<&str> = h.split('-').collect();
+            assert_eq!(parts.len(), 2);
+            assert!(HOSTNAME_ADJECTIVES.contains(&parts[0]));
+            assert!(HOSTNAME_SCIENTISTS.contains(&parts[1]));
+            assert_ne!(h, "j616c");
+            assert!(validate_hostname(&h).is_ok());
+            distinct.insert(h);
+        }
+        assert!(distinct.len() > 20);
+
+        let runtime = generate_default_hostname();
+        let parts: Vec<&str> = runtime.split('-').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(HOSTNAME_ADJECTIVES.contains(&parts[0]));
+        assert!(HOSTNAME_SCIENTISTS.contains(&parts[1]));
+        assert_ne!(runtime, "j616c");
+        assert!(validate_hostname(&runtime).is_ok());
+    }
+
+    #[test]
+    fn devicetree_model_parsing_strips_nuls_and_whitespace() {
+        assert_eq!(
+            parse_devicetree_model_bytes(b"Apple MacBook Air (13-inch, M1, 2020)\0"),
+            Some("Apple MacBook Air (13-inch, M1, 2020)".to_string())
+        );
+        assert_eq!(
+            parse_devicetree_model_bytes(b"  Apple MacBook Pro (14-inch, M3, Nov 2023) \0\0\n"),
+            Some("Apple MacBook Pro (14-inch, M3, Nov 2023)".to_string())
+        );
+        assert_eq!(parse_devicetree_model_bytes(b"\0\0\n  "), None);
+        assert_eq!(parse_devicetree_model_bytes(b""), None);
+    }
+
+    #[test]
+    fn oobe_title_prefers_meta_then_dt_then_fallback() {
+        let dir = TempDir::new().unwrap();
+        let dt_path = dir.path().join("model");
+
+        // 1. Neither install-meta product name nor DT model -> generic Apple Silicon fallback
+        let empty_meta = InstallMeta::default();
+        assert_eq!(
+            format_oobe_title(&empty_meta, &dt_path),
+            "NixOS on Apple Silicon — First-Boot Setup"
+        );
+
+        // 2. DT model present (with trailing NUL) -> uses DT model
+        fs::write(&dt_path, b"Apple MacBook Air (15-inch, M2, 2023)\0").unwrap();
+        assert_eq!(
+            format_oobe_title(&empty_meta, &dt_path),
+            "NixOS on Apple MacBook Air (15-inch, M2, 2023) — First-Boot Setup"
+        );
+
+        // 3. install-meta mac_product_name takes precedence over DT model
+        let rich_meta = InstallMeta {
+            mac_product_name: Some("MacBook Pro (16-inch, M4 Max, Nov 2024)".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_oobe_title(&rich_meta, &dt_path),
+            "NixOS on MacBook Pro (16-inch, M4 Max, Nov 2024) — First-Boot Setup"
+        );
+
+        // 4. Blank mac_product_name falls back to DT model
+        let blank_meta = InstallMeta {
+            mac_product_name: Some("   \0 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_oobe_title(&blank_meta, &dt_path),
+            "NixOS on Apple MacBook Air (15-inch, M2, 2023) — First-Boot Setup"
+        );
+    }
+
+    #[test]
+    fn install_meta_parses_minimal_and_additive_fields() {
+        // Older / minimal install-meta.json without additive fields
+        let minimal = r#"{
+            "machine_model": "j313",
+            "macos_version": "15.2",
+            "macos_build": "24C101",
+            "esp_partuuid": "00000000-0000-0000-0000-000000000001",
+            "linux_partuuid": "00000000-0000-0000-0000-000000000002",
+            "model_filename": "Qwen4-35B-A3B-UD-Q4_K_XL"
+        }"#;
+        let parsed_min: InstallMeta = serde_json::from_str(minimal).unwrap();
+        assert_eq!(parsed_min.machine_model.as_deref(), Some("j313"));
+        assert_eq!(parsed_min.board_id, None);
+        assert_eq!(parsed_min.chip_id, None);
+        assert_eq!(parsed_min.device_class, None);
+        assert_eq!(parsed_min.mac_product_name, None);
+        assert_eq!(parsed_min.default_scale, None);
+
+        // Full additive install-meta.json with string board_id/chip_id
+        let full = r#"{
+            "timezone": "America/Los_Angeles",
+            "locale": "en_US.UTF-8",
+            "language": "en_US.UTF-8",
+            "keyboard": "us",
+            "machine_model": "j413",
+            "macos_version": "27.2.1",
+            "board_id": "0x28",
+            "chip_id": "0x8112",
+            "device_class": "j413ap",
+            "mac_product_name": "MacBook Air (13-inch, M2, 2022)",
+            "default_scale": 1.5
+        }"#;
+        let parsed_full: InstallMeta = serde_json::from_str(full).unwrap();
+        assert_eq!(parsed_full.board_id.as_deref(), Some("0x28"));
+        assert_eq!(parsed_full.chip_id.as_deref(), Some("0x8112"));
+        assert_eq!(parsed_full.device_class.as_deref(), Some("j413ap"));
+        assert_eq!(
+            parsed_full.mac_product_name.as_deref(),
+            Some("MacBook Air (13-inch, M2, 2022)")
+        );
+        assert_eq!(parsed_full.default_scale, Some(1.5));
+
+        // Numeric board_id / chip_id also accepted gracefully
+        let numeric = r#"{"board_id": 40, "chip_id": 33042, "default_scale": 2}"#;
+        let parsed_num: InstallMeta = serde_json::from_str(numeric).unwrap();
+        assert_eq!(parsed_num.board_id.as_deref(), Some("40"));
+        assert_eq!(parsed_num.chip_id.as_deref(), Some("33042"));
+        assert_eq!(parsed_num.default_scale, Some(2.0));
+
+        // merge_host_json propagates default_scale when scale is absent, preserves existing scale
+        let merged_new = merge_host_json(None, "curious-turing", "alice", &parsed_full).unwrap();
+        let v_new: Value = serde_json::from_str(&merged_new).unwrap();
+        assert_eq!(v_new["scale"], 1.5);
+
+        let merged_keep =
+            merge_host_json(Some(r#"{"scale":2.0}"#), "curious-turing", "alice", &parsed_full)
+                .unwrap();
+        let v_keep: Value = serde_json::from_str(&merged_keep).unwrap();
+        assert_eq!(v_keep["scale"], 2.0);
+    }
+
+    #[test]
+    fn apply_scale_to_niri_outputs_writes_resolved_board_and_host_scales() {
+        let dir = TempDir::new().unwrap();
+        let out_kdl = dir.path().join("dms/outputs.kdl");
+
+        // Fractional M1 Pro 14" scale (1.75)
+        let meta_j314s = InstallMeta {
+            default_scale: Some(1.75),
+            ..Default::default()
+        };
+        let merged_j314s = merge_host_json(None, "calm-hopper", "alice", &meta_j314s).unwrap();
+        let s1 = resolved_scale_from_host_json(&merged_j314s, &meta_j314s);
+        assert!((s1 - 1.75).abs() < 1e-6);
+        apply_scale_to_niri_outputs(&out_kdl, s1);
+        let text1 = fs::read_to_string(&out_kdl).unwrap();
+        assert_eq!(
+            text1,
+            "output \"Unknown-1\" { scale 1.75; }\noutput \"eDP-1\" { scale 1.75; }\n"
+        );
+
+        // Integer Retina scale (2.0 -> formatted cleanly as `scale 2;`)
+        apply_scale_to_niri_outputs(&out_kdl, 2.0);
+        let text2 = fs::read_to_string(&out_kdl).unwrap();
+        assert_eq!(
+            text2,
+            "output \"Unknown-1\" { scale 2; }\noutput \"eDP-1\" { scale 2; }\n"
+        );
+
+        // Out-of-range / NaN values leave existing outputs.kdl untouched
+        apply_scale_to_niri_outputs(&out_kdl, f64::NAN);
+        apply_scale_to_niri_outputs(&out_kdl, 0.2);
+        apply_scale_to_niri_outputs(&out_kdl, 8.0);
+        assert_eq!(fs::read_to_string(&out_kdl).unwrap(), text2);
     }
 }

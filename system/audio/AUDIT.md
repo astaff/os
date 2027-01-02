@@ -1,4 +1,4 @@
-# J616c audio audit and verification
+# Apple Silicon MacBook audio audit and verification
 
 [User guide](README.md) · [PipeWire configuration](routing/pipewire.conf) ·
 [WirePlumber policy](routing/os-audio.lua) · [Hex audio settings](tools/hex-settings.json)
@@ -7,7 +7,7 @@
 
 | Layer | Failure to guard against | Implementation |
 | --- | --- | --- |
-| Kernel | A generic config fragment or `olddefconfig` drops a required driver. Blacklisting a built-in card has no effect. | Merge the J616 audio fragment last. Verify positive options after configuration and when packaging the image. Match the speaker card independently of its jack and array in WirePlumber. |
+| Kernel | A generic config fragment or `olddefconfig` drops a required driver. Blacklisting a built-in card has no effect. | Keep required Apple audio drivers loaded across M1–M4. Verify positive options after configuration and when packaging the image. Match M4 split-jack speaker cards separately from M1–M3 unified cards while disabling raw speaker/sense PCMs across all boards. |
 | Speaker safety | A file on the installer was enough to replace provisioning state and claim a successful upgrade before hardware checks. | First boot stages firmware only. The small [Aurora patch](../patches/aurora-speaker-upgrade-installer.patch) adds a validated boot acquisition path and ignores the legacy marker. Aurora still makes the migration decision. |
 | Service ownership | A seat change or wake could start protection despite an explicit manual startup choice. | The supervisor, migration and seat watcher follow `audioAopAutoProtect`. In manual mode the sleep helper only runs for an active supervisor. Keep the upstream gated session and cleanup hooks. |
 | Client compatibility | Native, Pulse and ALSA applications can disagree about the default mic. Some apps pin a physical node. | One user PipeWire graph, ALSA default PCM, Pulse compatibility and `pactl`. Keep client-visible `os.microphone` alive when the physical peer changes. Report bypasses. |

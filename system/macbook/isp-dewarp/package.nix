@@ -1,7 +1,7 @@
-# Zero-copy Vulkan factory lens dewarp daemon for the J616c built-in Apple ISP camera.
+# Zero-copy Vulkan factory lens dewarp daemon for Apple Silicon Center Stage ISP cameras.
 # All live camera denoising (Band0 TNR + MBNR + RNF + ISP<->ANE MLVNR) runs in kernel
 # apple-isp + ANE hardware; pw-isp-dewarp applies the per-unit 0x7002 radial polynomial
-# in a single zero-copy Vulkan compute pass and publishes "MacBook Pro Camera" via PipeWire.
+# in a single zero-copy Vulkan compute pass and publishes "MacBook Camera" via PipeWire.
 { lib
 , stdenv
 , meson

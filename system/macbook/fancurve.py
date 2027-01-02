@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""M4 Max SMC thermal fan-curve daemon for the A3 daily driver.
+"""Apple Silicon MacBook SMC thermal fan-curve daemon.
 
 Silent (0 rpm, SMC automatic mode FxMd=3 / Ftst=0) below 55 C; enters manual
 mode after >= 3 consecutive samples >= 60 C (or immediately >= 78 C), ramps
-linearly from FxMn (1350 rpm) at 60 C to FxMx (5777 rpm) at 95 C in >= 200 rpm
-steps, holds quiet FxMn during brief dips, and hands control back to SMC after
-90 s continuously below 55 C or immediately on SIGTERM/SIGINT/exit.
-Standard library only; state written to tmpfs (/run/m4max-fancurve/state.json).
+linearly from FxMn at 60 C to FxMx at 95 C in >= 200 rpm steps, holds quiet
+FxMn during brief dips, and hands control back to SMC after 90 s continuously
+below 55 C or immediately on SIGTERM/SIGINT/exit. Exits 0 cleanly on fanless
+MacBook Airs where macsmc-hwmon exposes no fan*_target sysfs nodes.
+Standard library only; state written to tmpfs (/run/os-fancurve/state.json).
 """
 import json
 import math
@@ -76,15 +77,21 @@ def atomic_json(path, value):
     os.replace(tmp, path)
 
 
-def hottest_sensor(hwmon_root='/sys/class/hwmon'):
-    best = None
+def _macsmc_hwmon_dirs(hwmon_root='/sys/class/hwmon'):
+    dirs = []
     for name in sorted(Path(hwmon_root).glob('hwmon*/name')):
         try:
-            if name.read_text().strip() != 'macsmc_hwmon':
-                continue
+            if name.read_text().strip() == 'macsmc_hwmon':
+                dirs.append(name.parent)
         except OSError:
             continue
-        for label in name.parent.glob('temp*_label'):
+    return dirs
+
+
+def hottest_sensor(hwmon_root='/sys/class/hwmon'):
+    best = None
+    for d in _macsmc_hwmon_dirs(hwmon_root):
+        for label in d.glob('temp*_label'):
             try:
                 text = label.read_text().strip()
                 if not text.startswith(('CPU ', 'GPU ')):
@@ -170,22 +177,31 @@ def desired_targets(temp, mono_now, minima, maxima, current, ctx):
 
 def find_fans(hwmon_root='/sys/class/hwmon'):
     fans = {}
-    for name in sorted(Path(hwmon_root).glob('hwmon*/name')):
-        try:
-            if name.read_text().strip() != 'macsmc_hwmon':
-                continue
-        except OSError:
-            continue
-        for target in sorted(name.parent.glob('fan*_target')):
+    search_dirs = _macsmc_hwmon_dirs(hwmon_root)
+    plat_glob = sorted(Path('/sys/bus/platform/devices/macsmc-hwmon/hwmon').glob('hwmon*'))
+    if not search_dirs and hwmon_root == '/sys/class/hwmon':
+        search_dirs = plat_glob
+    for d in search_dirs:
+        for target in sorted(d.glob('fan*_target')):
             n = target.name[3:-len('_target')]
-            label = name.parent / ('fan%s_label' % n)
+            label = d / ('fan%s_label' % n)
             try:
                 text = label.read_text().strip() if label.exists() else 'fan' + n
                 if target.stat().st_mode & 0o200:
-                    fans[text] = {'dir': str(name.parent), 'n': n}
+                    fans[text] = {'dir': str(d), 'n': n}
             except OSError:
                 continue
     return fans
+
+
+def _any_fan_target_nodes(hwmon_root='/sys/class/hwmon'):
+    for d in _macsmc_hwmon_dirs(hwmon_root):
+        if any(d.glob('fan*_target')):
+            return True
+    if hwmon_root == '/sys/class/hwmon':
+        if any(Path('/sys/bus/platform/devices/macsmc-hwmon/hwmon').glob('hwmon*/fan*_target')):
+            return True
+    return False
 
 
 def read_attr(fan, attr):
@@ -228,11 +244,24 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     state = {'mode': 'curve', 'phase': 'starting', 'ok': None, 'curve_writes': []}
     fans = {}
     deadline = boottime() + ATTR_WAIT
+    fanless_seen_at = None
     while not fans and boottime() < deadline and not stop:
         fans = find_fans(hwmon_root)
-        if not fans:
-            time.sleep(1.0)
+        if fans:
+            break
+        if _macsmc_hwmon_dirs(hwmon_root) and not _any_fan_target_nodes(hwmon_root):
+            if fanless_seen_at is None:
+                fanless_seen_at = boottime()
+            elif boottime() - fanless_seen_at >= 2.0:
+                state.update(ok=True, phase='fanless', fans={}, uptime=round(uptime(uptime_file), 1))
+                atomic_json(state_path, state)
+                return 0
+        time.sleep(1.0)
     if not fans:
+        if not _any_fan_target_nodes(hwmon_root):
+            state.update(ok=True, phase='fanless', fans={}, uptime=round(uptime(uptime_file), 1))
+            atomic_json(state_path, state)
+            return 0
         state.update(ok=False, phase='no_writable_fans', uptime=round(uptime(uptime_file), 1))
         atomic_json(state_path, state)
         return 1
@@ -249,7 +278,7 @@ def serve(state_path, hwmon_root='/sys/class/hwmon', uptime_file='/proc/uptime')
     last_write = {label: 0.0 for label in fans}
     last_change = {label: 0.0 for label in fans}
     # Start with a full post-AUTO settle window so a daemon restart right after
-    # SIGTERM handback (Ftst=0) lets the M4 Max SMC finish re-entering SYSTEM (3)
+    # SIGTERM handback (Ftst=0) lets the Apple SMC finish re-entering SYSTEM (3)
     # before any manual Ftst=1 takeover is attempted.
     last_auto = boottime()
     backoff_until = 0.0
@@ -462,7 +491,7 @@ def main(argv):
         hwmon = argv[2] if len(argv) >= 3 else '/sys/class/hwmon'
         handback_all(hwmon)
         return 0
-    state_path = argv[1] if len(argv) >= 2 else '/run/m4max-fancurve/state.json'
+    state_path = argv[1] if len(argv) >= 2 else '/run/os-fancurve/state.json'
     hwmon = argv[2] if len(argv) >= 3 else '/sys/class/hwmon'
     return serve(state_path, hwmon_root=hwmon)
 

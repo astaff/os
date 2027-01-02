@@ -1,5 +1,5 @@
 {
-  description = "NixOS for MacBook Pro 16\" M4 Max (J616c / T6041) — aurora-silicon + ggml-agx";
+  description = "NixOS for Apple Silicon MacBooks (M1-M4) — aurora-silicon + ggml-agx";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
@@ -26,10 +26,11 @@
       lib = nixpkgs.lib;
 
       # Per-machine settings; overridden by ./host.json (written by os-oobe on first boot).
-      # Secrets never live here (password hash: /var/lib/m4max/secrets/user-password.hash;
+      # Secrets never live here (password hash: /var/lib/os/secrets/user-password.hash;
       # Wi-Fi: /var/lib/iwd; personal git identity: ~/.config/git/local.config).
       defaults = {
-        hostname = "j616c";
+        hostname = null;
+        dtb = null;
         user = "user";
         locale = "en_US.UTF-8";
         language = "en_US.UTF-8";
@@ -78,14 +79,14 @@
         lib.nixosSystem {
           specialArgs = { inherit inputs; host = hostCfg; installerBoot = isExplicitOem; };
           modules = [
-            ./j616c
+            ./macbook
             ./configuration.nix
             ./desktop.nix
             ./graphics.nix
             ./mac-keys.nix
-            ./j616c/sep.nix
-            ./j616c/disp.nix
-            ./j616c/daily.nix
+            ./macbook/sep.nix
+            ./macbook/disp.nix
+            ./macbook/daily.nix
             home-manager.nixosModules.home-manager
             {
               home-manager = {
@@ -99,13 +100,13 @@
               };
             }
             (lib.optionalAttrs (!isExplicitOem && !hasHostJson) {
-              # Refuse building `#j616c` without `system/host.json` (which happens if
+              # Refuse building non-OEM profiles without `system/host.json` (which happens if
               # `nixos-rebuild` is run without `path:` on a git repo where `host.json`
               # is gitignored, preventing an accidental switch to OEM defaults).
               system.extraSystemBuilderCmds = ''
-                echo "ERROR: nixosConfigurations.j616c was built without system/host.json (git flakes omit gitignored files)." >&2
+                echo "ERROR: nixosConfigurations was built without system/host.json (git flakes omit gitignored files)." >&2
                 echo "Re-run with path: so your host.json is included:" >&2
-                echo '  sudo nixos-rebuild switch --flake "path:$HOME/os/system#j616c"' >&2
+                echo '  sudo nixos-rebuild switch --flake "path:$HOME/os/system#macbook"' >&2
                 echo "For scrubbed OEM installer images, build nixosConfigurations.oem instead." >&2
                 exit 1
               '';
@@ -119,14 +120,21 @@
       oemSystem = mkSystem { hostCfg = defaults; isExplicitOem = true; };
     in
     {
-      # Always expose `j616c` (local host) and `oem` (scrubbed installer target) alongside
-      # `${host.hostname}` so `nixos-rebuild switch --flake "path:$HOME/os/system#j616c"` works after OOBE.
+      # Expose `macbook` / `j616c` (local host) and `oem` (scrubbed installer target)
+      # alongside `${host.hostname}` when configured.
       nixosConfigurations =
         {
           j616c = desktopSystem;
+          macbook = desktopSystem;
           oem = oemSystem;
         }
-        // lib.optionalAttrs (host.hostname != "j616c" && host.hostname != "oem") {
+        // lib.optionalAttrs (
+          (host.hostname or null) != null
+          && host.hostname != ""
+          && host.hostname != "j616c"
+          && host.hostname != "macbook"
+          && host.hostname != "oem"
+        ) {
           ${host.hostname} = desktopSystem;
         };
 
@@ -146,7 +154,7 @@
           inherit (self.packages.aarch64-linux) os-audio;
         };
         os-oobe = nativePkgs.callPackage ./oobe { };
-        isp-dewarp = nativePkgs.callPackage ./j616c/isp-dewarp/package.nix { };
+        isp-dewarp = nativePkgs.callPackage ./macbook/isp-dewarp/package.nix { };
         llama-cpp-agx = nativePkgs.callPackage ./llm/llama-agx.nix { };
         offline-sources =
           let

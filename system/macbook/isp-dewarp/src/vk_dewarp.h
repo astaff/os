@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-#define VK_DEWARP_DEFAULT_SYSFS "/sys/bus/platform/devices/580000000.isp/distortion_data"
+#define VK_DEWARP_PLATFORM_DIR  "/sys/bus/platform/devices"
 #define VK_DEWARP_DIST_SIZE     4376u
 #define DRM_FORMAT_MOD_LINEAR   0ULL
 
@@ -22,6 +22,7 @@ struct isp_lens_calib {
 	float cx_px;
 	float cy_px;
 	bool from_sysfs;
+	char sysfs_path[256];
 };
 
 struct dewarp_config {
@@ -133,7 +134,10 @@ struct vk_dewarp_ctx {
 	VkQueryPool query_pool;
 };
 
-/* Load factory distortion calibration from sysfs (or J616c fallback if absent) */
+/* Discover /sys/bus/platform/devices/<dev>.isp/distortion_data dynamically */
+bool isp_discover_distortion_path(char *out, size_t out_sz);
+
+/* Load factory distortion calibration from sysfs (or IMX958 fallback if absent) */
 void isp_lens_calib_load(struct isp_lens_calib *cal, const char *sysfs_path);
 
 /* Compute active-sensor crop ROI corresponding to V4L2 capture size */

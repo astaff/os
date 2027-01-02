@@ -1,4 +1,4 @@
-# Protected J616 six-speaker audio using upstream aurora-silicon speakerguardd v2
+# Protected Apple Silicon MacBook audio using upstream aurora-silicon speakerguardd v2
 # and aurora-speaker-upgrade (sourced from aurora-silicon/nixos-aurora).
 { lib, pkgs, inputs, host, ... }:
 let
@@ -41,7 +41,7 @@ in {
   assertions = [
     {
       assertion = sgv2.passthru.dualInterface or false;
-      message = "J616 needs speakerguardd v2 with dual-interface kernel support.";
+      message = "Protected Apple Silicon MacBook audio needs speakerguardd v2 with dual-interface kernel support.";
     }
     {
       assertion = auroraAudio.noSpeakerGraphs or false;

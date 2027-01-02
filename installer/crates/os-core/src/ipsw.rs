@@ -383,10 +383,56 @@ fn read_u64_le(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Result of matching the `j616cap` identity inside `BuildManifest.plist`.
+/// Identity query for matching an Apple Silicon Mac in `BuildManifest.plist`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacIdentityQuery {
+    pub board_id: String,
+    pub chip_id: String,
+    pub device_class: String,
+    pub variant: String,
+    pub restore_behavior: String,
+}
+
+impl MacIdentityQuery {
+    pub fn new(
+        board_id: impl Into<String>,
+        chip_id: impl Into<String>,
+        device_class: impl Into<String>,
+    ) -> Self {
+        Self {
+            board_id: board_id.into(),
+            chip_id: chip_id.into(),
+            device_class: device_class.into(),
+            variant: J616CAP_VARIANT.to_string(),
+            restore_behavior: J616CAP_RESTORE_BEHAVIOR.to_string(),
+        }
+    }
+
+    pub fn j616cap() -> Self {
+        Self::new(J616CAP_BOARD_ID, J616CAP_CHIP_ID, J616CAP_DEVICE_CLASS)
+    }
+}
+
+fn parse_manifest_id(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+fn ids_match(lhs: &str, rhs: &str) -> bool {
+    match (parse_manifest_id(lhs), parse_manifest_id(rhs)) {
+        (Some(a), Some(b)) => a == b,
+        _ => lhs.trim().eq_ignore_ascii_case(rhs.trim()),
+    }
+}
+
+/// Result of matching a target Mac identity inside `BuildManifest.plist`.
 #[derive(Debug, Clone)]
 pub struct MatchedManifest {
-    /// Rewritten XML `BuildManifest.plist` containing ONLY the matched `j616cap` identity.
+    /// Rewritten XML `BuildManifest.plist` containing ONLY the matched identity.
     pub pruned_manifest_xml: Vec<u8>,
     /// Deduplicated component paths to extract into `<Preboot>/<VGID>/Restore/<path>`.
     pub component_paths: Vec<String>,
@@ -402,10 +448,13 @@ const SKIP_MANIFEST_KEYS: &[&str] = &[
     "RestoreTrustCache",
 ];
 
-/// Parses `BuildManifest.plist`, selects the `j616cap` (`ApBoardID=0x06`, `ApChipID=0x6041`,
-/// `Variant="macOS Customer"`, `RestoreBehavior="Erase"`) identity, returns the pruned
+/// Parses `BuildManifest.plist`, selects the identity matching `query` (`ApBoardID`, `ApChipID`,
+/// `Info.DeviceClass`, `Info.Variant`, `Info.RestoreBehavior`), returns the pruned
 /// `BuildManifest.plist` XML, deduplicated firmware component paths, and `BaseSystem` path.
-pub fn select_j616cap_identity(manifest_bytes: &[u8]) -> Result<MatchedManifest> {
+pub fn select_target_identity(
+    manifest_bytes: &[u8],
+    query: &MacIdentityQuery,
+) -> Result<MatchedManifest> {
     let val = Value::from_reader(std::io::Cursor::new(manifest_bytes))
         .map_err(|e| CoreError::Manifest(format!("failed parsing BuildManifest.plist: {e}")))?;
     let root = val
@@ -425,36 +474,40 @@ pub fn select_j616cap_identity(manifest_bytes: &[u8]) -> Result<MatchedManifest>
             let board_ok = d
                 .get("ApBoardID")
                 .and_then(|v| v.as_string())
-                .map(|s| s.eq_ignore_ascii_case(J616CAP_BOARD_ID))
+                .map(|s| ids_match(s, &query.board_id))
                 .unwrap_or(false);
             let chip_ok = d
                 .get("ApChipID")
                 .and_then(|v| v.as_string())
-                .map(|s| s.eq_ignore_ascii_case(J616CAP_CHIP_ID))
+                .map(|s| ids_match(s, &query.chip_id))
                 .unwrap_or(false);
             let info = d.get("Info").and_then(|v| v.as_dictionary());
             let dev_ok = info
                 .and_then(|i| i.get("DeviceClass"))
                 .and_then(|v| v.as_string())
-                .map(|s| s.eq_ignore_ascii_case(J616CAP_DEVICE_CLASS))
+                .map(|s| s.eq_ignore_ascii_case(&query.device_class))
                 .unwrap_or(false);
             let var_ok = info
                 .and_then(|i| i.get("Variant"))
                 .and_then(|v| v.as_string())
-                .map(|s| s == J616CAP_VARIANT)
+                .map(|s| s == query.variant)
                 .unwrap_or(false);
             let beh_ok = info
                 .and_then(|i| i.get("RestoreBehavior"))
                 .and_then(|v| v.as_string())
-                .map(|s| s == J616CAP_RESTORE_BEHAVIOR)
+                .map(|s| s == query.restore_behavior)
                 .unwrap_or(false);
             board_ok && chip_ok && dev_ok && var_ok && beh_ok
         })
         .ok_or_else(|| {
-            CoreError::Manifest(
-                "BuildManifest.plist has no matching j616cap (0x06/0x6041 macOS Customer Erase) identity"
-                    .into(),
-            )
+            CoreError::Manifest(format!(
+                "BuildManifest.plist has no matching {} ({}/{} {} {}) identity",
+                query.device_class,
+                query.board_id,
+                query.chip_id,
+                query.variant,
+                query.restore_behavior
+            ))
         })?;
 
     let manifest_dict = matched
@@ -504,6 +557,11 @@ pub fn select_j616cap_identity(manifest_bytes: &[u8]) -> Result<MatchedManifest>
         component_paths: unique_paths.into_iter().collect(),
         base_system_path,
     })
+}
+
+/// Compatibility helper selecting the `j616cap` identity from `BuildManifest.plist`.
+pub fn select_j616cap_identity(manifest_bytes: &[u8]) -> Result<MatchedManifest> {
+    select_target_identity(manifest_bytes, &MacIdentityQuery::j616cap())
 }
 
 /// Parsed Apple Encrypted Archive (`AEA1`, profile 1) authentication header metadata.
@@ -890,11 +948,24 @@ mod tests {
     }
 
     #[test]
-    fn selects_j616cap_identity_and_filters_manifest() {
+    fn selects_target_identity_across_m1_to_m4_and_filters_manifest() {
         let sample_manifest = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>BuildIdentities</key>
   <array>
+    <dict>
+      <key>ApBoardID</key><string>0x24</string>
+      <key>ApChipID</key><string>0x8103</string>
+      <key>Info</key><dict>
+        <key>DeviceClass</key><string>j293ap</string>
+        <key>Variant</key><string>macOS Customer</string>
+        <key>RestoreBehavior</key><string>Erase</string>
+      </dict>
+      <key>Manifest</key><dict>
+        <key>BaseSystem</key><dict><key>Info</key><dict><key>Path</key><string>022-22150-178.dmg.aea</string></dict></dict>
+        <key>iBoot</key><dict><key>Info</key><dict><key>Path</key><string>Firmware/all_flash/iBoot.j293.RELEASE.im4p</string></dict></dict>
+      </dict>
+    </dict>
     <dict>
       <key>ApBoardID</key><string>0x06</string>
       <key>ApChipID</key><string>0x6041</string>
@@ -923,5 +994,15 @@ mod tests {
                 "Firmware/all_flash/iBoot.j616c.RELEASE.im4p",
             ]
         );
+
+        let m1_query = MacIdentityQuery::new("0x24", "0x8103", "j293ap");
+        let matched_m1 = select_target_identity(sample_manifest, &m1_query).unwrap();
+        assert_eq!(
+            matched_m1.component_paths,
+            vec!["Firmware/all_flash/iBoot.j293.RELEASE.im4p"]
+        );
+
+        let missing = MacIdentityQuery::new("0x28", "0x8112", "j413ap");
+        assert!(select_target_identity(sample_manifest, &missing).is_err());
     }
 }

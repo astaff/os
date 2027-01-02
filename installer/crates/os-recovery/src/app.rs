@@ -177,8 +177,20 @@ mod macos_gui {
 
     use super::{build_verified_request, discover_manifest};
 
-    const APP_TITLE: &str = "NixOS on MacBook Pro M4";
+    const APP_TITLE: &str = "NixOS on MacBook";
     const SUBTITLE_TEXT: &str = "Enter your macOS admin login to install the NixOS bootloader.\nYour Mac will restart straight into NixOS when finished.";
+
+    fn dynamic_app_title() -> String {
+        match os_core::hardware::detect_mac_hardware() {
+            Ok(hw) if hw.mac_product_name.contains("MacBook Air") => {
+                "NixOS on MacBook Air".to_string()
+            }
+            Ok(hw) if hw.mac_product_name.contains("MacBook Pro") => {
+                "NixOS on MacBook Pro".to_string()
+            }
+            _ => APP_TITLE.to_string(),
+        }
+    }
 
     #[derive(Debug, Clone)]
     struct WorkerProgress {
@@ -456,7 +468,8 @@ mod macos_gui {
                 false,
             )
         };
-        window.setTitle(&NSString::from_str(APP_TITLE));
+        let app_title = dynamic_app_title();
+        window.setTitle(&NSString::from_str(&app_title));
         window.center();
 
         let content = window
@@ -495,7 +508,7 @@ mod macos_gui {
         let title_label = make_label(
             mtm,
             NSRect::new(NSPoint::new(24.0, 264.0), NSSize::new(432.0, 30.0)),
-            APP_TITLE,
+            &app_title,
             20.0,
             true,
             NSTextAlignment::Center,

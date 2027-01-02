@@ -2,7 +2,7 @@
 name = "os-oobe"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal Tokyo Night Storm First-Boot OOBE TUI for J616c NixOS"
+description = "Minimal Tokyo Night Storm First-Boot OOBE TUI for Apple Silicon NixOS"
 
 [dependencies]
 crossterm = "0.28"

@@ -3,7 +3,9 @@ use std::process::Command;
 
 use crate::error::{CoreError, Result};
 
-/// Minimum macOS stub version required for the J616c `daily27` kernel/aura stack.
+/// Minimum host and stub macOS version required (`macOS >= 27.2`, no backwards compatibility).
+pub const MIN_HOST_MACOS_MAJOR: u32 = 27;
+pub const MIN_HOST_MACOS_MINOR: u32 = 2;
 pub const MIN_STUB_MACOS_MAJOR: u32 = 27;
 pub const MIN_STUB_MACOS_MINOR: u32 = 2;
 
@@ -293,6 +295,12 @@ pub fn verify_stub_mount_version(stub_mount: &Path) -> Result<MacOsVersion> {
     parse_and_verify_stub_version(&xml)
 }
 
+/// Reads and verifies `<host_root>/System/Library/CoreServices/SystemVersion.plist`,
+/// requiring host macOS `>= 27.2` (no pre-27.2 backwards compatibility).
+pub fn verify_host_macos_version(host_root: &Path) -> Result<MacOsVersion> {
+    verify_stub_mount_version(host_root)
+}
+
 fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
     let needle = format!("<key>{key}</key>");
     let key_idx = xml.find(&needle)?;
@@ -497,5 +505,43 @@ APFS Containers (4 found)
 </dict></plist>"#;
         let err = parse_and_verify_stub_version(plist_26_6_2).unwrap_err();
         assert!(matches!(err, CoreError::UnsupportedMacOsVersion { .. }));
+
+        // Exact 27.2.0 host SystemVersion.plist succeeds; 27.1 and 15.6 are rejected
+        let tmp = std::env::temp_dir().join(format!("os-core-host-macos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cs_dir = tmp.join("System/Library/CoreServices");
+        std::fs::create_dir_all(&cs_dir).unwrap();
+
+        std::fs::write(
+            cs_dir.join("SystemVersion.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>26B123</string>
+  <key>ProductVersion</key><string>27.2</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let host_ok = verify_host_macos_version(&tmp).unwrap();
+        assert_eq!((host_ok.major, host_ok.minor, host_ok.patch), (27, 2, 0));
+
+        for old_ver in ["27.1.2", "26.5", "15.6", "14.0"] {
+            std::fs::write(
+                cs_dir.join("SystemVersion.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>OLD</string>
+  <key>ProductVersion</key><string>{old_ver}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let e = verify_host_macos_version(&tmp).unwrap_err();
+            assert!(
+                matches!(e, CoreError::UnsupportedMacOsVersion { .. }),
+                "expected UnsupportedMacOsVersion for {old_ver}, got {e:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,0 +1,89 @@
+Cross-generation Apple Silicon GPU backend selection for llama-cpp-agx:
+- Restrict ggml-agx direct-CDM probing and open to AGX3/HAL200 (USC=3, HAL=200).
+- Automatically register Honeykrisp ggml-vulkan when ggml-agx has 0 devices.
+
+--- a/ggml/src/ggml-agx/agx-drm.cpp	2027-01-01 19:13:12.027677233 -0500
++++ b/ggml/src/ggml-agx/agx-drm.cpp	2027-01-01 19:13:12.033913451 -0500
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ #include <vector>
+@@ -372,7 +373,25 @@
+     return name && (std::strcmp(name, "aurora") == 0 || std::strcmp(name, "asahi") == 0);
+ }
+ 
++static bool has_agx3_hal200_support(int fd) {
++    if (const char * force = std::getenv("GGML_AGX_FORCE_UNSUPPORTED"); force && force[0] && force[0] != '0') {
++        return true;
++    }
++    struct asahi_params_global params = {};
++    struct asahi_get_params gp = {};
++    gp.param_group = ASAHI_PARAM_GROUP_GLOBAL;
++    gp.pointer     = reinterpret_cast<uint64_t>(&params);
++    gp.size        = sizeof(params);
++    if (drm_ioctl_retry(fd, IOCTL_ASAHI_GET_PARAMS, &gp) != 0) {
++        return false;
++    }
++    return params.usc_generation == 3u && params.gpu_hal_generation == 200u;
++}
++
+ static bool probe_render_node(const char * path, char driver_out[32]) {
++    if (const char * dis = std::getenv("GGML_DISABLE_AGX"); dis && dis[0] && dis[0] != '0') {
++        return false;
++    }
+     int fd = open(path, O_RDWR | O_CLOEXEC);
+     if (fd < 0) {
+         return false;
+@@ -386,7 +405,7 @@
+     bool ok = false;
+     if (drm_ioctl_retry(fd, AGX_IOCTL_DRM_VERSION, &ver) == 0) {
+         name_buf[std::min(ver.name_len, sizeof(name_buf) - 1)] = '\0';
+-        if (is_asahi_driver_name(name_buf)) {
++        if (is_asahi_driver_name(name_buf) && has_agx3_hal200_support(fd)) {
+             ok = true;
+             if (driver_out) {
+                 std::snprintf(driver_out, 32, "%s", name_buf);
+@@ -777,8 +796,13 @@
+     }
+ 
+     if (params.usc_generation != 3 || params.gpu_hal_generation != 200) {
+-        AGX_LOG_WARN("Unexpected GPU profile on %s (USC=%u HAL=%u, expected AGX3/HAL200); proceeding carefully",
+-                     chosen_path, params.usc_generation, params.gpu_hal_generation);
++        const char * force = std::getenv("GGML_AGX_FORCE_UNSUPPORTED");
++        if (!force || !force[0] || force[0] == '0') {
++            AGX_LOG_INFO("Skipping ggml-agx direct-CDM backend on %s (G%u USC=%u HAL=%u; requires AGX3/HAL200)",
++                         chosen_path, params.gpu_generation, params.usc_generation, params.gpu_hal_generation);
++            close(fd);
++            return nullptr;
++        }
+     }
+ 
+     auto * dev = new agx_drm_device{};
+--- a/ggml/src/ggml-backend-reg.cpp	2027-01-01 14:44:33.000000000 -0500
++++ b/ggml/src/ggml-backend-reg.cpp	2027-01-01 19:13:12.033965030 -0500
+@@ -138,11 +138,18 @@
+         register_backend(ggml_backend_sycl_reg());
+ #endif
+ #ifdef GGML_USE_VULKAN
+-    // Add runtime disable check
+-    if (getenv("GGML_DISABLE_VULKAN") == nullptr) {
++    // Register Vulkan automatically when AGX3 direct-CDM has 0 devices (e.g. M1-M3 Honeykrisp)
++    // or when GGML_VK_FORCE / GGML_DISABLE_AGX is set, avoiding duplicate AGX0 + Vulkan0 splitting on M4.
++    if (getenv("GGML_DISABLE_VULKAN") == nullptr
++#ifdef GGML_USE_AGX
++        && (getenv("GGML_VK_FORCE") != nullptr
++            || getenv("GGML_DISABLE_AGX") != nullptr
++            || ggml_backend_reg_dev_count(ggml_backend_agx_reg()) == 0)
++#endif
++    ) {
+         register_backend(ggml_backend_vk_reg());
+     } else {
+-        GGML_LOG_DEBUG("Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n");
++        GGML_LOG_DEBUG("Vulkan backend skipped (disabled or superseded by AGX3 direct-CDM)\n");
+     }
+ #endif
+ #ifdef GGML_USE_WEBGPU

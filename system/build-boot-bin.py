@@ -1,28 +1,63 @@
 #!/usr/bin/env python3
-"""Assemble and verify Stage 2 boot.bin for J616c (T6041 / 27.2.1).
+"""Assemble and verify Stage 2 boot.bin for Apple Silicon MacBooks (M1-M4).
 
-Layout (zero padding between FDT, Image.gz, and optional aura_initramfs):
+Layout (zero padding between FDTs, Image.gz, and optional aura_initramfs):
   aura_stage2.bin
   | chosen.bootargs=<...><spaces>\n (8-byte aligned)
-  | t6041-j616c.dtb
+  | DTB_1 [| DTB_2 ... | DTB_N] (each 8-byte aligned via FDT totalsize, zero inter-DTB padding)
   | Image.gz
   [| b"aura_initramfs" + u32_le(len(initrd)) + initrd]
 """
 import argparse
 import gzip
 import json
+import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import zlib
 from pathlib import Path
 
-DCP_UUID_26B131 = b"71F140DC-F18D-31B3-9772-537A5CC8400D"
-GPU_MARKERS = (b"apple,agx-t6041", b"FDT: GPU: T6041")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 ARM64_KERNEL_MAGIC = b"ARM\x64"
 GZIP_MAGIC = b"\x1f\x8b\x08"
 INITRAMFS_MAGIC = b"aura_initramfs"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 INSTALLER_ARGS = ["root=LABEL=os", "rd.fstab=no", "rootfstype=ext4", "rootflags=noatime"]
+
+MACBOOK_DTB_STEMS = (
+    # M1 / M1 Pro / M1 Max
+    "t8103-j293", "t8103-j313",
+    "t6000-j314s", "t6000-j316s", "t6001-j314c", "t6001-j316c",
+    # M2 / M2 Pro / M2 Max (+ -fw27 variants)
+    "t8112-j413", "t8112-j413-fw27", "t8112-j415", "t8112-j415-fw27", "t8112-j493", "t8112-j493-fw27",
+    "t6020-j414s", "t6020-j416s", "t6021-j414c", "t6021-j416c",
+    # M3 / M3 Pro / M3 Max (+ -25g83 variants)
+    "t8122-j504", "t8122-j613", "t8122-j613-25g83", "t8122-j615", "t8122-j615-25g83",
+    "t6030-j514s", "t6030-j516s", "t6031-j514c", "t6031-j516c", "t6034-j514m", "t6034-j516m",
+    # M4 / M4 Pro / M4 Max
+    "t8132-j604", "t8132-j713", "t8132-j715",
+    "t6040-j614s", "t6040-j616s", "t6041-j614c", "t6041-j616c",
+)
+
+
+def parse_fdt_header(data: bytes, off: int) -> tuple[int, int, int, int] | None:
+    if off % 4 != 0 or off + 40 > len(data) or data[off : off + 4] != FDT_MAGIC:
+        return None
+    totalsize, off_dt_struct, off_dt_strings, off_mem_rsvmap, version = struct.unpack_from(">IIIII", data, off + 4)
+    size_dt_strings, size_dt_struct = struct.unpack_from(">II", data, off + 32)
+    if (
+        totalsize < 40
+        or off + totalsize > len(data)
+        or not (16 <= version <= 17)
+        or not (40 <= off_mem_rsvmap <= off_dt_struct < totalsize)
+        or off_dt_strings + size_dt_strings > totalsize
+        or off_dt_struct + size_dt_struct > totalsize
+        or size_dt_struct == 0
+    ):
+        return None
+    return totalsize, off_dt_struct, off_dt_strings, version
 
 
 def locate_fdt(data: bytes) -> tuple[int, int]:
@@ -31,11 +66,72 @@ def locate_fdt(data: bytes) -> tuple[int, int]:
         off = data.find(FDT_MAGIC, pos)
         if off < 0:
             raise AssertionError("FDT magic (d00dfeed) not found in boot.bin")
-        if off % 4 == 0 and off + 40 <= len(data):
-            totalsize, off_dt_struct, _, _, version = struct.unpack_from(">IIIII", data, off + 4)
-            if 40 <= off_dt_struct < totalsize and 16 <= version <= 17 and off + totalsize <= len(data):
-                return off, totalsize
+        hdr = parse_fdt_header(data, off)
+        if hdr is not None:
+            return off, hdr[0]
         pos = off + 1
+
+
+def prepare_dtb(dtb_path: Path) -> bytes:
+    raw = dtb_path.read_bytes()
+    hdr = parse_fdt_header(raw, 0)
+    if hdr is None:
+        raise AssertionError(f"Invalid FDT header in {dtb_path}")
+    totalsize = hdr[0]
+    blob = raw[:totalsize]
+
+    # Strip /__symbols__ if present and fdtput + dtc are available, keeping an empty
+    # /__symbols__ node so built-in kernel overlays still apply without blowing up size.
+    if b"__symbols__\x00" in blob and shutil.which("fdtput") and shutil.which("dtc"):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_dtb = Path(tmpdir) / "in.dtb"
+            out_dtb = Path(tmpdir) / "out.dtb"
+            tmp_dtb.write_bytes(blob)
+            subnodes = subprocess.run(
+                ["fdtget", "-l", str(tmp_dtb), "/"],
+                capture_output=True, text=True, check=False,
+            )
+            if subnodes.returncode == 0 and "__symbols__" in subnodes.stdout.splitlines():
+                subprocess.run(["fdtput", "-r", str(tmp_dtb), "/__symbols__"], check=True)
+                subprocess.run(["fdtput", "-c", str(tmp_dtb), "/__symbols__"], check=True)
+                subprocess.run(["dtc", "-q", "-a", "8", "-I", "dtb", "-O", "dtb", "-o", str(out_dtb), str(tmp_dtb)], check=True)
+                blob = out_dtb.read_bytes()
+
+    hdr = parse_fdt_header(blob, 0)
+    assert hdr is not None, f"Prepared FDT invalid for {dtb_path}"
+    totalsize = hdr[0]
+    blob = bytearray(blob[:totalsize])
+    aligned = (len(blob) + 7) & ~7
+    if aligned != len(blob):
+        blob.extend(b"\x00" * (aligned - len(blob)))
+        struct.pack_into(">I", blob, 4, aligned)
+    return bytes(blob)
+
+
+def resolve_dtbs(dtb_args: list[Path], dtb_dir: Path | None, boards: list[str]) -> list[Path]:
+    paths: list[Path] = list(dtb_args)
+    if dtb_dir is not None:
+        raw_boards: list[str] = []
+        for item in boards:
+            for part in item.split(","):
+                part = part.strip()
+                if part:
+                    raw_boards.append(part)
+        stems = raw_boards or list(MACBOOK_DTB_STEMS)
+        for entry in stems:
+            stem = entry[:-4] if entry.endswith(".dtb") else entry
+            direct = dtb_dir / f"{stem}.dtb"
+            if direct.is_file():
+                paths.append(direct)
+                continue
+            matches = sorted(dtb_dir.glob(f"*-{stem}.dtb"))
+            if len(matches) == 1:
+                paths.append(matches[0])
+                continue
+            raise FileNotFoundError(f"Could not resolve DTB for '{entry}' in {dtb_dir}")
+    if not paths:
+        raise ValueError("No DTBs specified (use --dtb or --dtb-dir)")
+    return paths
 
 
 def decompress_initrd(payload: bytes) -> bytes:
@@ -47,10 +143,21 @@ def decompress_initrd(payload: bytes) -> bytes:
     raise AssertionError(f"initramfs is neither zstd nor gzip compressed: {payload[:8].hex()}")
 
 
+def board_compat_tokens(board: str) -> list[bytes]:
+    b = board.removesuffix(".dtb").lower()
+    if b.startswith("apple,"):
+        return [b.encode("ascii")]
+    if "-" in b and b.split("-", 1)[0].startswith("t"):
+        # Stem like t6041-j616c or t8112-j413-fw27
+        parts = b.split("-")
+        return [f"apple,{parts[0]}".encode("ascii"), f"apple,{parts[1]}".encode("ascii")]
+    return [f"apple,{b}".encode("ascii")]
+
+
 def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False, installer: bool = False,
-                    system: Path | None = None) -> None:
-    fdt_off, fdt_size = locate_fdt(boot_bin)
-    aura_part = boot_bin[:fdt_off]
+                    system: Path | None = None, require_boards: list[str] | None = None) -> None:
+    first_fdt_off, _ = locate_fdt(boot_bin)
+    aura_part = boot_bin[:first_fdt_off]
     if installer:
         # os-install replaces root= with the target PARTUUID. The OEM layout
         # has only / in initrd fstab. Generating it again conflicts with root=.
@@ -61,16 +168,31 @@ def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False, installer: bo
             key = expected.split("=")[0] + "="
             assert [t for t in tokens if t.startswith(key)] == [expected], f"expected exactly one {expected}"
         require_initrd = True
-    assert any(m in aura_part for m in GPU_MARKERS), "aura built without ESP_STAGE2=1 (missing T6041 GPU handoff marker)!"
-    assert DCP_UUID_26B131 in aura_part, "aura missing 27.2.1 DCP UUID (71F140DC-F18D-31B3-9772-537A5CC8400D)!"
+    assert b"aurora,aura-stage2-version" in aura_part or b"FDT: GPU" in aura_part, (
+        "aura built without ESP_STAGE2=1 (missing aurora,aura-stage2-version / FDT: GPU marker)!"
+    )
 
-    fdt_blob = boot_bin[fdt_off : fdt_off + fdt_size]
-    assert fdt_blob[:4] == FDT_MAGIC, "FDT magic missing!"
-    assert b"apple,j616c" in fdt_blob and b"apple,t6041" in fdt_blob, "FDT is not t6041-j616c.dtb!"
+    fdt_blobs: list[bytes] = []
+    pos = first_fdt_off
+    while pos + 4 <= len(boot_bin) and boot_bin[pos : pos + 4] == FDT_MAGIC:
+        hdr = parse_fdt_header(boot_bin, pos)
+        assert hdr is not None, f"Invalid contiguous FDT header at {hex(pos)}"
+        totalsize = hdr[0]
+        fdt_blobs.append(boot_bin[pos : pos + totalsize])
+        pos += totalsize
 
-    post_fdt = fdt_off + fdt_size
+    assert fdt_blobs, "No FDT blobs found in boot.bin!"
+    assert any(b"apple," in blob for blob in fdt_blobs), "FDT blobs lack Apple Silicon compatible strings!"
+    if require_boards:
+        for req in require_boards:
+            for tok in board_compat_tokens(req):
+                assert any(tok in blob for blob in fdt_blobs), (
+                    f"Required board compatible {tok.decode()} missing from boot.bin FDTs!"
+                )
+
+    post_fdt = pos
     assert boot_bin[post_fdt : post_fdt + 3] == GZIP_MAGIC, (
-        f"Padding or bad magic between FDT and Image.gz at {hex(post_fdt)}: "
+        f"Padding or bad magic between last FDT and Image.gz at {hex(post_fdt)}: "
         f"{boot_bin[post_fdt : post_fdt + 8].hex()}"
     )
 
@@ -103,19 +225,25 @@ def verify_boot_bin(boot_bin: bytes, require_initrd: bool = False, installer: bo
         assert b"nvme-apple.ko" in cpio or b"nvme_apple.ko" in cpio, "initrd missing nvme-apple.ko!"
         assert b"apple-sart.ko" in cpio, "initrd missing apple-sart.ko!"
         assert (
-            b"apple,t6041-dcp" in cpio or b"apple,t6041-dcp" in kernel_raw
-        ), "neither kernel nor initrd (appledrm.ko) has T6041 DCP support!"
+            b"appledrm.ko" in cpio
+            or b"apple-drm.ko" in cpio
+            or b"apple,dcp" in cpio
+            or b"apple,dcp" in kernel_raw
+            or re.search(rb"apple,t[0-9]+-dcp", cpio)
+            or re.search(rb"apple,t[0-9]+-dcp", kernel_raw)
+        ), "neither kernel nor initrd (appledrm.ko) has Apple DCP support!"
     else:
         if require_initrd:
             raise AssertionError("boot.bin missing required aura_initramfs payload!")
-        assert DCP_UUID_26B131 in kernel_raw or b"apple,t6041-dcp" in kernel_raw, (
-            "monolithic kernel missing T6041 DCP support and no aura_initramfs provided!"
-        )
+        assert (
+            b"apple,dcp" in kernel_raw
+            or re.search(rb"apple,t[0-9]+-dcp", kernel_raw)
+        ), "monolithic kernel missing Apple DCP support and no aura_initramfs provided!"
 
     print(
-        f"[verify-boot-bin] PASS: len={len(boot_bin)} fdt_off={hex(fdt_off)} "
-        f"fdt_size={fdt_size} post_fdt={hex(post_fdt)} kernel_raw={len(kernel_raw)} "
-        f"initrd={initrd_size}"
+        f"[verify-boot-bin] PASS: len={len(boot_bin)} fdt_count={len(fdt_blobs)} "
+        f"fdt_off={hex(first_fdt_off)} dtbs_size={post_fdt - first_fdt_off} "
+        f"post_fdt={hex(post_fdt)} kernel_raw={len(kernel_raw)} initrd={initrd_size}"
     )
 
 
@@ -124,24 +252,34 @@ def main() -> int:
     ap.add_argument("--verify", type=Path, help="Verify an existing boot.bin and exit")
     ap.add_argument("--system", type=Path, help="Match embedded kernel and initrd to this toplevel during verification")
     ap.add_argument("--aura", type=Path)
-    ap.add_argument("--dtb", type=Path)
+    ap.add_argument("--dtb", type=Path, action="append", default=[], help="DTB path (may be repeated)")
+    ap.add_argument("--dtb-dir", type=Path, help="Directory of Apple DTBs")
+    ap.add_argument("--board", action="append", default=[], help="Board/DTB stem(s) under --dtb-dir (may be repeated)")
+    ap.add_argument("--require-board", action="append", default=[], help="Require board compatible in verify")
     ap.add_argument("--image-gz", type=Path)
     ap.add_argument("--initrd", type=Path)
     ap.add_argument("--bootargs-json", type=Path)
     ap.add_argument("--root", default=None)
-    ap.add_argument("--installer", action="store_true", help="J616c OEM single-root image stamped by os-install")
+    ap.add_argument("--installer", action="store_true", help="OEM single-root image stamped by os-install")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
     if args.verify:
-        verify_boot_bin(args.verify.read_bytes(), installer=args.installer, system=args.system)
+        verify_boot_bin(
+            args.verify.read_bytes(),
+            installer=args.installer,
+            system=args.system,
+            require_boards=args.require_board,
+        )
         return 0
 
-    if not (args.aura and args.dtb and args.image_gz and args.out):
-        ap.error("--aura, --dtb, --image-gz, and --out are required unless --verify is used")
+    if not (args.aura and (args.dtb or args.dtb_dir) and args.image_gz and args.out):
+        ap.error("--aura, --dtb (or --dtb-dir), --image-gz, and --out are required unless --verify is used")
+
+    dtb_paths = resolve_dtbs(args.dtb, args.dtb_dir, args.board)
+    dtb_bytes = b"".join(prepare_dtb(p) for p in dtb_paths)
 
     aura_bytes = args.aura.read_bytes()
-    dtb_bytes = args.dtb.read_bytes()
     img_bytes = args.image_gz.read_bytes()
     initrd_record = b""
     if args.initrd:
@@ -185,10 +323,15 @@ def main() -> int:
     assert (len(aura_bytes) + len(bootargs_bytes)) % 8 == 0
 
     boot_bin = aura_bytes + bootargs_bytes + dtb_bytes + img_bytes + initrd_record
-    verify_boot_bin(boot_bin, require_initrd=bool(args.initrd), installer=args.installer)
+    verify_boot_bin(
+        boot_bin,
+        require_initrd=bool(args.initrd),
+        installer=args.installer,
+        require_boards=args.require_board or [p.stem for p in dtb_paths],
+    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(boot_bin)
-    print(f"[build-boot-bin] wrote {args.out} ({len(boot_bin)} bytes)")
+    print(f"[build-boot-bin] wrote {args.out} ({len(boot_bin)} bytes, {len(dtb_paths)} DTBs)")
     return 0
 
 

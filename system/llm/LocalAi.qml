@@ -13,6 +13,7 @@ ShellRoot {
     readonly property string pyScript: Quickshell.env("OS_QWEN_SCRIPT") || ""
     readonly property bool isWelcome: Quickshell.env("OS_QWEN_WELCOME") === "1"
     readonly property bool manageOnly: Quickshell.env("OS_QWEN_MANAGE") === "1"
+    readonly property bool forceFlag: Quickshell.env("OS_QWEN_FORCE") === "1"
 
     // Tokyo Night Storm palette (matches /etc/os/.config/dms/themes/tokyoNightStorm/theme.json)
     readonly property color cBg: "#1f2335"
@@ -57,6 +58,16 @@ ShellRoot {
     property bool webuiOk: false
     property string errorBanner: ""
 
+    // Unified memory sufficiency & hardware acceleration telemetry
+    property string accelLabel: "Apple Silicon AGX GPU"
+    property string accelStepLabel: "Attach Apple Silicon AGX GPU"
+    property real ramTotalGb: 0.0
+    property real requiredRamGb: 48.0
+    property bool memoryOk: true
+    property string memoryWarning: ""
+    property bool forceLowMem: false
+    readonly property bool canLaunch: root.memoryOk || root.forceLowMem
+
     // Download telemetry
     property real dlDoneGb: 0.0
     property real dlTotalGb: 38.3
@@ -72,9 +83,9 @@ ShellRoot {
     property bool pulseBright: true
 
     readonly property var startupSteps: [
-        "Attach Apple M4 Max 40-core AGX3 GPU (agx-blood)",
+        root.accelStepLabel,
         "Map Qwen4-35B-A3B GGUF weights into unified memory",
-        "Load speculative MTP draft head & vision projector",
+        "Load multimodal projector & optional speculative head",
         "Verify HTTP API & Llama Chat Web UI (200 OK)"
     ]
 
@@ -126,6 +137,8 @@ ShellRoot {
                 args.push("--welcome");
             if (root.manageOnly)
                 args.push("--manage");
+            if (root.forceFlag)
+                args.push("--force");
             return args;
         }
         stdinEnabled: true
@@ -155,12 +168,25 @@ ShellRoot {
 
         if (msg.model) {
             root.modelTitle = msg.model.title || "Qwen4-35B-A3B";
-            root.modelQuant = msg.model.quant || "Q8_0";
+            root.modelQuant = msg.model.quant || "UD-Q4_K_XL";
             root.modelPath = msg.model.path || "";
-            root.weightsGb = msg.model.weights_gb !== undefined ? msg.model.weights_gb : 51.6;
-            root.ctxTokens = msg.model.ctx || 32768;
+            root.weightsGb = msg.model.weights_gb !== undefined ? msg.model.weights_gb : 38.3;
+            root.ctxTokens = msg.model.ctx || 131072;
             root.hasVision = !!msg.model.has_vision;
             root.hasMtp = !!msg.model.has_mtp;
+        }
+
+        if (msg.accel) {
+            root.accelLabel = msg.accel.label || "Apple Silicon AGX GPU";
+            root.accelStepLabel = msg.accel.step_label || "Attach Apple Silicon AGX GPU";
+        }
+
+        if (msg.memory) {
+            root.ramTotalGb = msg.memory.ram_total_gb !== undefined ? msg.memory.ram_total_gb : 0.0;
+            root.requiredRamGb = msg.memory.required_ram_gb !== undefined ? msg.memory.required_ram_gb : 48.0;
+            root.memoryOk = msg.memory.memory_ok !== undefined ? !!msg.memory.memory_ok : true;
+            root.memoryWarning = msg.memory.warning || "";
+            root.forceLowMem = !!msg.memory.force_low_mem;
         }
 
         if (msg.server) {
@@ -178,8 +204,8 @@ ShellRoot {
 
         if (msg.download) {
             root.dlDoneGb = msg.download.done_gb !== undefined ? msg.download.done_gb : 0.0;
-            root.dlTotalGb = msg.download.total_gb !== undefined ? msg.download.total_gb : 51.6;
-            root.dlRemainingGb = msg.download.remaining_gb !== undefined ? msg.download.remaining_gb : 51.6;
+            root.dlTotalGb = msg.download.total_gb !== undefined ? msg.download.total_gb : 38.3;
+            root.dlRemainingGb = msg.download.remaining_gb !== undefined ? msg.download.remaining_gb : 38.3;
             root.dlFreeGb = msg.download.free_gb !== undefined ? msg.download.free_gb : 0.0;
             root.dlSpaceOk = msg.download.space_ok !== undefined ? !!msg.download.space_ok : true;
             root.dlActive = !!msg.download.active;
@@ -220,7 +246,7 @@ ShellRoot {
             Keys.onReturnPressed: {
                 if (root.viewState === "running" && root.webuiOk)
                     root.sendCmd({ cmd: "open_chat" });
-                else if (root.viewState === "stopped")
+                else if (root.viewState === "stopped" && root.canLaunch)
                     root.sendCmd({ cmd: "start_server", auto_open: true });
                 else if (root.viewState === "consent" && root.dlSpaceOk)
                     root.sendCmd({ cmd: "start_download" });
@@ -299,7 +325,7 @@ ShellRoot {
                             }
 
                             Text {
-                                text: "Apple M4 Max 40-Core AGX3 GPU · ggml-agx + Blood"
+                                text: root.accelLabel
                                 color: root.cDim
                                 font.pixelSize: 12
                             }
@@ -350,6 +376,33 @@ ShellRoot {
                             text: root.errorBanner
                             color: root.cRed
                             font.pixelSize: 13
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    // Low unified memory warning banner
+                    Rectangle {
+                        visible: !root.memoryOk && root.memoryWarning.length > 0 && root.viewState !== "running"
+                        Layout.fillWidth: true
+                        implicitHeight: memWarnText.implicitHeight + 18
+                        radius: 10
+                        color: root.forceLowMem ? "#24e0af68" : "#26f7768e"
+                        border.width: 1
+                        border.color: root.forceLowMem ? "#66e0af68" : "#55f7768e"
+
+                        Text {
+                            id: memWarnText
+                            anchors {
+                                left: parent.left
+                                right: parent.right
+                                verticalCenter: parent.verticalCenter
+                                margins: 12
+                            }
+                            text: root.forceLowMem
+                                ? (root.memoryWarning + " Override active (--force / OS_QWEN_ALLOW_LOW_MEM=1).")
+                                : (root.memoryWarning + " Launch disabled before OOM; pass --force or set OS_QWEN_ALLOW_LOW_MEM=1 to override.")
+                            color: root.forceLowMem ? root.cAmber : root.cRed
+                            font.pixelSize: 12
                             wrapMode: Text.WordWrap
                         }
                     }
@@ -469,6 +522,21 @@ ShellRoot {
                                     }
                                 }
 
+                                Rectangle {
+                                    visible: root.ramTotalGb > 0
+                                    implicitWidth: ramPillTxt.implicitWidth + 12
+                                    height: 20
+                                    radius: 5
+                                    color: root.memoryOk ? root.cBg : "#26f7768e"
+                                    Text {
+                                        id: ramPillTxt
+                                        anchors.centerIn: parent
+                                        text: root.ramTotalGb.toFixed(1) + " / " + root.requiredRamGb.toFixed(0) + " GiB RAM"
+                                        color: root.memoryOk ? root.cMuted : root.cRed
+                                        font.pixelSize: 11
+                                    }
+                                }
+
                                 Item { Layout.fillWidth: true }
                             }
                         }
@@ -551,6 +619,21 @@ ShellRoot {
                                     color: root.cDim
                                     font.pixelSize: 12
                                 }
+                                Rectangle {
+                                    visible: root.ramTotalGb > 0
+                                    implicitWidth: ramPillTxt.implicitWidth + 12
+                                    height: 20
+                                    radius: 5
+                                    color: root.memoryOk ? root.cBg : "#26f7768e"
+                                    Text {
+                                        id: ramPillTxt
+                                        anchors.centerIn: parent
+                                        text: root.ramTotalGb.toFixed(1) + " / " + root.requiredRamGb.toFixed(0) + " GiB RAM"
+                                        color: root.memoryOk ? root.cMuted : root.cRed
+                                        font.pixelSize: 11
+                                    }
+                                }
+
                                 Item { Layout.fillWidth: true }
                                 Text {
                                     text: Math.round(root.smoothProgress * 100) + "%"
@@ -975,10 +1058,38 @@ ShellRoot {
                             Item { Layout.fillWidth: true }
 
                             Rectangle {
+                                visible: !root.memoryOk && !root.forceLowMem
+                                implicitWidth: forceLaunchTxt.implicitWidth + 24
+                                height: 38
+                                radius: 10
+                                color: forceLaunchMouse.containsMouse ? "#38e0af68" : "#22e0af68"
+                                border.width: 1
+                                border.color: "#66e0af68"
+
+                                Text {
+                                    id: forceLaunchTxt
+                                    anchors.centerIn: parent
+                                    text: "Launch Anyway (Hybrid)"
+                                    color: root.cAmber
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                }
+
+                                MouseArea {
+                                    id: forceLaunchMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.sendCmd({ cmd: "start_server", auto_open: true, force: true })
+                                }
+                            }
+
+                            Rectangle {
                                 implicitWidth: termStopTxt.implicitWidth + 24
                                 height: 38
                                 radius: 10
-                                color: termStopMouse.containsMouse ? root.cCardHi : root.cCard
+                                opacity: root.canLaunch ? 1.0 : 0.45
+                                color: termStopMouse.containsMouse && root.canLaunch ? root.cCardHi : root.cCard
                                 border.width: 1
                                 border.color: root.cBorder
 
@@ -994,8 +1105,11 @@ ShellRoot {
                                     id: termStopMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.sendCmd({ cmd: "open_terminal" })
+                                    cursorShape: root.canLaunch ? Qt.PointingHandCursor : Qt.ForbiddenCursor
+                                    onClicked: {
+                                        if (root.canLaunch)
+                                            root.sendCmd({ cmd: "open_terminal" });
+                                    }
                                 }
                             }
 
@@ -1003,7 +1117,8 @@ ShellRoot {
                                 implicitWidth: warmOnlyTxt.implicitWidth + 24
                                 height: 38
                                 radius: 10
-                                color: warmOnlyMouse.containsMouse ? root.cCardHi : root.cCard
+                                opacity: root.canLaunch ? 1.0 : 0.45
+                                color: warmOnlyMouse.containsMouse && root.canLaunch ? root.cCardHi : root.cCard
                                 border.width: 1
                                 border.color: root.cBorder
 
@@ -1020,8 +1135,11 @@ ShellRoot {
                                     id: warmOnlyMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.sendCmd({ cmd: "start_server", auto_open: false })
+                                    cursorShape: root.canLaunch ? Qt.PointingHandCursor : Qt.ForbiddenCursor
+                                    onClicked: {
+                                        if (root.canLaunch)
+                                            root.sendCmd({ cmd: "start_server", auto_open: false });
+                                    }
                                 }
                             }
 
@@ -1029,7 +1147,8 @@ ShellRoot {
                                 implicitWidth: startChatTxt.implicitWidth + 30
                                 height: 38
                                 radius: 10
-                                color: startChatMouse.containsMouse ? root.cCyan : root.cPrimary
+                                opacity: root.canLaunch ? 1.0 : 0.45
+                                color: startChatMouse.containsMouse && root.canLaunch ? root.cCyan : root.cPrimary
 
                                 Text {
                                     id: startChatTxt
@@ -1044,8 +1163,11 @@ ShellRoot {
                                     id: startChatMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.sendCmd({ cmd: "start_server", auto_open: true })
+                                    cursorShape: root.canLaunch ? Qt.PointingHandCursor : Qt.ForbiddenCursor
+                                    onClicked: {
+                                        if (root.canLaunch)
+                                            root.sendCmd({ cmd: "start_server", auto_open: true });
+                                    }
                                 }
                             }
                         }
@@ -1061,7 +1183,7 @@ ShellRoot {
 
                         Text {
                             Layout.fillWidth: true
-                            text: "Run Qwen4-35B-A3B completely offline on your M4 Max 40-core GPU with multimodal vision, reasoning, and speculative MTP acceleration."
+                            text: "Run Qwen4-35B-A3B completely offline on your Apple Silicon AGX GPU with multimodal vision, reasoning, and speculative MTP acceleration."
                             color: root.cMuted
                             font.pixelSize: 14
                             lineHeight: 1.35
@@ -1096,7 +1218,22 @@ ShellRoot {
                                         font.pixelSize: 13
                                         font.weight: Font.DemiBold
                                     }
-                                    Item { Layout.fillWidth: true }
+                                    Rectangle {
+                                    visible: root.ramTotalGb > 0
+                                    implicitWidth: ramPillTxt.implicitWidth + 12
+                                    height: 20
+                                    radius: 5
+                                    color: root.memoryOk ? root.cBg : "#26f7768e"
+                                    Text {
+                                        id: ramPillTxt
+                                        anchors.centerIn: parent
+                                        text: root.ramTotalGb.toFixed(1) + " / " + root.requiredRamGb.toFixed(0) + " GiB RAM"
+                                        color: root.memoryOk ? root.cMuted : root.cRed
+                                        font.pixelSize: 11
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
                                     Text {
                                         text: root.dlFreeGb.toFixed(1) + " GB free"
                                         color: root.dlSpaceOk ? root.cGreen : root.cAmber
@@ -1250,6 +1387,21 @@ ShellRoot {
                                     font.pixelSize: 12
                                     font.weight: Font.Medium
                                 }
+                                Rectangle {
+                                    visible: root.ramTotalGb > 0
+                                    implicitWidth: ramPillTxt.implicitWidth + 12
+                                    height: 20
+                                    radius: 5
+                                    color: root.memoryOk ? root.cBg : "#26f7768e"
+                                    Text {
+                                        id: ramPillTxt
+                                        anchors.centerIn: parent
+                                        text: root.ramTotalGb.toFixed(1) + " / " + root.requiredRamGb.toFixed(0) + " GiB RAM"
+                                        color: root.memoryOk ? root.cMuted : root.cRed
+                                        font.pixelSize: 11
+                                    }
+                                }
+
                                 Item { Layout.fillWidth: true }
                                 Text {
                                     text: Math.round(root.dlFraction * 100) + "%"

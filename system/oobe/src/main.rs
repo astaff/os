@@ -4,7 +4,8 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use os_oobe::{
-    apply_oobe, validate_hostname, validate_password, validate_username, ApplyConfig, InstallMeta,
+    apply_oobe, format_oobe_title, generate_default_hostname, validate_hostname, validate_password,
+    validate_username, ApplyConfig, InstallMeta, DEFAULT_DT_MODEL_PATH,
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -15,7 +16,7 @@ use ratatui::{
     Terminal,
 };
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 // Tokyo Night Storm palette
@@ -48,7 +49,7 @@ impl Default for Args {
             dry_run: false,
             meta_path: PathBuf::from("/var/lib/os/install-meta.json"),
             host_json_path: PathBuf::from("/etc/nixos/host.json"),
-            password_hash_path: PathBuf::from("/var/lib/m4max/secrets/user-password.hash"),
+            password_hash_path: PathBuf::from("/var/lib/os/secrets/user-password.hash"),
             done_marker_path: PathBuf::from("/var/lib/os/.oobe-done"),
             flake_dir: PathBuf::from("/etc/nixos"),
             hostname: None,
@@ -84,9 +85,9 @@ fn parse_args() -> Result<Args, String> {
             "--password" => args.password = Some(it.next().ok_or("--password needs a value")?),
             "-h" | "--help" => {
                 println!(
-                    "os-oobe — J616c NixOS First-Boot Setup (Tokyo Night Storm)\n\
+                    "os-oobe — Apple Silicon NixOS First-Boot Setup (Tokyo Night Storm)\n\
                      Usage: os-oobe [--dry-run] [--meta PATH] [--host-json PATH] [--flake-dir PATH]\n\
-                                    [--hostname NAME --user NAME --password PASS]"
+                                    [--password-hash PATH] [--hostname NAME --user NAME --password PASS]"
                 );
                 std::process::exit(0);
             }
@@ -108,7 +109,7 @@ struct FormState {
 impl FormState {
     fn new() -> Self {
         Self {
-            hostname: "j616c".into(),
+            hostname: generate_default_hostname(),
             username: String::new(),
             password: String::new(),
             confirm: String::new(),
@@ -146,6 +147,10 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 }
 
 fn run_tui(meta: &InstallMeta, form: &mut FormState) -> io::Result<(String, String, String)> {
+    let title = format!(
+        "  {}  ",
+        format_oobe_title(meta, Path::new(DEFAULT_DT_MODEL_PATH))
+    );
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -160,12 +165,12 @@ fn run_tui(meta: &InstallMeta, form: &mut FormState) -> io::Result<(String, Stri
                 full,
             );
 
-            let card = centered_rect(68, 22, full);
+            let card = centered_rect(76, 22, full);
             f.render_widget(Clear, card);
             f.render_widget(
                 Block::default()
                     .title(Span::styled(
-                        "  NixOS on MacBook Pro M4 — First-Boot Setup  ",
+                        title.as_str(),
                         Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -360,8 +365,8 @@ fn main() -> ExitCode {
         dry_run: args.dry_run,
     };
 
-    if let (Some(h), Some(u), Some(p)) = (args.hostname, args.user, args.password) {
-        return match apply_oobe(&cfg, &h, &u, &p, &meta) {
+    if let (Some(h), Some(u), Some(p)) = (&args.hostname, &args.user, &args.password) {
+        return match apply_oobe(&cfg, h, u, p, &meta) {
             Ok(msg) => {
                 println!("{msg}");
                 ExitCode::SUCCESS
@@ -374,7 +379,10 @@ fn main() -> ExitCode {
     }
 
     if args.dry_run {
-        return match apply_oobe(&cfg, "j616c", "alice", "dryrun-pass", &meta) {
+        let dry_host = args.hostname.unwrap_or_else(generate_default_hostname);
+        let dry_user = args.user.unwrap_or_else(|| "alice".into());
+        let dry_pass = args.password.unwrap_or_else(|| "dryrun-pass".into());
+        return match apply_oobe(&cfg, &dry_host, &dry_user, &dry_pass, &meta) {
             Ok(msg) => {
                 println!("{msg}");
                 ExitCode::SUCCESS
@@ -414,5 +422,39 @@ fn main() -> ExitCode {
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use os_oobe::{HOSTNAME_ADJECTIVES, HOSTNAME_SCIENTISTS};
+
+    #[test]
+    fn args_default_uses_var_lib_os_paths() {
+        let args = Args::default();
+        assert_eq!(
+            args.meta_path,
+            PathBuf::from("/var/lib/os/install-meta.json")
+        );
+        assert_eq!(
+            args.password_hash_path,
+            PathBuf::from("/var/lib/os/secrets/user-password.hash")
+        );
+        assert_eq!(
+            args.done_marker_path,
+            PathBuf::from("/var/lib/os/.oobe-done")
+        );
+    }
+
+    #[test]
+    fn form_state_default_hostname_is_adj_scientist_and_not_j616c() {
+        let form = FormState::new();
+        assert_ne!(form.hostname, "j616c");
+        assert!(validate_hostname(&form.hostname).is_ok());
+        let parts: Vec<&str> = form.hostname.split('-').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(HOSTNAME_ADJECTIVES.contains(&parts[0]));
+        assert!(HOSTNAME_SCIENTISTS.contains(&parts[1]));
     }
 }

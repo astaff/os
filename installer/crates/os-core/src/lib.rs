@@ -3,6 +3,7 @@ pub mod enroll;
 pub mod error;
 pub mod esp;
 pub mod gpt;
+pub mod hardware;
 pub mod ipsw;
 pub mod manifest;
 pub mod patch;

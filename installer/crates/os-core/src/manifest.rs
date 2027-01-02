@@ -115,7 +115,7 @@ impl InstallManifest {
 
 /// Installer metadata written to `<ESP>/os-firstboot/install-meta.json` (kept separate from
 /// NixOS `/etc/nixos/host.json` so `os-firstboot.service` never overwrites flake host config).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostJson {
     pub machine_model: String,
     pub macos_version: String,
@@ -132,6 +132,16 @@ pub struct HostJson {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_product_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scale: Option<f64>,
 }
 
 impl HostJson {
@@ -145,5 +155,36 @@ impl HostJson {
             .map_err(|e| CoreError::Manifest(format!("failed to serialize host.json: {e}")))?;
         std::fs::write(path, json)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_json_serializes_additive_fields_and_preserves_model_filename() {
+        let meta = HostJson {
+            machine_model: "j413".into(),
+            macos_version: "27.2.1".into(),
+            macos_build: "26B131".into(),
+            esp_partuuid: "00000000-0000-0000-0000-000000000001".into(),
+            linux_partuuid: "00000000-0000-0000-0000-000000000002".into(),
+            firmware_archive: Some("native:/usr/share/firmware:board=j413,wifi=5,bt=2".into()),
+            model_filename: CANONICAL_MODEL_FILENAME.into(),
+            timezone: Some("America/New_York".into()),
+            locale: Some("en_US.UTF-8".into()),
+            language: Some("en_US.UTF-8".into()),
+            keyboard: Some("us".into()),
+            board_id: Some("0x28".into()),
+            chip_id: Some("0x8112".into()),
+            device_class: Some("j413ap".into()),
+            mac_product_name: Some("MacBook Air (13-inch, M2, 2022)".into()),
+            default_scale: Some(2.0),
+        };
+        let s = serde_json::to_string(&meta).unwrap();
+        let roundtrip: HostJson = serde_json::from_str(&s).unwrap();
+        assert_eq!(roundtrip, meta);
+        assert_eq!(roundtrip.model_filename, "Qwen4-35B-A3B-UD-Q4_K_XL");
     }
 }

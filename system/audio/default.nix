@@ -32,12 +32,20 @@ in {
       (builtins.readFile ./routing/pipewire.conf));
     wireplumber = {
       enable = true;
-      # The J616 speaker card has only the amps and sense PCMs. The jack
-      # and array are separate cards. Keep raw PCMs out of the desktop even
-      # before provisioning. v2 still needs the card's UCM verb for its mux.
-      extraConfig."51-j616-speakers"."monitor.alsa.rules" = [
+      # On M4 split-jack MacBooks (J604/J614/J616/J713/J715), the primary card
+      # carries only the speaker amps and sense PCMs while the jack and array are
+      # separate cards; hide it from desktop pickers while keeping its UCM verb.
+      # On M1-M3 unified cards, Headphones/Headset share PCM 0 on the same card,
+      # so never hide/disable the card itself — only disable raw speaker/sense
+      # PCMs (1 and 2) across M1-M4.
+      extraConfig."51-macbook-speakers"."monitor.alsa.rules" = [
         {
-          matches = [ { "api.alsa.card.name" = "MacBook Pro J616"; "device.name" = "~alsa_card.*"; } ];
+          matches = [
+            {
+              "api.alsa.card.name" = "~^MacBook (Air|Pro) J(604|614|616|713|715)$";
+              "device.name" = "~alsa_card.*";
+            }
+          ];
           actions.update-props = if aop then {
             "api.acp.disable-pro-audio" = true;
             "asahi.hide-device" = true;
@@ -46,10 +54,12 @@ in {
           };
         }
         {
-          matches = lib.concatMap (n: [
-            { "api.alsa.path" = "hw:AppleJ616,${toString n}"; }
-            { "alsa.id" = "AppleJ616"; "alsa.device" = n; }
-          ]) [ 1 2 ];
+          matches = [
+            { "api.alsa.path" = "~^hw:AppleJ[0-9]+[a-z]?,[12]$"; }
+          ] ++ map (n: {
+            "alsa.id" = "~^AppleJ[0-9]+[a-z]?$";
+            "alsa.device" = n;
+          }) [ 1 2 ];
           actions.update-props."node.disabled" = true;
         }
       ];

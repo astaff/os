@@ -219,6 +219,12 @@ def snapshot():
 def diagnostics():
     graph = snapshot()
     result = graph.summary()
+    motd = Path("/run/motd.d/50-aurora-speakers.motd")
+    if motd.is_file():
+        result["issues"].append(
+            "built-in speakers held at safe floor until speaker qualification completes "
+            "(run: sudo aurora-speaker-upgrade)"
+        )
     # Report relevant deviations without printing saved device names, meeting
     # content or unrelated settings. Never invoke Hex in diagnostics.
     path = meeting.hex_dir() / "settings.json"

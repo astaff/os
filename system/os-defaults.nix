@@ -294,7 +294,7 @@ let
     "$schema" = "https://pi.dev/schemas/models.schema.json";
     providers = {
       llamacpp = {
-        name = "Local AI (Qwen4-35B-A3B · M4 Max AGX3 :8080)";
+        name = "Local AI (Qwen4-35B-A3B · Apple Silicon AGX GPU :8080)";
         api = "openai-completions";
         apiKey = "local";
         baseUrl = "http://127.0.0.1:8080/v1";
@@ -302,7 +302,7 @@ let
         models = [
           {
             id = "qwen4";
-            name = "Qwen4-35B-A3B (M4 Max AGX3 + Blood · MTP + Vision · 128K)";
+            name = "Qwen4-35B-A3B (Apple Silicon AGX + Blood · MTP + Vision · 128K)";
             reasoning = true;
             input = [ "text" "image" ];
             contextWindow = 131072;

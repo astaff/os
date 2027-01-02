@@ -1,4 +1,4 @@
-# Core NixOS system configuration for J616c (MacBook Pro 16" M4 Max).
+# Core NixOS system configuration for Apple Silicon MacBooks (M1-M4).
 { config, lib, pkgs, host, ... }:
 let
   isOem = (host.user or "") == "" || (host.user or "") == "user";
@@ -9,7 +9,7 @@ in
   # ── Nix ─────────────────────────────────────────────────────────────────
   nixpkgs.config.allowUnfree = true; # google-chrome, claude-code
 
-  # Aurora's binary cache is added by `aurora.hardware.substituter` in j616c/default.nix.
+  # Aurora's binary cache is added by `aurora.hardware.substituter` in macbook/default.nix.
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
     trusted-users = [ "root" ];
@@ -38,7 +38,11 @@ in
   console.useXkbConfig = true;
   services.xserver.xkb.layout = host.keyboard;
 
-  zramSwap.enable = true;
+  zramSwap = {
+    enable = true;
+    memoryPercent = lib.mkDefault 50;
+    memoryMax = lib.mkDefault null;
+  };
   services.power-profiles-daemon.enable = true;
 
   # System-wide zsh + oh-my-zsh + direnv defaults so OOBE-created users get them
@@ -68,7 +72,7 @@ in
       extraGroups = [ "wheel" ]
         ++ lib.optionals (!host.installMedia) ([ "video" "audio" "render" "input" "uinput" ]
           ++ lib.optional (host.sepTouchId or true) "sep-key");
-      hashedPasswordFile = lib.mkIf (!host.installMedia) "/var/lib/m4max/secrets/user-password.hash";
+      hashedPasswordFile = lib.mkIf (!host.installMedia) "/var/lib/os/secrets/user-password.hash";
     };
   };
 
@@ -76,9 +80,11 @@ in
   # Leave /etc/hostname writable on the pre-built OEM image (isOem) so os-oobe
   # can persist the user's chosen hostname via `hostnamectl hostname`; once OOBE
   # writes a real user + hostname into host.json, NixOS manages it declaratively
-  # (including when the user keeps the pre-filled default "j616c").
+  # (falling back to "macbook" only when non-OEM and hostname is unset/null).
   networking.hostName = lib.mkForce (
-    if isOem || (host.hostname or "") == "oem" then "" else (host.hostname or "")
+    if isOem || (host.installMedia or false) || (host.hostname or "") == "oem" then ""
+    else if (host.hostname or null) == null || (host.hostname or "") == "" then "macbook"
+    else host.hostname
   );
   # In OEM / imperative-hostname mode (networking.hostName == ""), point systemd-hostnamed
   # at writable /etc paths so `hostnamectl hostname` persists StaticHostname without hitting

@@ -14,7 +14,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use os_core::apfs::{
     assert_not_protected_vgid, find_macintosh_hd_vgid, list_volume_groups,
-    resolve_stub_volume_group, verify_stub_mount_version, VolumeGroup,
+    resolve_stub_volume_group, verify_host_macos_version, verify_stub_mount_version, MacOsVersion,
+    VolumeGroup,
 };
 use os_core::enroll::EnrollCredentials;
 use os_core::esp::EspMount;
@@ -22,19 +23,24 @@ use os_core::gpt::{
     read_diskutil_info, read_gpt, resolve_live_slice_by_offset, verify_free_space_after_apfs,
     DEFAULT_SECTOR_SIZE, EFI_TYPE_GUID, LINUX_FS_TYPE_GUID, MIN_INSTALL_FREE_BYTES,
 };
+use os_core::hardware::{detect_mac_hardware, lookup_board};
 use os_core::manifest::{
     required_free_bytes_for_bundle, required_partition_free_bytes_for_bundle, HostJson,
     InstallManifest, CANONICAL_MODEL_FILENAME,
 };
-use os_core::patch::{patch_stage2_boot_bin, stamp_stage1_m1n1, verify_stage2_boot_bin};
+use os_core::patch::{
+    patch_stage2_boot_bin, prepare_stage1_for_chip, stamp_stage1_m1n1,
+    verify_stage2_boot_bin_for_board,
+};
 use os_core::settings::harvest_macos_settings;
 use os_core::stub::{
     activate_1tr_handoff, create_minimal_26b131_stub, StubCreateOptions, STUB_NAME_DEFAULT,
 };
-use os_core::verify::verify_bundle_manifest_except;
+use os_core::verify::{verify_bundle_manifest_except, verify_bundle_manifest_quick};
 
 use crate::firmware::{
-    discover_firmware_source, stage_local_firmware, FirmwareSource, MACOS_SYSTEM_FIRMWARE_ROOT,
+    discover_firmware_source_for_board, discover_local_firmware,
+    stage_local_firmware_for_board_with_roots, FirmwareSource, MACOS_SYSTEM_FIRMWARE_ROOT,
 };
 use crate::stream::{stream_zstd_to_raw_device, to_raw_disk_path};
 
@@ -65,17 +71,103 @@ pub struct InstallOptions {
     pub dry_run: bool,
 }
 
-/// Read-only inspection of disk0 GPT, APFS Volume Groups, host macOS version, and firmware.
-pub fn run_inspect(disk: &str, firmware_roots: &[PathBuf]) -> Result<()> {
-    println!("=== J616c OS Installer — System Inspection (read-only) ===");
+/// Read-only inspection of disk0 GPT, APFS Volume Groups, host macOS version, bundle preflight, and firmware.
+pub fn run_inspect(
+    disk: &str,
+    firmware_roots: &[PathBuf],
+    board_override: Option<&str>,
+    bundle_dir: Option<&Path>,
+    verifying_key: Option<&str>,
+    allow_unsigned_dev: bool,
+) -> Result<()> {
+    println!("=== NixOS MacBook Installer — System Inspection (read-only) ===");
 
-    // 1. Host macOS version
-    match verify_stub_mount_version(Path::new("/")) {
+    // 0. Host Apple Silicon hardware detection (or explicit --board override for preflight tests)
+    let target_spec = if let Some(raw_board) = board_override {
+        let spec = lookup_board(raw_board)
+            .with_context(|| format!("unsupported MacBook board `{raw_board}` (not in 29-board M1–M4 catalog)"))?;
+        println!(
+            "Mac hardware (--board override): {} (board={}, device_class={}, board_id={}, chip_id={}, brcm={}, execute_window={})",
+            spec.mac_product_name,
+            spec.board,
+            spec.device_class,
+            spec.board_id_hex(),
+            spec.chip_id_hex(),
+            spec.brcm_board_type,
+            spec.uses_execute_window()
+        );
+        Some(*spec)
+    } else {
+        match detect_mac_hardware() {
+            Ok(hw) => {
+                println!(
+                    "Mac hardware: {} (board={}, device_class={}, board_id={}, chip_id={}, brcm={}, execute_window={})",
+                    hw.mac_product_name,
+                    hw.board,
+                    hw.device_class,
+                    hw.board_id_hex(),
+                    hw.chip_id_hex(),
+                    hw.spec.brcm_board_type,
+                    hw.uses_execute_window
+                );
+                Some(hw.spec)
+            }
+            Err(e) => {
+                println!("Mac hardware: WARNING — {e}");
+                None
+            }
+        }
+    };
+
+    let req_free_bytes = required_free_bytes_for_bundle(bundle_dir).max(MIN_INSTALL_FREE_BYTES);
+    let req_free_gib = req_free_bytes.div_ceil(1024 * 1024 * 1024);
+
+    // 0b. Bundle manifest + Stage 1/Stage 2 boot-chain preflight (when --bundle-dir is provided or auto-discovered)
+    if let Some(bdir) = bundle_dir {
+        let qv = verify_bundle_manifest_quick(bdir, verifying_key, allow_unsigned_dev)
+            .with_context(|| format!("bundle manifest preflight failed for {}", bdir.display()))?;
+        let sig_label = if qv.signature_verified {
+            "ML-DSA-87 signature valid"
+        } else {
+            "unsigned-dev override"
+        };
+        println!(
+            "Bundle manifest: {} ({sig_label}, {} files present, required free space >= {req_free_gib} GiB)",
+            bdir.display(),
+            qv.files_present
+        );
+
+        let m1n1_path = bdir.join("m1n1.macho");
+        let boot_path = bdir.join("boot.bin");
+        let m1n1_raw = std::fs::read(&m1n1_path)
+            .with_context(|| format!("failed reading Stage 1 {}", m1n1_path.display()))?;
+        let stamped = stamp_stage1_m1n1(&m1n1_raw, "00000000-0000-0000-0000-000000000001")
+            .context("Stage 1 m1n1.macho failed AURORA-S1-CFG01 preflight")?;
+        let s1_padded = if let Some(ref spec) = target_spec {
+            let prep = prepare_stage1_for_chip(&stamped, spec.chip_id)
+                .with_context(|| format!("Stage 1 m1n1.macho incompatible with {}", spec.chip_id_hex()))?;
+            prep.is_padded()
+        } else {
+            false
+        };
+
+        let boot_raw = std::fs::read(&boot_path)
+            .with_context(|| format!("failed reading Stage 2 {}", boot_path.display()))?;
+        let s2 = verify_stage2_boot_bin_for_board(&boot_raw, target_spec.as_ref().map(|s| s.board))
+            .context("Stage 2 boot.bin failed DTB/alignment preflight")?;
+        println!(
+            "Bundle boot chain: Stage 1 OK (execute_window_padded={s1_padded}) + Stage 2 OK ({} embedded FDTs, fdt_off=0x{:x})",
+            s2.fdt_count, s2.fdt_offset
+        );
+    }
+
+    // 1. Host macOS version (macOS >= 27.2 required)
+    match verify_host_macos_version(Path::new("/")) {
         Ok(ver) => println!(
             "Host macOS: {} ({}) [OK >= 27.2]",
             ver.product_version, ver.build_version
         ),
-        Err(e) => println!("Host macOS: WARNING — {e}"),
+        Err(e) => println!("Host macOS: UNSUPPORTED — {e} (macOS 27.2 or newer is required)"),
     }
 
     // 2. Disk block size & GPT free space
@@ -99,9 +191,9 @@ pub fn run_inspect(disk: &str, firmware_roots: &[PathBuf]) -> Result<()> {
                     e.contents
                 );
             }
-            match verify_free_space_after_apfs(&entries, sector_size, MIN_INSTALL_FREE_BYTES) {
+            match verify_free_space_after_apfs(&entries, sector_size, req_free_bytes) {
                 Ok(free) => println!(
-                    "Contiguous free space after APFS: {:.2} GiB [OK >= 40 GiB]",
+                    "Contiguous free space after APFS: {:.2} GiB [OK >= {req_free_gib} GiB]",
                     free.size_gib(sector_size)
                 ),
                 Err(e) => println!("Contiguous free space after APFS: {e}"),
@@ -112,45 +204,60 @@ pub fn run_inspect(disk: &str, firmware_roots: &[PathBuf]) -> Result<()> {
         }
     }
 
-    // 3. APFS Volume Groups
-    let groups = list_volume_groups()?;
-    let mac_hd_vgid = find_macintosh_hd_vgid(&groups);
-    println!("APFS Volume Groups ({}):", groups.len());
-    for vg in &groups {
-        let protected = assert_not_protected_vgid(vg, &[]).is_err();
-        let tag = if protected {
-            "[PROTECTED — REFUSED]"
-        } else {
-            "[STUB CANDIDATE]"
-        };
-        println!(
-            "  {} VGID={} container={} name=\"{}\"",
-            tag,
-            vg.vgid,
-            vg.container_disk,
-            vg.display_name()
-        );
-        for m in &vg.members {
-            println!(
-                "      {} ({:?}) \"{}\" UUID={}",
-                m.disk, m.role, m.name, m.volume_uuid
-            );
+    // 3. APFS Volume Groups (graceful warning on non-macOS preflight hosts without diskutil)
+    match list_volume_groups() {
+        Ok(groups) => {
+            let mac_hd_vgid = find_macintosh_hd_vgid(&groups);
+            println!("APFS Volume Groups ({}):", groups.len());
+            for vg in &groups {
+                let protected = assert_not_protected_vgid(vg, &[]).is_err();
+                let tag = if protected {
+                    "[PROTECTED — REFUSED]"
+                } else {
+                    "[STUB CANDIDATE]"
+                };
+                println!(
+                    "  {} VGID={} container={} name=\"{}\"",
+                    tag,
+                    vg.vgid,
+                    vg.container_disk,
+                    vg.display_name()
+                );
+                for m in &vg.members {
+                    println!(
+                        "      {} ({:?}) \"{}\" UUID={}",
+                        m.disk, m.role, m.name, m.volume_uuid
+                    );
+                }
+            }
+            if let Some(ref vgid) = mac_hd_vgid {
+                println!("Protected Macintosh HD VGID: {vgid}");
+            }
         }
-    }
-    if let Some(ref vgid) = mac_hd_vgid {
-        println!("Protected Macintosh HD VGID: {vgid}");
+        Err(e) => {
+            println!("APFS Volume Groups: unavailable ({e})");
+        }
     }
 
     // 4. Local firmware discovery (Priority 1: vendorfw/firmware.tar, 2: asahi/all_firmware.tar.gz, 3: native /usr/share/firmware)
-    match discover_firmware_source(firmware_roots, Path::new(MACOS_SYSTEM_FIRMWARE_ROOT)) {
+    let fw_src = match target_spec.as_ref() {
+        Some(spec) => discover_firmware_source_for_board(
+            firmware_roots,
+            Path::new(MACOS_SYSTEM_FIRMWARE_ROOT),
+            spec,
+        ),
+        None => discover_local_firmware(firmware_roots).map(FirmwareSource::Archive),
+    };
+    match fw_src {
         Some(FirmwareSource::Archive(fw)) => println!(
             "Local firmware: {} (preferred vendorfw={})",
             fw.source_path.display(),
             fw.is_vendorfw
         ),
         Some(FirmwareSource::NativeMacOs(plan)) => println!(
-            "Local firmware: {} (native extraction: {} wifi + {} bt files, {} SKU symlinks)",
+            "Local firmware: {} (native {} extraction: {} wifi + {} bt files, {} SKU symlinks)",
             plan.system_root.display(),
+            plan.board,
             plan.wifi_files.len(),
             plan.bt_files.len(),
             plan.symlinks.len()
@@ -171,10 +278,36 @@ pub fn run_inspect(disk: &str, firmware_roots: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Enforces that the host Mac (`host_root`, normally `/`) is running macOS `>= 27.2`.
+/// Backwards compatibility with older host macOS versions is intentionally not supported.
+pub fn ensure_host_macos_supported(host_root: &Path) -> Result<MacOsVersion> {
+    verify_host_macos_version(host_root)
+        .context("host Mac must have macOS 27.2 or newer installed before running the installer")
+}
+
 /// Runs the full installation or `--dry-run` validation pipeline.
 pub fn run_install(opts: &InstallOptions) -> Result<()> {
     let mode = if opts.dry_run { "DRY-RUN" } else { "INSTALL" };
-    progress!("=== J616c OS Installer ({mode}) ===");
+    progress!("=== NixOS MacBook Installer ({mode}) ===");
+
+    let host_ver = ensure_host_macos_supported(Path::new("/"))?;
+    progress!(
+        "Verified host macOS: {} ({}) [OK >= 27.2]",
+        host_ver.product_version,
+        host_ver.build_version
+    );
+
+    let hw = detect_mac_hardware()
+        .context("failed detecting supported Apple Silicon MacBook hardware via sysctl/ioreg")?;
+    progress!(
+        "Detected Mac: {} (board={}, device_class={}, board_id={}, chip_id={}, execute_window={})",
+        hw.mac_product_name,
+        hw.board,
+        hw.device_class,
+        hw.board_id_hex(),
+        hw.chip_id_hex(),
+        hw.uses_execute_window
+    );
 
     // Step 0: If --bundle-dir is provided, verify ML-DSA-87 signature + SHA-512 of small files
     // up front (<1s), deferring `os-rootfs.img.zst` to single-pass on-the-fly streaming verification.
@@ -217,6 +350,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     }
 
     let mut created_stub_vgid: Option<String> = None;
+    let mut created_preboot_mount: Option<PathBuf> = None;
     if opts.create_minimal_stub {
         let entries = read_gpt(&opts.disk)
             .with_context(|| format!("failed reading GPT on {}", opts.disk))?;
@@ -248,6 +382,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
                 stub_name: stub_target.to_string(),
                 volume_icon_icns: opts.volume_icon_icns.clone(),
                 recovery_app: opts.recovery_app.clone(),
+                identity: Some(hw.identity_query()),
                 ..StubCreateOptions::default()
             };
             let created = create_minimal_26b131_stub(&stub_opts, |msg| {
@@ -258,6 +393,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
                 created.name, created.vgid, created.container_disk
             );
             created_stub_vgid = Some(created.vgid);
+            created_preboot_mount = Some(created.preboot_mount);
         }
     }
 
@@ -370,7 +506,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     let stage2_raw = std::fs::read(stage2_path)
         .with_context(|| format!("failed reading Stage 2 {}", stage2_path.display()))?;
     let stage2_patched = patch_stage2_boot_bin(&stage2_raw, &linux_partuuid)?;
-    let stage2_insp = verify_stage2_boot_bin(&stage2_patched)?;
+    let stage2_insp = verify_stage2_boot_bin_for_board(&stage2_patched, Some(&hw.board))?;
 
     let stage1_path = opts
         .stage1_macho
@@ -379,10 +515,14 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     let stage1_raw = std::fs::read(stage1_path)
         .with_context(|| format!("failed reading Stage 1 {}", stage1_path.display()))?;
     let stage1_stamped = stamp_stage1_m1n1(&stage1_raw, &esp_partuuid)?;
+    let stage1_prepared = prepare_stage1_for_chip(&stage1_stamped, hw.chip_id)?;
 
     progress!(
-        "[4/7] Verified & patched Stage 1 m1n1.macho + Stage 2 boot.bin (FDT@0x{:x}, 0-pad Image.gz@0x{:x})",
-        stage2_insp.fdt_offset, stage2_insp.image_gz_offset
+        "[4/7] Verified & patched Stage 1 m1n1.macho (execute_window_padded={}) + Stage 2 boot.bin (FDT@0x{:x}, {} DTBs, 0-pad Image.gz@0x{:x})",
+        stage1_prepared.is_padded(),
+        stage2_insp.fdt_offset,
+        stage2_insp.fdt_count,
+        stage2_insp.image_gz_offset
     );
 
     // Step 5: Stream rootfs image to `/dev/rdisk0sN` in 4 MiB aligned chunks (zero e2fsprogs)
@@ -447,14 +587,16 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     };
 
     if opts.dry_run {
-        let fw_desc = match discover_firmware_source(
+        let fw_desc = match discover_firmware_source_for_board(
             &opts.firmware_search_roots,
             Path::new(MACOS_SYSTEM_FIRMWARE_ROOT),
+            &hw.spec,
         ) {
             Some(FirmwareSource::Archive(c)) => c.source_path.display().to_string(),
             Some(FirmwareSource::NativeMacOs(p)) => format!(
-                "{} (native: {} wifi + {} bt -> firmware.tar)",
+                "{} (native {}: {} wifi + {} bt -> firmware.tar)",
                 p.system_root.display(),
+                p.board,
                 p.wifi_files.len(),
                 p.bt_files.len()
             ),
@@ -480,8 +622,23 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     std::fs::create_dir_all(&esp_boot_dir)?;
     std::fs::write(esp_boot_dir.join("boot.bin"), &stage2_patched)?;
 
-    // Stage locally extracted Apple firmware + install-meta.json -> <ESP>/os-firstboot/
-    let staged_fw = stage_local_firmware(&opts.firmware_search_roots, esp_root, false)?;
+    // Stage locally extracted Apple firmware + install-meta.json -> <ESP>/os-firstboot/,
+    // including the newly created stub's Preboot / Restore Firmware tree so clean factory Macs
+    // always find `<Board>_Multitouch.im4p` (M2–M4 trackpad) and Touch Bar firmware (`j293`/`j493`).
+    let mut extra_fw_roots = vec![
+        stub_mount.join("Restore"),
+        stub_data_mount.join("Restore"),
+    ];
+    if let Some(ref pb) = created_preboot_mount {
+        extra_fw_roots.push(pb.clone());
+    }
+    let staged_fw = stage_local_firmware_for_board_with_roots(
+        &opts.firmware_search_roots,
+        &extra_fw_roots,
+        esp_root,
+        &hw.spec,
+        false,
+    )?;
     // Also collect this Mac's verified speaker protection tuning from Apple's pinned IPSW
     // into <ESP>/os-firstboot/firmware/apple/audio-tuning/ so NixOS boot 1 works offline
     // with zero 60-second speaker-provisioning wait. Non-fatal if offline.
@@ -497,7 +654,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     }
     let harvested = harvest_macos_settings();
     let host_json = HostJson {
-        machine_model: "j616c".to_string(),
+        machine_model: hw.board.clone(),
         macos_version: stub_ver.product_version.clone(),
         macos_build: stub_ver.build_version.clone(),
         esp_partuuid: esp_partuuid.clone(),
@@ -508,6 +665,11 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
         locale: Some(harvested.locale),
         language: Some(harvested.language),
         keyboard: Some(harvested.keyboard),
+        board_id: Some(hw.board_id_hex()),
+        chip_id: Some(hw.chip_id_hex()),
+        device_class: Some(hw.device_class.clone()),
+        mac_product_name: Some(hw.mac_product_name.clone()),
+        default_scale: Some(hw.default_scale),
     };
     host_json.save(&esp_root.join("os-firstboot").join(HostJson::FILENAME))?;
 
@@ -524,10 +686,10 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
         esp_root.display()
     );
 
-    // Step 7: Write stamped Stage 1 m1n1.macho, manifest, and Finish OS Install.app
-    // onto `<Stub>` (System, sibling of Finish OS Install.app so .app signature stays sealed),
-    // writable `<Stub> - Data/`, and `<ESP>/os-recovery/`.
-    std::fs::write(&stage1_dest, &stage1_stamped)?;
+    // Step 7: Write stamped (and execute-window-padded on M4) Stage 1 m1n1.macho, manifest,
+    // and Finish OS Install.app onto `<Stub>` (System, sibling of Finish OS Install.app so .app
+    // signature stays sealed), writable `<Stub> - Data/`, and `<ESP>/os-recovery/`.
+    stage1_prepared.write_to(&stage1_dest)?;
     manifest.save(&stub_data_mount.join(InstallManifest::FILENAME))?;
 
     // Ensure <System> is writable, stage sibling m1n1.macho + manifest + Finish OS Install.app,
@@ -535,7 +697,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<()> {
     let _ = Command::new("/sbin/mount")
         .args(["-u", "-w", &stub_mount.to_string_lossy()])
         .status();
-    let _ = std::fs::write(stub_mount.join("m1n1.macho"), &stage1_stamped);
+    let _ = stage1_prepared.write_to(&stub_mount.join("m1n1.macho"));
     let _ = manifest.save(&stub_mount.join(InstallManifest::FILENAME));
 
     let esp_recovery_dir = esp_root.join("os-recovery");
@@ -756,4 +918,71 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_inspect_succeeds_for_m1_and_m4_boards_without_diskutil_and_rejects_bad_inputs() {
+        for board in ["j293", "j314s", "j316c", "j616c"] {
+            run_inspect("disk0", &[], Some(board), None, None, false)
+                .unwrap_or_else(|e| panic!("run_inspect --board {board} failed: {e}"));
+        }
+
+        // Unsupported board fails closed
+        assert!(run_inspect("disk0", &[], Some("macmini99"), None, None, false).is_err());
+
+        // Missing or unsigned bundle_dir fails closed
+        let missing_bundle = std::env::temp_dir().join("os-install-nonexistent-bundle-test");
+        assert!(
+            run_inspect("disk0", &[], Some("j293"), Some(&missing_bundle), None, false).is_err()
+        );
+    }
+
+    #[test]
+    fn ensure_host_macos_supported_enforces_27_2_without_backwards_compat() {
+        let tmp =
+            std::env::temp_dir().join(format!("os-install-host-macos27-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cs_dir = tmp.join("System/Library/CoreServices");
+        std::fs::create_dir_all(&cs_dir).unwrap();
+
+        for valid_ver in ["27.2", "27.2.1", "27.3"] {
+            std::fs::write(
+                cs_dir.join("SystemVersion.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>26B131</string>
+  <key>ProductVersion</key><string>{valid_ver}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let v = ensure_host_macos_supported(&tmp).unwrap();
+            assert!(v.is_at_least(27, 2));
+        }
+
+        for old_ver in ["27.1.9", "26.7.1", "26.5", "15.6", "14.0"] {
+            std::fs::write(
+                cs_dir.join("SystemVersion.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>OLD</string>
+  <key>ProductVersion</key><string>{old_ver}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            assert!(
+                ensure_host_macos_supported(&tmp).is_err(),
+                "host macOS {old_ver} must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

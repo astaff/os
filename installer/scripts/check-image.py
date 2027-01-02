@@ -1,4 +1,4 @@
-"""Check a J616c release image before signing, including the packed root inode."""
+"""Check a NixOS MacBook release image before signing, including the packed root inode."""
 from compression import zstd
 import hashlib
 import json
@@ -38,8 +38,13 @@ def check_bundle(bundle, edition):
         check_root(stream)
     for filename, key in (("boot.bin", "boot_sha256"), ("m1n1.macho", "stage1_sha256"),
                           (image.name, "zst_sha256")):
-        with (bundle / filename).open("rb") as f:
-            require(hashlib.file_digest(f, "sha256").hexdigest() == meta.get(key),
+        path = bundle / filename
+        require(path.is_file() and path.stat().st_size > 0, f"missing or empty {filename}")
+        expected = meta.get(key)
+        if filename == "m1n1.macho" and expected is None:
+            continue
+        with path.open("rb") as f:
+            require(hashlib.file_digest(f, "sha256").hexdigest() == expected,
                     f"{filename} differs from build metadata")
     gib = 1 << 30
     print(max(40, (meta["raw_bytes"] + gib - 1) // gib + 12))

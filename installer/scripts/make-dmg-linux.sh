@@ -2,24 +2,17 @@
 set -euo pipefail
 umask 022
 
-# Packages a J616c macOS `.dmg` installer natively on NixOS / Linux by combining:
-#   1. A macOS-built, pre-signed `Install OS.app` template archive
-#      (`Install-OS-app-template.zip`, created once on macOS via
-#      `make-dmg.sh --export-app-template`).
+# Packages a NixOS MacBook (M1–M4) `.dmg` installer natively on NixOS / Linux by combining:
+#   1. A freshly cross-compiled & ad-hoc signed universal `Install OS.app`
+#      (built automatically via `build-macos-app-linux.sh`, or unpacked from
+#      `--app-template <Install-OS-app-universal.zip>`).
 #   2. A freshly built Linux OS bundle (`m1n1.macho`, `boot.bin`, `os-rootfs.img.zst`,
 #      `os-rootfs.json`) signed natively on Linux with CNSA 2.0 SHA-512 + ML-DSA-87.
 #
-# Because `.bundle/` sits outside `Install OS.app` on the DMG root, future NixOS
-# releases (v5, v6, ...) can be packaged into ready-to-mount macOS `.dmg` installers
-# completely from NixOS without booting macOS (unless the Rust macOS UI itself changes).
-#
-# NixOS dependencies (run inside nix shell if not installed):
-#   nix shell nixpkgs#hfsprogs nixpkgs#unzip nixpkgs#cargo nixpkgs#rustc
-#
 # Usage:
 #   ./installer/scripts/make-dmg-linux.sh \
-#     --bundle-dir /path/to/os-bundle-v5-standard \
-#     --app-template /path/to/Install-OS-app-template.zip \
+#     --bundle-dir /path/to/os-bundle-v5-full \
+#     [--app-template /path/to/Install-OS-app-universal.zip] \
 #     --signing-key ~/.config/os-release/release-mldsa87.key \
 #     [--full | --standard] [--out-dir ./dist]
 
@@ -52,8 +45,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$BUNDLE_DIR" || -z "$APP_TEMPLATE" || -z "$SIGNING_KEY" ]]; then
-    echo "Usage: $0 --bundle-dir <dir> --app-template <Install-OS-app-template.zip> --signing-key <release-mldsa87.key> [--standard|--full] [--out-dir <dir>]" >&2
+if [[ -z "$BUNDLE_DIR" || -z "$SIGNING_KEY" ]]; then
+    echo "Usage: $0 --bundle-dir <dir> [--app-template <Install-OS-app-universal.zip>] --signing-key <release-mldsa87.key> [--standard|--full] [--out-dir <dir>]" >&2
     exit 2
 fi
 
@@ -62,10 +55,17 @@ if [[ "$(uname -s)" != "Linux" ]]; then
     exit 1
 fi
 
-command -v mkfs.hfsplus >/dev/null 2>&1 || { echo "error: mkfs.hfsplus not found (use: nix shell nixpkgs#hfsprogs)" >&2; exit 1; }
+FLAKE_DIR="$(cd "$ROOT_DIR/../system" && pwd)"
+if ! command -v mkfs.hfsplus >/dev/null 2>&1; then
+    HFSPROGS_DIR="$(nix build --no-link --print-out-paths --impure --expr 'let fl = builtins.getFlake "path:'"$FLAKE_DIR"'"; pkgs = import fl.inputs.nixpkgs { system = "aarch64-linux"; }; in pkgs.hfsprogs')"
+    export PATH="$HFSPROGS_DIR/bin:$PATH"
+fi
+command -v mkfs.hfsplus >/dev/null 2>&1 || { echo "error: mkfs.hfsplus not found" >&2; exit 1; }
 FSCK_HFSPLUS=$(type -P fsck.hfsplus) || { echo "error: fsck.hfsplus not found" >&2; exit 1; }
 command -v sha512sum >/dev/null 2>&1 || { echo "error: sha512sum not found" >&2; exit 1; }
-command -v unzip >/dev/null 2>&1 || { echo "error: unzip not found (use: nix shell nixpkgs#unzip)" >&2; exit 1; }
+if [[ -n "$APP_TEMPLATE" ]]; then
+    command -v unzip >/dev/null 2>&1 || { echo "error: unzip not found (use: nix shell nixpkgs#unzip)" >&2; exit 1; }
+fi
 
 if [[ -z "$OS_INSTALL_BIN" ]]; then
     echo "=== Building native Linux os-install (for ML-DSA-87 signing & verification) ==="
@@ -75,8 +75,17 @@ fi
 
 mkdir -p "$OUT_DIR"
 PRIV=()
-if (( EUID != 0 )); then PRIV=(sudo); fi
-DMG_NAME="J616c-OS-${EDITION}.dmg"
+USE_KVM_HFSPLUS=0
+if (( EUID != 0 )); then
+    if sudo -n true 2>/dev/null; then
+        PRIV=(sudo)
+    elif [[ -r /dev/kvm && -w /dev/kvm ]]; then
+        USE_KVM_HFSPLUS=1
+    else
+        PRIV=(sudo)
+    fi
+fi
+DMG_NAME="NixOS-MacBook-${EDITION}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 [[ ! -e "$DMG_PATH" && ! -L "$DMG_PATH" ]] || { echo "refusing to replace $DMG_PATH" >&2; exit 1; }
 WORK_DIR="$(mktemp -d)"
@@ -101,13 +110,22 @@ trap cleanup EXIT
 
 mkdir -p "$STAGE_DIR" "$BUNDLE_STAGE" "$MNT_DIR"
 
-echo "=== Unpacking pre-signed Install OS.app template ==="
-unzip -q "$APP_TEMPLATE" -d "$STAGE_DIR"
+if [[ -n "$APP_TEMPLATE" ]]; then
+    echo "=== Unpacking pre-signed Install OS.app template ==="
+    unzip -q "$APP_TEMPLATE" -d "$STAGE_DIR"
+else
+    echo "=== Cross-building fresh universal M1–M4 Install OS.app from current Rust workspace ==="
+    "$ROOT_DIR/scripts/build-macos-app-linux.sh" --out-dir "$STAGE_DIR"
+fi
 if [[ ! -d "$STAGE_DIR/Install OS.app" ]]; then
-    echo "error: template archive did not contain top-level 'Install OS.app'" >&2
+    echo "error: stage directory did not contain top-level 'Install OS.app'" >&2
     exit 1
 fi
 rm -rf "$STAGE_DIR/__MACOSX"
+if grep -q 'org\.j616c\.os-installer' "$STAGE_DIR/Install OS.app/Contents/Info.plist"; then
+    echo "error: refusing stale J616c-only Install OS.app template (org.j616c.os-installer); omit --app-template to cross-build current multi-device installer" >&2
+    exit 1
+fi
 for binary in MacOS/os-gui MacOS/os-install "Resources/Finish OS Install.app/Contents/MacOS/os-recovery"; do
     [[ -x "$STAGE_DIR/Install OS.app/Contents/$binary" ]] || { echo "Missing executable $binary" >&2; exit 1; }
 done
@@ -127,8 +145,11 @@ python3 -I -B "$ROOT_DIR/../system/build-boot-bin.py" --installer --verify "$BUN
 "$OS_INSTALL_BIN" --verify-manifest "$BUNDLE_STAGE"
 
 cat > "$STAGE_DIR/README.txt" <<EOF
-J616c NixOS Installer ($EDITION edition) — Apple M4 Max (macOS 27.2.1 stub)
-===========================================================================
+NixOS MacBook Installer ($EDITION edition) — Apple Silicon M1–M4 (Requires macOS 27.2+)
+======================================================================================
+
+0. Host macOS Requirement:
+   macOS 27.2 or newer must be installed on Macintosh HD before running this installer.
 
 1. Clearing macOS Gatekeeper (ad-hoc signed build):
    Run once in Terminal:
@@ -156,22 +177,31 @@ IMG_MIB=$(( (PAYLOAD_BYTES + PAYLOAD_BYTES / 50 + 67108864 + 1048575) / 1048576 
 echo "=== Creating HFS+ macOS disk image ($IMG_MIB MiB) -> $DMG_PATH ==="
 PARTIAL="$(mktemp "$OUT_DIR/.$DMG_NAME.XXXXXX")"
 truncate -s "${IMG_MIB}M" "$PARTIAL"
-mkfs.hfsplus -v "NixOS on MacBook Pro M4" "$PARTIAL" >/dev/null
+mkfs.hfsplus -v "NixOS on MacBook" "$PARTIAL" >/dev/null
 
-# mount owns the writable loop device and detaches it on umount.
-"${PRIV[@]}" mount -t hfsplus -o loop,rw,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
-"${PRIV[@]}" cp -R --preserve=mode,timestamps "$STAGE_DIR/." "$MNT_DIR/"
-"${PRIV[@]}" umount "$MNT_DIR"
-# Linux fsck.hfsplus needs block-device ioctls. Keep the same read-only
-# mapping for the unmounted check and the subsequent mounted readback.
-CHECK_DEV=$("${PRIV[@]}" losetup --find --show --read-only "$PARTIAL")
-"${PRIV[@]}" "$FSCK_HFSPLUS" -n "$CHECK_DEV"
-"${PRIV[@]}" mount -t hfsplus -o ro,nosuid,nodev,noexec "$CHECK_DEV" "$MNT_DIR"
-"$OS_INSTALL_BIN" --verify-manifest "$MNT_DIR/.bundle"
-diff -qr "$STAGE_DIR/Install OS.app" "$MNT_DIR/Install OS.app"
-"${PRIV[@]}" umount "$MNT_DIR"
-"${PRIV[@]}" losetup -d "$CHECK_DEV"
-CHECK_DEV=""
+if [[ "$USE_KVM_HFSPLUS" == "1" ]]; then
+    echo "=== Populating & fsck-verifying HFS+ image via unprivileged KVM Linux hfsplus.ko ==="
+    "$ROOT_DIR/scripts/kvm-hfsplus.sh" populate \
+        --dmg "$PARTIAL" \
+        --stage-dir "$STAGE_DIR" \
+        --os-install-bin "$OS_INSTALL_BIN"
+else
+    # mount owns the writable loop device and detaches it on umount.
+    "${PRIV[@]}" mount -t hfsplus -o loop,rw,nosuid,nodev,noexec "$PARTIAL" "$MNT_DIR"
+    "${PRIV[@]}" cp -R --preserve=mode,timestamps "$STAGE_DIR/." "$MNT_DIR/"
+    "${PRIV[@]}" umount "$MNT_DIR"
+    # Linux fsck.hfsplus needs block-device ioctls. Keep the same read-only
+    # mapping for the unmounted check and the subsequent mounted readback.
+    CHECK_DEV=$("${PRIV[@]}" losetup --find --show --read-only "$PARTIAL")
+    "${PRIV[@]}" "$FSCK_HFSPLUS" -n "$CHECK_DEV"
+    "${PRIV[@]}" mount -t hfsplus -o ro,nosuid,nodev,noexec "$CHECK_DEV" "$MNT_DIR"
+    "$OS_INSTALL_BIN" --verify-manifest "$MNT_DIR/.bundle"
+    diff -qr "$STAGE_DIR/Install OS.app" "$MNT_DIR/Install OS.app"
+    "${PRIV[@]}" umount "$MNT_DIR"
+    "${PRIV[@]}" losetup -d "$CHECK_DEV"
+    CHECK_DEV=""
+fi
+chmod 0644 "$PARTIAL"
 mv -T --no-clobber "$PARTIAL" "$DMG_PATH"
 [[ ! -e "$PARTIAL" ]] || { echo "output already exists: $DMG_PATH" >&2; exit 1; }
 PARTIAL=""

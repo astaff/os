@@ -8,17 +8,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Parser;
 
+use os_core::hardware::{detect_mac_hardware, lookup_board};
 use os_core::verify::{
     generate_keypair, sign_manifest_bytes, verify_bundle_manifest, SHA512SUMS_PUB_FILENAME,
     SHA512SUMS_SIG_FILENAME,
 };
 
 use crate::firmware::{
-    build_native_firmware_tar, discover_native_j616c_firmware, MACOS_SYSTEM_FIRMWARE_ROOT,
+    build_native_firmware_tar, discover_native_firmware_for_board, MACOS_SYSTEM_FIRMWARE_ROOT,
 };
 use crate::install::{run_inspect, run_install, InstallOptions};
 
-/// 100% Rust miniature macOS installer for J616c (M4 Max, macOS 27.2+ stub).
+/// 100% Rust miniature macOS installer for M1–M4 MacBooks (macOS 27.2+ stub).
 #[derive(Debug, Parser)]
 #[command(name = "os-install", version, about)]
 struct Cli {
@@ -58,9 +59,13 @@ struct Cli {
     #[arg(long)]
     allow_unsigned_dev: bool,
 
-    /// Extract J616c Wi-Fi, Bluetooth, trackpad, and camera ISP/ANE firmware natively from macOS into `<OUT.tar>` and exit.
+    /// Extract board-matched Wi-Fi, Bluetooth, trackpad, Touch Bar, and camera ISP/ANE firmware natively from macOS into `<OUT.tar>` and exit.
     #[arg(long)]
     extract_firmware: Option<PathBuf>,
+
+    /// Optional board override (e.g. `j313`, `j413`, `j616c`) for `--extract-firmware` (defaults to detected Mac).
+    #[arg(long)]
+    board: Option<String>,
 
     /// Collect this Mac's verified `apple/audio-tuning/` speaker protection bundle from Apple's pinned IPSW into `<OUT_DIR>` and exit.
     #[arg(long)]
@@ -232,12 +237,26 @@ fn main() -> Result<()> {
     }
 
     if let Some(ref out_tar) = cli.extract_firmware {
-        let plan = discover_native_j616c_firmware(Path::new(MACOS_SYSTEM_FIRMWARE_ROOT))
-            .context("no J616c firmware found in /usr/share/firmware")?;
+        let spec = if let Some(ref board_name) = cli.board {
+            *lookup_board(board_name)
+                .with_context(|| format!("unsupported board `{board_name}`"))?
+        } else {
+            detect_mac_hardware()
+                .context("failed detecting Mac hardware for --extract-firmware (pass --board <board> to override)")?
+                .spec
+        };
+        let plan = discover_native_firmware_for_board(Path::new(MACOS_SYSTEM_FIRMWARE_ROOT), &spec)
+            .with_context(|| {
+                format!(
+                    "no firmware found for {} ({}) in {}",
+                    spec.board, spec.brcm_board_type, MACOS_SYSTEM_FIRMWARE_ROOT
+                )
+            })?;
         let count = build_native_firmware_tar(&plan, out_tar)?;
         println!(
-            "Extracted {} entries ({} wifi + {} bt + {} symlinks) -> {}",
+            "Extracted {} entries for {} ({} wifi + {} bt + {} symlinks) -> {}",
             count,
+            plan.board,
             plan.wifi_files.len(),
             plan.bt_files.len(),
             plan.symlinks.len(),
@@ -252,12 +271,7 @@ fn main() -> Result<()> {
         fw_roots.push(PathBuf::from("/Volumes/EFI"));
     }
 
-    if cli.inspect {
-        return run_inspect(&cli.disk, &fw_roots);
-    }
-
-    // Auto-discover sibling `.bundle` next to `Install OS.app` (or legacy `Contents/Resources/bundle`)
-    // when `--bundle-dir` is omitted.
+    // Auto-discover sibling `.bundle` next to `Install OS.app` when `--bundle-dir` is omitted.
     let bundle_dir = cli.bundle_dir.or_else(|| {
         let exe = std::env::current_exe().ok()?;
         let dmg_hidden = exe
@@ -269,12 +283,19 @@ fn main() -> Result<()> {
         if dmg_hidden.is_dir() {
             return Some(dmg_hidden);
         }
-        let legacy = exe.parent()?.parent()?.join("Resources/bundle");
-        if legacy.is_dir() {
-            return Some(legacy);
-        }
         None
     });
+
+    if cli.inspect {
+        return run_inspect(
+            &cli.disk,
+            &fw_roots,
+            cli.board.as_deref(),
+            bundle_dir.as_deref(),
+            verifying_key.as_deref(),
+            cli.allow_unsigned_dev,
+        );
+    }
 
     // Auto-fill bundle paths when bundle_dir is available
     let bundle = bundle_dir.as_deref();

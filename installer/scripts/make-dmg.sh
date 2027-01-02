@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds `Install OS.app` and packages it into a signed macOS `.dmg`
-# (`J616c-OS-standard.dmg` by default, or `J616c-OS-full.dmg` with `--full`).
+# (`NixOS-MacBook-standard.dmg` by default, or `NixOS-MacBook-full.dmg` with `--full`).
 #
 # Runs natively on macOS (`hdiutil` + `codesign`).
 # Bundle integrity uses CNSA 2.0 pure cryptography: SHA-512 (`SHA512SUMS`)
@@ -61,7 +61,7 @@ cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --workspace
 STAGE_DIR="$OUT_DIR/dmg-stage-$EDITION"
 APP_BUNDLE="$STAGE_DIR/Install OS.app"
 BUNDLE_STAGE="$STAGE_DIR/.bundle"
-DMG_NAME="J616c-OS-${EDITION}.dmg"
+DMG_NAME="NixOS-MacBook-${EDITION}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 
 rm -rf "$STAGE_DIR" "$DMG_PATH"
@@ -141,7 +141,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>nixos</string>
     <key>CFBundleIdentifier</key>
-    <string>org.j616c.os-installer</string>
+    <string>org.nixos.apple-silicon.os-installer</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -155,7 +155,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key>
     <string>4</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>27.2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -169,8 +169,11 @@ fi
 
 # Early-adopter README.txt in the DMG root next to Install OS.app
 cat > "$STAGE_DIR/README.txt" <<EOF
-J616c NixOS Installer ($EDITION edition) — Apple M4 Max (macOS 27.2.1 stub)
-===========================================================================
+NixOS MacBook Installer ($EDITION edition) — Apple Silicon M1–M4 (Requires macOS 27.2+)
+======================================================================================
+
+0. Host macOS Requirement:
+   macOS 27.2 or newer must be installed on Macintosh HD before running this installer.
 
 1. Clearing macOS Gatekeeper (ad-hoc signed build):
    Run once in Terminal:
@@ -210,7 +213,7 @@ DMG_FORMAT="UDRO"
 
 echo "=== Packaging $DMG_PATH (format: $DMG_FORMAT) ==="
 hdiutil create \
-    -volname "NixOS on MacBook Pro M4" \
+    -volname "NixOS on MacBook" \
     -srcfolder "$STAGE_DIR" \
     -ov \
     -format "$DMG_FORMAT" \

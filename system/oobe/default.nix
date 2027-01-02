@@ -12,7 +12,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   meta = with lib; {
-    description = "Minimal Tokyo Night Storm First-Boot OOBE TUI for J616c NixOS";
+    description = "Minimal Tokyo Night Storm First-Boot OOBE TUI for Apple Silicon NixOS";
     platforms = platforms.linux;
     mainProgram = "os-oobe";
   };

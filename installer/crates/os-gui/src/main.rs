@@ -7,11 +7,11 @@ use clap::Parser;
 
 use crate::app::{inspect_environment, run_native_window};
 
-/// 100% Rust native macOS `Install OS.app` GUI for J616c (M4 Max).
+/// 100% Rust native macOS `Install OS.app` GUI for Apple Silicon MacBooks (M1–M4).
 #[derive(Debug, Parser)]
 #[command(name = "os-gui", version, about)]
 struct Cli {
-    /// Override bundle directory (defaults to `Install OS.app/Contents/Resources/bundle`).
+    /// Override bundle directory (defaults to sibling `.bundle` on the mounted DMG).
     #[arg(long)]
     bundle_dir: Option<PathBuf>,
 

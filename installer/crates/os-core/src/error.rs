@@ -25,7 +25,7 @@ pub enum CoreError {
     #[error("APFS error: {0}")]
     Apfs(String),
 
-    #[error("unsupported stub macOS version `{found}` (build `{build}`): daily27 requires macOS >= {min_major}.{min_minor}")]
+    #[error("unsupported macOS version `{found}` (build `{build}`): macOS >= {min_major}.{min_minor} is required")]
     UnsupportedMacOsVersion {
         found: String,
         build: String,

@@ -102,14 +102,13 @@ in
   # carry USB-PD controllers (tps6598x is refused) and panel brightness is DCP's.
   hardware.i2c.enable = lib.mkForce false;
 
-  # T6041 deep sleep (s2idle [deep] via t6041-sleep + Aura S2R mailbox);
+  # Let the kernel select [deep] on apple,sleep-tested boards and [s2idle] elsewhere;
   # hibernation stays disabled (coprocessor firmware state is not restored from an image).
   systemd.sleep.settings.Sleep = {
     AllowSuspend = "yes";
     AllowHibernation = "no";
     AllowHybridSleep = "no";
     AllowSuspendThenHibernate = "no";
-    MemorySleepMode = "deep";
   };
 
   # Fix GNOME/gnome-keyring#206: OpenSession race crashing gnome-keyring-daemon

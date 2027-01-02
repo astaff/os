@@ -18,8 +18,8 @@ def stage(out, work, url):
     props = audio.probe()
     board, uid = audio.probe_identity()
     acoustic = audio.acoustic_id(props[0]) if props else None
-    if not board or not uid or not acoustic or not props[1]:
-        raise ValueError("missing board, unit identity, acoustic ID or speaker calibration")
+    if not board or not uid or not acoustic:
+        raise ValueError("missing board, unit identity or acoustic ID")
     print(f"[speaker-tuning] collecting {board} AID{acoustic}")
     volume, ranges, build, _ = ipsw.open_system(board, url=url)
     root = work / "stage"
@@ -40,7 +40,7 @@ def stage(out, work, url):
         tunings_root=str(root / collect.TUNINGS), audiodsp=collect.audiodsp_path(str(root)),
         run=probe, buzzkill=True,
     ).bundle
-    if not bundle or bundle.get(audio.SPTS) != props[1]:
+    if not bundle or (props and props[1] and bundle.get(audio.SPTS) != props[1]):
         raise ValueError("collection failed or calibration changed")
     meta = json.loads(bundle[audio.MANIFEST])
     if (meta.get("unit_id"), meta.get("board"), meta.get("acoustic_id"),

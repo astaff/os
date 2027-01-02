@@ -55,7 +55,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
     <key>CFBundleIconFile</key>
     <string>nixos</string>
     <key>CFBundleIdentifier</key>
-    <string>org.j616c.os-recovery</string>
+    <string>org.nixos.apple-silicon.os-recovery</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -69,7 +69,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>27.2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

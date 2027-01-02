@@ -1,4 +1,4 @@
-"""Touch ID desktop onboarding, finger manager, and guided D-Bus enrollment for J616c."""
+"""Touch ID desktop onboarding, finger manager, and guided D-Bus enrollment for Apple Silicon MacBooks."""
 from __future__ import annotations
 
 import argparse

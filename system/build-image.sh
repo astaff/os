@@ -4,9 +4,9 @@
 # Builds a clean, generic, open-source-ready ext4 image directly from a NixOS
 # system toplevel (no Alpine dump, no root privileges, no loop mounts):
 #   - /nix/store (full closure + optional offline devShell & sources)
-#   - /nix/var/nix/profiles/system + m4max-registration DB
+#   - /nix/var/nix/profiles/system + os-registration DB
 #   - /sbin/init -> /nix/var/nix/profiles/system/init
-#   - /var/lib/m4max/commit
+#   - /var/lib/os/commit
 #   - /var/lib/os/firmware (populated on target Mac by the macOS installer)
 #   - /etc/nixos (clean scrubbed flake copy for local self-improvement)
 #
@@ -122,7 +122,7 @@ if [[ -n "$BOOT_BIN_PATH" ]]; then
 fi
 
 python3 - "$SYSTEM" "$STAGE1_PATH" <<'VERIFY_PY'
-import gzip, os, sys
+import gzip, os, re, sys
 from pathlib import Path
 
 system_dir = Path(sys.argv[1])
@@ -131,7 +131,9 @@ stage1_path = Path(sys.argv[2]) if sys.argv[2] else None
 # 1. Stage 1 m1n1.macho assertions (when supplied)
 if stage1_path:
     s1 = stage1_path.read_bytes()
-    assert b"chosen.aurora,stage1-flavour=dev" in s1, "stage1 missing chosen.aurora,stage1-flavour=dev!"
+    assert b"chosen.aurora,stage1-flavour=" in s1 or b"AURORA-S1-CFG01\x00" in s1, (
+        "stage1 missing chosen.aurora,stage1-flavour or AURORA-S1-CFG01!"
+    )
     assert b"STACKBOT" in s1, "stage1 missing STACKBOT sentinel!"
 
 # 2. Toplevel kernel & initrd assertions
@@ -150,7 +152,14 @@ elif ibytes[:2] == b"\x1f\x8b":
 else:
     raise AssertionError("toplevel initrd is neither zstd nor gzip compressed!")
 assert b"nvme-apple.ko" in icpio or b"nvme_apple.ko" in icpio, "toplevel initrd missing nvme-apple.ko!"
-assert b"apple,t6041-dcp" in icpio or b"apple,t6041-dcp" in kraw, "missing T6041 DCP support in kernel/initrd!"
+assert (
+    b"appledrm.ko" in icpio
+    or b"apple-drm.ko" in icpio
+    or b"apple,dcp" in icpio
+    or b"apple,dcp" in kraw
+    or re.search(rb"apple,t[0-9]+-dcp", icpio)
+    or re.search(rb"apple,t[0-9]+-dcp", kraw)
+), "missing Apple DCP support in kernel/initrd!"
 
 # 3. Firmware hygiene assertions (no proprietary Apple blobs in NixOS firmware tree; firmware_class.path intact)
 fw_conf = system_dir / "etc/modprobe.d/firmware.conf"
@@ -161,7 +170,11 @@ if fw_dir.exists():
     for root, dirs, files in os.walk(fw_dir):
         assert "audio-tuning" not in dirs, f"Per-unit speaker tuning in store firmware: {root}"
         for fn in files:
-            assert not fn.startswith(("brcmfmac4388", "brcmbt4388", "isp_2224", "mesacal-", "msrk-")), f"Proprietary Apple blob in store firmware: {fn}"
+            assert not fn.startswith((
+                "brcmfmac4378", "brcmfmac4387", "brcmfmac4388",
+                "brcmbt4378", "brcmbt4387", "brcmbt4388",
+                "tpmtfw-", "dfrmtfw-", "ispane-", "isp_", "mesacal-", "msrk-",
+            )), f"Proprietary Apple blob in store firmware: {fn}"
 
 # 4. OEM scrubbing & AI stack assertions (never ship personal host.json users/hostname/localtime)
 assert not (system_dir / "etc/hostname").exists(), (
@@ -199,6 +212,10 @@ for agx_so in (llama_pkg / "lib").glob("libggml-agx.so*"):
         so_bytes = agx_so.read_bytes()
         assert b"/home/" not in so_bytes, f"{agx_so} leaks build-host /home/ path!"
         assert b"aurora_icd.aarch64.json" in so_bytes, f"{agx_so} missing mesa-aurora ICD path!"
+vk_sos = [p for p in (llama_pkg / "lib").glob("libggml-vulkan.so*") if p.is_file() and not p.is_symlink()]
+assert vk_sos, f"missing Honeykrisp M1-M3 fallback libggml-vulkan.so in {llama_pkg / 'lib'}!"
+for vk_so in vk_sos:
+    assert b"/home/" not in vk_so.read_bytes(), f"{vk_so} leaks build-host /home/ path!"
 print("[build-image] verification gates PASSED")
 VERIFY_PY
 
@@ -226,13 +243,13 @@ trap cleanup_stage EXIT
 # Standard NixOS + `os` directory layout
 mkdir -p \
   "$ST/bin" "$ST/sbin" "$ST/etc/nixos" "$ST/dev" "$ST/proc" "$ST/sys" "$ST/run" "$ST/tmp" \
-  "$ST/var/lib/m4max/secrets" "$ST/var/lib/m4max/ssh" \
+  "$ST/var/lib/os/secrets" "$ST/var/lib/os/ssh" \
   "$ST/var/lib/os/firmware" "$ST/var/lib/models" \
   "$ST/nix/store" "$ST/nix/var/nix/profiles" "$ST/nix/var/nix/gcroots"
 
 chmod 1777 "$ST/tmp"
 chmod 1775 "$ST/nix/store"
-chmod 700 "$ST/var/lib/m4max/secrets" "$ST/var/lib/m4max/ssh"
+chmod 700 "$ST/var/lib/os/secrets" "$ST/var/lib/os/ssh"
 
 # Profile links, init handoff, NixOS marker, committed mode
 ln -s "$SYSTEM" "$ST/nix/var/nix/profiles/system-1-link"
@@ -240,7 +257,7 @@ ln -s system-1-link "$ST/nix/var/nix/profiles/system"
 ln -s /nix/var/nix/profiles "$ST/nix/var/nix/gcroots/profiles"
 ln -s /nix/var/nix/profiles/system/init "$ST/sbin/init"
 : > "$ST/etc/NIXOS"
-: > "$ST/var/lib/m4max/commit"
+: > "$ST/var/lib/os/commit"
 
 # Copy clean scrubbed flake into /etc/nixos (excluding personal/Apple-proprietary files)
 log "staging clean /etc/nixos flake copy"
@@ -248,6 +265,9 @@ tar -C "$SCRIPT_DIR" \
   --exclude='./host.json' \
   --exclude='./result*' \
   --exclude='./.direnv' \
+  --exclude='./macbook/firmware' \
+  --exclude='./macbook/sep-firmware' \
+  --exclude='./macbook/isp-dewarp/build' \
   --exclude='./j616c/firmware' \
   --exclude='./j616c/sep-firmware' \
   --exclude='./j616c/isp-dewarp/build' \
@@ -421,21 +441,21 @@ fi
 if [[ "$DRY_RUN" == "1" ]]; then
   log "dry-run mode: skipping /nix/store paths (building metadata-only ext4 smoke image)"
   : > "$OUT_DIR/paths"
-  : > "$ST/nix/var/nix/m4max-registration"
+  : > "$ST/nix/var/nix/os-registration"
 else
   log "computing Nix closure paths"
   nix-store -qR "$SYSTEM" "${EXTRA_ROOTS[@]}" | sort -u > "$OUT_DIR/paths"
   mapfile -t CLOSURE_PATHS < "$OUT_DIR/paths"
-  nix-store --dump-db "${CLOSURE_PATHS[@]}" > "$ST/nix/var/nix/m4max-registration"
-  chmod 644 "$ST/nix/var/nix/m4max-registration"
+  nix-store --dump-db "${CLOSURE_PATHS[@]}" > "$ST/nix/var/nix/os-registration"
+  chmod 644 "$ST/nix/var/nix/os-registration"
   log "closure has ${#CLOSURE_PATHS[@]} store paths"
 fi
 
 # Final stage-tree secret/identity hygiene gate before packing ext4 image
 [[ ! -e "$ST/etc/machine-id" ]] || die "stage tree must not contain /etc/machine-id"
 [[ ! -e "$ST/var/lib/iwd" ]] || die "stage tree must not contain /var/lib/iwd"
-[[ ! -e "$ST/var/lib/m4max/secrets/user-password.hash" ]] || die "stage tree must not contain user-password.hash"
-[[ -z "$(find "$ST/var/lib/m4max/ssh" -mindepth 1 -print -quit 2>/dev/null)" ]] || die "stage tree must not contain pre-generated SSH host keys"
+[[ ! -e "$ST/var/lib/os/secrets/user-password.hash" && ! -e "$ST/var/lib/m4max/secrets/user-password.hash" ]] || die "stage tree must not contain user-password.hash"
+[[ -z "$(find "$ST/var/lib/os/ssh" "$ST/var/lib/m4max/ssh" -mindepth 1 -print -quit 2>/dev/null)" ]] || die "stage tree must not contain pre-generated SSH host keys"
 [[ -z "$(find "$ST/etc/nixos" \( -name '__pycache__' -o -name '*.pyc' \) -print -quit 2>/dev/null)" ]] || die "stage tree /etc/nixos must not contain __pycache__ or .pyc files"
 if [[ -d "$ST/var/lib/os/workspace/src" ]]; then
   [[ -z "$(find "$ST/var/lib/os/workspace/src" -name '.git' -print -quit 2>/dev/null)" ]] || die "stage tree workspace/src must not contain nested .git metadata"

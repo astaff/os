@@ -2,7 +2,7 @@
 /*
  * pw-isp-dewarp: Zero-copy DMA-BUF + single-pass Vulkan Compute Shader
  * (NV12 -> NV12) PipeWire factory lens-dewarp daemon for Apple Silicon
- * ultra-wide Center Stage cameras (J616c / M4 Max / Honeykrisp AGX3).
+ * ultra-wide Center Stage cameras (M4 / IMX958 / Honeykrisp AGX).
  *
  * Pipeline:
  *   V4L2 (/dev/video0 NV12, VIDIOC_EXPBUF DMA-BUF)
@@ -318,7 +318,7 @@ static int v4l2_open_dev(struct app_state *app)
 	}
 
 	/* Re-try sysfs distortion calibration if pw-isp-dewarp started before
-	 * modular apple_isp finished probing 580000000.isp. */
+	 * modular apple_isp finished probing *.isp. */
 	if (!app->calib.from_sysfs) {
 		pthread_mutex_lock(&app->vk_mtx);
 		isp_lens_calib_load(&app->calib, app->dist_path);
@@ -962,7 +962,7 @@ static int run_bench(struct app_state *app, uint32_t n_frames, const char *dump_
 		printf("=== pw-isp-dewarp Vulkan Zero-Copy Benchmark ===\n");
 		printf("gpu:        %s\n", app->vk.device_name);
 		printf("calib:      %s (version=0x%04x active=%ux%u fx=%.5f fy=%.5f pitch=%.8f cx=%.3f cy=%.3f)\n",
-		       app->calib.from_sysfs ? "sysfs" : "J616c factory fallback",
+		       app->calib.from_sysfs ? "sysfs" : "IMX958 factory fallback",
 		       app->calib.version, app->calib.active_w, app->calib.active_h,
 		       app->calib.fx_mm, app->calib.fy_mm, app->calib.pitch_mm,
 		       app->calib.cx_px, app->calib.cy_px);
@@ -999,7 +999,7 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s [options]\n"
 		"  --video DEV         V4L2 capture device (default: auto-detect apple-isp)\n"
-		"  --desc NAME         PipeWire camera name (default 'MacBook Pro Camera')\n"
+		"  --desc NAME         PipeWire camera name (default 'MacBook Camera')\n"
 		"  --config PATH       Live hot-reload config file (default /run/user/$UID/pw-isp-dewarp.conf)\n"
 		"  --distortion PATH   ISP distortion_data sysfs path\n"
 		"  --in-w W --in-h H   Force V4L2 capture resolution (default: auto 3040x2880 else 1920x1080)\n"
@@ -1024,8 +1024,8 @@ int main(int argc, char **argv)
 	memset(&app, 0, sizeof(app));
 	app.req_video_dev = NULL;
 	snprintf(app.video_dev, sizeof(app.video_dev), "/dev/video0");
-	app.node_desc = "MacBook Pro Camera";
-	app.dist_path = VK_DEWARP_DEFAULT_SYSFS;
+	app.node_desc = "MacBook Camera";
+	app.dist_path = NULL;
 	app.out_w = 1920u;
 	app.out_h = 1080u;
 	app.out_stride = align_up_u32(app.out_w, 64u);
@@ -1124,11 +1124,11 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_sig);
 	pthread_mutex_init(&app.vk_mtx, NULL);
 
-	/* Load factory distortion calibration from sysfs or exact J616c fallback */
+	/* Load factory distortion calibration from sysfs or exact IMX958 fallback */
 	isp_lens_calib_load(&app.calib, app.dist_path);
 	fprintf(stderr,
 		"pw-isp-dewarp: calibration=%s ver=0x%04x active=%ux%u fx=%.5f fy=%.5f pitch=%.8f cx=%.3f cy=%.3f\n",
-		app.calib.from_sysfs ? app.dist_path : "J616c factory defaults",
+		app.calib.from_sysfs ? app.calib.sysfs_path : "IMX958 factory defaults",
 		app.calib.version, app.calib.active_w, app.calib.active_h,
 		app.calib.fx_mm, app.calib.fy_mm, app.calib.pitch_mm,
 		app.calib.cx_px, app.calib.cy_px);

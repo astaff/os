@@ -54,14 +54,14 @@ let
         description = "Number of parallel slots (-np).";
       };
       threads = lib.mkOption {
-        type = lib.types.ints.positive;
-        default = 11;
-        description = "CPU thread count (-t).";
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "CPU thread count (-t). Defaults to dynamically detected P-core count at service start.";
       };
       cpuAffinity = lib.mkOption {
-        type = lib.types.str;
-        default = "0,5-15";
-        description = "P-core CPU affinity list passed to taskset.";
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "P-core CPU affinity list passed to taskset. Defaults to dynamically detected P-cores at service start.";
       };
       mmproj = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -86,6 +86,105 @@ let
     };
   };
 
+  localLlmLaunch = pkgs.writeShellScript "local-llm-launch" ''
+    set -euo pipefail
+    affinity_req="$1"
+    threads_req="$2"
+    bin="$3"
+    shift 3
+
+    resolve_p_cores() {
+      local max_freq=0
+      local policy freq cpus online_raw on_val
+      local -a pol_cpus=() pol_freqs=()
+      shopt -s nullglob
+      for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -r "$policy/cpuinfo_max_freq" ] || continue
+        if [ -r "$policy/related_cpus" ]; then
+          cpus=$(< "$policy/related_cpus") || continue
+        elif [ -r "$policy/affected_cpus" ]; then
+          cpus=$(< "$policy/affected_cpus") || continue
+        else
+          continue
+        fi
+        freq=$(< "$policy/cpuinfo_max_freq") || continue
+        [[ "$freq" =~ ^[0-9]+$ ]] || continue
+        [ -n "$cpus" ] || continue
+        pol_cpus+=("$cpus")
+        pol_freqs+=("$freq")
+        if [ "$freq" -gt "$max_freq" ]; then
+          max_freq="$freq"
+        fi
+      done
+
+      local -a selected=()
+      if [ "$max_freq" -gt 0 ]; then
+        local i c
+        for i in "''${!pol_freqs[@]}"; do
+          if [ "''${pol_freqs[$i]}" -eq "$max_freq" ]; then
+            for c in ''${pol_cpus[$i]}; do
+              [[ "$c" =~ ^[0-9]+$ ]] || continue
+              if [ -r "/sys/devices/system/cpu/cpu$c/online" ]; then
+                on_val=$(< "/sys/devices/system/cpu/cpu$c/online") || on_val="1"
+                [ "$on_val" = "1" ] || continue
+              fi
+              selected+=("$c")
+            done
+          fi
+        done
+      fi
+
+      if [ "''${#selected[@]}" -gt 0 ]; then
+        local sorted count
+        sorted=$(printf '%s\n' "''${selected[@]}" | ${pkgs.coreutils}/bin/sort -n -u | ${pkgs.coreutils}/bin/paste -sd, -)
+        count=$(printf '%s\n' "''${selected[@]}" | ${pkgs.coreutils}/bin/sort -n -u | ${pkgs.coreutils}/bin/wc -l)
+        printf '%s\n%s\n' "$sorted" "$count"
+        return 0
+      fi
+
+      local n
+      n=$(${pkgs.coreutils}/bin/nproc 2>/dev/null || echo 1)
+      if [ -r /sys/devices/system/cpu/online ]; then
+        online_raw=$(< /sys/devices/system/cpu/online) || online_raw=""
+        if [ -n "$online_raw" ]; then
+          printf '%s\n%s\n' "$online_raw" "$n"
+          return 0
+        fi
+      fi
+
+      if [ "$n" -gt 1 ]; then
+        printf '0-%s\n%s\n' "$((n - 1))" "$n"
+      else
+        printf '0\n1\n'
+      fi
+    }
+
+    resolved_affinity=""
+    resolved_threads=""
+    if [ "$affinity_req" = "auto" ] || [ "$threads_req" = "auto" ]; then
+      {
+        read -r resolved_affinity
+        read -r resolved_threads
+      } < <(resolve_p_cores)
+    fi
+
+    affinity="$affinity_req"
+    if [ "$affinity" = "auto" ]; then
+      affinity="$resolved_affinity"
+    fi
+
+    extra_args=()
+    if [ "$threads_req" = "auto" ]; then
+      extra_args+=(-t "$resolved_threads")
+    fi
+
+    if [ -n "$affinity" ] && [ "$affinity" != "auto" ]; then
+      exec ${pkgs.util-linux}/bin/taskset --cpu-list "$affinity" "$bin" "''${extra_args[@]}" "$@"
+    else
+      exec "$bin" "''${extra_args[@]}" "$@"
+    fi
+  '';
+
   mkService = name: inst:
     let
       args = [
@@ -98,14 +197,23 @@ let
         "-ctk" inst.kvType
         "-ctv" inst.kvType
         "-np" (toString inst.parallel)
-        "-t" (toString inst.threads)
         "--jinja"
         "--host" inst.host
         "--port" (toString inst.port)
       ]
+      ++ lib.optionals (inst.threads != null) [ "-t" (toString inst.threads) ]
       ++ lib.optionals (inst.mmproj != null) [ "--mmproj" inst.mmproj ]
       ++ lib.optionals (inst.draftModel != null) [ "--spec-draft-model" inst.draftModel "-ngld" "99" ]
       ++ inst.extraArgs;
+      execStart =
+        if inst.threads != null && inst.cpuAffinity != null then
+          "${pkgs.util-linux}/bin/taskset --cpu-list ${lib.escapeShellArg inst.cpuAffinity} ${cfg.package}/bin/llama-server ${lib.escapeShellArgs args}"
+        else
+          let
+            affinityArg = if inst.cpuAffinity != null then lib.escapeShellArg inst.cpuAffinity else "auto";
+            threadsArg = if inst.threads != null then "explicit" else "auto";
+          in
+          "${localLlmLaunch} ${affinityArg} ${threadsArg} ${cfg.package}/bin/llama-server ${lib.escapeShellArgs args}";
     in
     lib.nameValuePair "local-llm-${name}" {
       description = "Local LLM Server (${inst.alias} on ${inst.host}:${toString inst.port}, ggml-agx)";
@@ -117,7 +225,7 @@ let
       } // inst.extraEnv;
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${pkgs.util-linux}/bin/taskset --cpu-list ${inst.cpuAffinity} ${cfg.package}/bin/llama-server ${lib.escapeShellArgs args}";
+        ExecStart = execStart;
         SuccessExitStatus = "0 143";
         Restart = "on-failure";
         RestartSec = 5;
@@ -217,7 +325,7 @@ in
           environment.GOMP_SPINCOUNT = "0";
           serviceConfig = {
             Type = "simple";
-            ExecStart = "${pkgs.util-linux}/bin/taskset --cpu-list 0,5-15 ${osQwen}/bin/os-qwen serve";
+            ExecStart = "${localLlmLaunch} auto none ${osQwen}/bin/os-qwen serve";
             SuccessExitStatus = "0 143";
             Restart = "on-failure";
             RestartSec = 5;

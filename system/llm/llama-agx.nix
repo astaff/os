@@ -1,4 +1,4 @@
-# Bare-metal Apple Silicon AGX3 llama.cpp (astaff/llama.cpp PR #3 + agx-blood runtime & mixed-quant GPU kernels).
+# Apple Silicon llama.cpp: bare-metal AGX3 + agx-blood (M4) with Honeykrisp Vulkan (M1-M3) & ARMv8.5-A CPU fallback.
 { lib
 , stdenv
 , callPackage
@@ -9,6 +9,9 @@
 , patchelf
 , python3
 , glslang
+, shaderc
+, spirv-headers
+, vulkan-headers
 , fetchFromGitHub
 , fetchNpmDeps
 , nodejs_latest
@@ -44,6 +47,7 @@ stdenv.mkDerivation {
     python3
     blood
     glslang
+    shaderc
   ];
 
   npmRoot = "ui/apps/chat";
@@ -59,6 +63,9 @@ stdenv.mkDerivation {
 
   buildInputs = [
     glslang
+    shaderc
+    spirv-headers
+    vulkan-headers
     libdrm
     curl
     vulkan-loader
@@ -80,6 +87,7 @@ stdenv.mkDerivation {
     substituteInPlace ggml/src/ggml-agx/CMakeLists.txt \
       --replace-fail 'GGML_AGX_KERNEL_DIR="''${CMAKE_CURRENT_SOURCE_DIR}/kernels"' \
                      'GGML_AGX_KERNEL_DIR="'"$out"'/share/ggml-agx/kernels"'
+    patch --fuzz=0 -p1 -i ${../patches/llama-agx-cross-gen.patch}
   '';
 
   preConfigure = ''
@@ -146,6 +154,8 @@ stdenv.mkDerivation {
 
   cmakeFlags = [
     "-DGGML_AGX=ON"
+    "-DGGML_VULKAN=ON"
+    "-DGGML_CPU_ARM_ARCH=armv8.5-a+fp16"
     "-DLLAMA_BUILD_TESTS=OFF"
     "-DLLAMA_BUILD_EXAMPLES=OFF"
     "-DLLAMA_BUILD_SERVER=ON"
@@ -175,6 +185,7 @@ stdenv.mkDerivation {
       if [ -x "$out/bin/$bin" ]; then
         wrapProgram "$out/bin/$bin" \
           --prefix PATH : "${lib.makeBinPath [ glslang ]}" \
+          --run 'if [ -z "''${VK_DRIVER_FILES:-}" ] && [ -z "''${VK_ICD_FILENAMES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json ]; then export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json; fi' \
           --set-default GGML_AGX_KERNEL_DIR "$out/share/ggml-agx/kernels" \
           --set-default HK_TIER0_REOPT "0" \
           --set-default GGML_AGX_AURORA27 "1" \
@@ -200,9 +211,16 @@ stdenv.mkDerivation {
     "$out/bin/llama-server" --version >/dev/null
     test -x "$out/bin/llama-bench"
     test -f "$out/lib/libagx_policy.so"
+    ls "$out/lib"/libggml-vulkan.so* >/dev/null
+    GGML_DISABLE_AGX=1 GGML_DISABLE_VULKAN=1 "$out/bin/llama-cli" --list-devices >/dev/null
     ldd "$out/lib/libggml-agx.so" | grep -F "$out/lib/libagx_policy.so" >/dev/null
-    ! grep -qa '/home/' "$out/lib/libggml-agx.so"* "$out/lib/libagx_policy.so"
-    ! grep -qa "$TMPDIR" "$out/lib/libggml-agx.so"* "$out/lib/libagx_policy.so"
+    ! grep -qa '/home/' "$out/lib/libggml-agx.so"* "$out/lib/libggml-vulkan.so"* "$out/lib/libagx_policy.so"
+    ! grep -qa "$TMPDIR" "$out/lib/libggml-agx.so"* "$out/lib/libggml-vulkan.so"* "$out/lib/libagx_policy.so"
+    # Verify M1 ARMv8.5-A+FP16+DotProd SIMD is active in libggml-cpu.so with zero post-ARMv8.5 opcodes
+    objdump_bin="''${OBJDUMP:-objdump}"
+    "$objdump_bin" -d "$out/lib"/libggml-cpu.so* | grep -qE '[[:space:]](sdot|udot)[[:space:]]'
+    ! "$objdump_bin" -d "$out/lib"/libggml-cpu.so* "$out/lib"/libggml-agx.so* "$out/lib"/libggml-vulkan.so* "$out/lib/libagx_policy.so" \
+      | grep -qE '[[:space:]](smstart|smstop|fmopa|bfdot|bfmmla|smmla|ummla|usmmla|ptrue|whilelo)[[:space:]]'
     grep -qa 'aurora_icd.aarch64.json' "$out/lib/libggml-agx.so"*
     grep -qa 'libvulkan_aurora.so' "$out/lib/libggml-agx.so"*
     grep -q '^#define LLAMA_UI_HAS_ASSETS 1$' ui/apps/chat/ui.h

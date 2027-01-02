@@ -3,7 +3,7 @@
  * Single-pass NV12 -> NV12 rectilinear lens dewarp + edge-preserving 5x5
  * bilateral spatial denoise compute shader.
  *
- * Evaluates Apple J616c factory 8-term even radial distortion polynomial
+ * Evaluates Apple factory 8-term even radial distortion polynomial
  * (0x7002 CISP_CMD_CH_DISTORTION_DATA_GET) in physical sensor mm directly
  * from 12MP (3040x2880) V4L2 DMA-BUF NV12 planes into linear DMA-BUF NV12.
  *

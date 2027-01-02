@@ -2,7 +2,7 @@
 # Enter with `nix develop "path:$HOME/os/system"` (or `--offline` when pinned in an image closure).
 { pkgs }:
 pkgs.mkShell {
-  name = "os-m4max-dev";
+  name = "os-apple-silicon-dev";
   packages = with pkgs; [
     # Canonical user-space toolchains
     uv

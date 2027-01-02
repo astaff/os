@@ -89,8 +89,347 @@ SERVER_UNIT = "os-qwen-server.service"
 SERVER_URL = "http://127.0.0.1:8080"
 DEFAULT_CTX = int(os.environ.get("OS_QWEN_CTX", "131072"))
 
+SYS_CPU_DIR = Path("/sys/devices/system/cpu")
+PROC_MEMINFO = Path("/proc/meminfo")
+PROC_DT_COMPAT = Path("/proc/device-tree/compatible")
+SYS_PLATFORM_DIR = Path("/sys/devices/platform")
+SYS_DRM_DIR = Path("/sys/class/drm")
+SYS_AURORA_MEM_LIMIT = Path("/sys/module/aurora/parameters/mem_limit_pct")
+AURORA_VULKAN_ICD = Path("/run/opengl-driver/share/vulkan/icd.d/aurora_icd.aarch64.json")
+DEFAULT_GPU_MEM_LIMIT_PCT = 85
+
 RETRYABLE_CURL_CODES = {5, 6, 7, 16, 18, 22, 28, 35, 52, 55, 56, 92}
 _LOG_PREFIX_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+[IWE]\s+\S+\s+")
+_OPENED_APPLE_RE = re.compile(r"Opened Apple ([^\r\n]+)")
+_VK_DEVICE_RE = re.compile(r"ggml_vulkan:\s+0\s*=\s*([^\r\n(]+)")
+_MEMTOTAL_RE = re.compile(r"^MemTotal:\s+(\d+)\s+kB\s*$", re.MULTILINE)
+
+
+class LowMemoryError(RuntimeError):
+    """Raised when unified RAM is below the requirement for Qwen4-35B-A3B without override."""
+
+
+def parse_cpu_list(spec: str) -> list[int]:
+    """Parse Linux CPU list/whitespace format (e.g. '0,5-15' or '0 5 6') into sorted CPU IDs."""
+    cpus: set[int] = set()
+    for token in re.split(r"[,\s]+", spec.strip()):
+        if not token:
+            continue
+        if "-" in token:
+            parts = token.split("-", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                lo, hi = int(parts[0]), int(parts[1])
+                if lo <= hi:
+                    cpus.update(range(lo, hi + 1))
+        elif token.isdigit():
+            cpus.add(int(token))
+    return sorted(cpus)
+
+
+def format_cpu_list(cpus: list[int]) -> str:
+    """Format sorted CPU IDs into compact Linux CPU list syntax (e.g. '0,5-15')."""
+    ordered = sorted(set(c for c in cpus if c >= 0))
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for c in ordered[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = c
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def cpus_to_mask(cpus: list[int]) -> str:
+    """Convert a list of CPU IDs into a hex bitmask string for llama.cpp --cpu-mask."""
+    mask = 0
+    for c in cpus:
+        if c >= 0:
+            mask |= 1 << c
+    if mask == 0:
+        mask = 1
+    return f"0x{mask:x}"
+
+
+def detect_p_core_topology(cpu_dir: Path | None = None) -> dict:
+    """Detect Apple Silicon P-core CPUs, affinity list, hex mask, and thread count from sysfs."""
+    base = cpu_dir or SYS_CPU_DIR
+
+    online_cpus: set[int] = set()
+    online_path = base / "online"
+    try:
+        if online_path.is_file():
+            online_cpus = set(parse_cpu_list(online_path.read_text(encoding="utf-8", errors="replace")))
+    except OSError:
+        online_cpus = set()
+
+    policies: list[tuple[int, list[int]]] = []
+    cpufreq_dir = base / "cpufreq"
+    try:
+        if cpufreq_dir.is_dir():
+            for pol in sorted(cpufreq_dir.glob("policy*")):
+                if not pol.is_dir():
+                    continue
+                freq_file = pol / "cpuinfo_max_freq"
+                rel_file = pol / "related_cpus"
+                aff_file = pol / "affected_cpus"
+                cpu_file = rel_file if rel_file.is_file() else aff_file
+                if not (freq_file.is_file() and cpu_file.is_file()):
+                    continue
+                try:
+                    freq_raw = freq_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if not freq_raw.isdigit():
+                        continue
+                    freq = int(freq_raw)
+                    cpus = parse_cpu_list(cpu_file.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+                if online_cpus:
+                    filtered = [c for c in cpus if c in online_cpus]
+                    if filtered:
+                        cpus = filtered
+                    else:
+                        continue
+                if freq > 0 and cpus:
+                    policies.append((freq, cpus))
+    except OSError:
+        policies = []
+
+    if policies:
+        max_freq = max(freq for freq, _ in policies)
+        freqs_unique = {freq for freq, _ in policies}
+        selected: list[int] = []
+        for freq, cpus in policies:
+            if freq == max_freq:
+                selected.extend(cpus)
+        p_cpus = sorted(set(selected))
+        source = "cpufreq-uniform" if len(freqs_unique) == 1 else "cpufreq"
+    elif online_cpus:
+        p_cpus = sorted(online_cpus)
+        source = "online"
+    else:
+        count = max(1, os.cpu_count() or 1)
+        p_cpus = list(range(count))
+        source = "cpu_count"
+
+    return {
+        "cpus": p_cpus,
+        "threads": max(1, len(p_cpus)),
+        "cpu_list": format_cpu_list(p_cpus),
+        "cpu_mask": cpus_to_mask(p_cpus),
+        "source": source,
+    }
+
+
+def read_meminfo_total_bytes(meminfo_path: Path | None = None) -> int:
+    path = meminfo_path or PROC_MEMINFO
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    match = _MEMTOTAL_RE.search(text)
+    if not match:
+        return 0
+    return int(match.group(1)) * 1024
+
+
+def read_gpu_mem_limit_pct(
+    platform_dir: Path | None = None,
+    drm_dir: Path | None = None,
+    aurora_param: Path | None = None,
+) -> int:
+    plat = platform_dir or SYS_PLATFORM_DIR
+    drm = drm_dir or SYS_DRM_DIR
+    param = aurora_param or SYS_AURORA_MEM_LIMIT
+
+    candidates: list[Path] = []
+    try:
+        if plat.is_dir():
+            candidates.extend(sorted(plat.glob("*.gpu/gpu_mem_limit_pct")))
+    except OSError:
+        pass
+    try:
+        if drm.is_dir():
+            candidates.extend(sorted(drm.glob("card*/device/gpu_mem_limit_pct")))
+    except OSError:
+        pass
+    candidates.append(param)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+                if raw.isdigit():
+                    pct = int(raw)
+                    if 1 <= pct <= 100:
+                        return pct
+        except OSError:
+            continue
+    return DEFAULT_GPU_MEM_LIMIT_PCT
+
+
+def allow_low_mem(force: bool = False) -> bool:
+    if force:
+        return True
+    val = os.environ.get("OS_QWEN_ALLOW_LOW_MEM", "").strip().lower()
+    return val in ("1", "true", "yes")
+
+
+def set_service_low_mem_override(enabled: bool) -> None:
+    cmd = (
+        ["systemctl", "--user", "set-environment", "OS_QWEN_ALLOW_LOW_MEM=1"]
+        if enabled
+        else ["systemctl", "--user", "unset-environment", "OS_QWEN_ALLOW_LOW_MEM"]
+    )
+    sp.run(cmd, stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=False)
+
+
+def detect_acceleration_backend(
+    drm_dir: Path | None = None,
+    dt_compat_path: Path | None = None,
+    vulkan_icd_path: Path | None = None,
+) -> dict:
+    """Detect runtime Apple Silicon acceleration tier: agx3 (M4+), vulkan (M1-M3 Honeykrisp), or cpu."""
+    forced = os.environ.get("OS_QWEN_BACKEND", "").strip().lower()
+    dis_agx = os.environ.get("GGML_DISABLE_AGX", "").strip() not in ("", "0")
+    dis_vk = os.environ.get("GGML_DISABLE_VULKAN", "").strip() not in ("", "0")
+    if forced == "cpu" or (dis_agx and dis_vk):
+        return {
+            "mode": "cpu",
+            "label": "Apple Silicon CPU · NEON FP16/DotProd",
+            "step_label": "Initialize Apple Silicon ARMv8.5-A CPU backend",
+        }
+    if forced == "agx3":
+        return {
+            "mode": "agx3",
+            "label": "Apple Silicon AGX3 GPU · ggml-agx + Blood",
+            "step_label": "Attach Apple Silicon AGX3 GPU (agx-blood)",
+        }
+    if forced == "vulkan":
+        return {
+            "mode": "vulkan",
+            "label": "Apple Silicon AGX GPU · Honeykrisp Vulkan",
+            "step_label": "Attach Apple Silicon AGX GPU (Honeykrisp Vulkan)",
+        }
+
+    drm = drm_dir or SYS_DRM_DIR
+    dt_path = dt_compat_path or PROC_DT_COMPAT
+    icd = vulkan_icd_path or AURORA_VULKAN_ICD
+
+    has_apple_gpu = False
+    try:
+        if drm.is_dir():
+            for rnode in sorted(drm.glob("renderD*")):
+                drv_link = rnode / "device/driver"
+                try:
+                    if drv_link.exists() and drv_link.resolve().name in ("aurora", "asahi"):
+                        has_apple_gpu = True
+                        break
+                except OSError:
+                    continue
+    except OSError:
+        has_apple_gpu = False
+
+    compat_raw = ""
+    try:
+        if dt_path.is_file():
+            compat_raw = dt_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").lower()
+    except OSError:
+        compat_raw = ""
+
+    is_agx3_hal200_soc = any(
+        tok in compat_raw for tok in ("apple,t8132", "apple,t6040", "apple,t6041", "apple,t8142", "apple,t6050")
+    )
+
+    if has_apple_gpu and is_agx3_hal200_soc and not dis_agx:
+        return {
+            "mode": "agx3",
+            "label": "Apple Silicon AGX3 GPU · ggml-agx + Blood",
+            "step_label": "Attach Apple Silicon AGX3 GPU (agx-blood)",
+        }
+    if has_apple_gpu and not dis_vk and (icd.is_file() or not compat_raw):
+        return {
+            "mode": "vulkan",
+            "label": "Apple Silicon AGX GPU · Honeykrisp Vulkan",
+            "step_label": "Attach Apple Silicon AGX GPU (Honeykrisp Vulkan)",
+        }
+    if has_apple_gpu and not compat_raw and not dis_agx:
+        return {
+            "mode": "agx3",
+            "label": "Apple Silicon AGX3 GPU · ggml-agx + Blood",
+            "step_label": "Attach Apple Silicon AGX3 GPU (agx-blood)",
+        }
+    return {
+        "mode": "cpu",
+        "label": "Apple Silicon CPU · NEON FP16/DotProd",
+        "step_label": "Initialize Apple Silicon ARMv8.5-A CPU backend",
+    }
+
+
+def required_ram_gib_for_model(
+    root: Path | None = None,
+    gpu_mem_limit_pct: int | None = None,
+    ctx: int | None = None,
+) -> float:
+    ctx_val = DEFAULT_CTX if ctx is None else ctx
+    pct = gpu_mem_limit_pct if gpu_mem_limit_pct is not None else read_gpu_mem_limit_pct()
+    is_q8 = root is not None and q8_ready(root) and not ud_ready(root)
+
+    if is_q8:
+        mmproj = (root / "mmproj-Qwen4-35B-A3B-Q8_0.gguf").is_file()
+        draft_q4 = (root / "mtp-Qwen4-35B-A3B-Q4_0.gguf").is_file()
+        draft_q8 = (root / "mtp-Qwen4-35B-A3B-Q8_0.gguf").is_file()
+        base_bytes = sum(n for _, n in Q8_SHARDS)
+        extra_bytes = (614194208 if mmproj else 0) + (
+            1087188640 if draft_q4 else (2006806176 if draft_q8 else 0)
+        )
+        weights_gib = (base_bytes + extra_bytes) / GIB
+        kv_gib = 3.5 * (ctx_val / 131072.0)
+    else:
+        # Primary full LLM choice: Qwen4-35B-A3B-UD-Q4_K_XL + mmproj + mtp + 128K f16 KV (~40.8 GiB GPU / 0.85 = 48.0 GiB)
+        weights_gib = TOTAL / GIB
+        kv_gib = 5.1134 * (ctx_val / 131072.0)
+
+    gpu_footprint_gib = weights_gib + kv_gib
+    req = max(gpu_footprint_gib + 6.0, gpu_footprint_gib / (max(1, pct) / 100.0))
+    return round(req, 1)
+
+
+def system_memory_info(root: Path | None = None, force: bool = False) -> dict:
+    ram_total_bytes = read_meminfo_total_bytes()
+    gpu_pct = read_gpu_mem_limit_pct()
+    required_ram_gb = required_ram_gib_for_model(root=root, gpu_mem_limit_pct=gpu_pct)
+    ram_total_gb = round(ram_total_bytes / GIB, 1) if ram_total_bytes > 0 else 0.0
+    memory_ok = True if ram_total_bytes <= 0 else (ram_total_gb >= required_ram_gb)
+    forced = allow_low_mem(force)
+    warning = ""
+    if not memory_ok:
+        warning = (
+            f"Low unified memory: {ram_total_gb:.1f} GiB RAM detected, "
+            f"~{required_ram_gb:.1f} GiB required for Qwen4-35B-A3B ({DEFAULT_CTX // 1024}K context)."
+        )
+    return {
+        "ram_total_bytes": ram_total_bytes,
+        "ram_total_gb": ram_total_gb,
+        "required_ram_gb": required_ram_gb,
+        "gpu_mem_limit_pct": gpu_pct,
+        "memory_ok": memory_ok,
+        "warning": warning,
+        "force_low_mem": forced,
+    }
+
+
+def check_memory_for_launch(root: Path | None = None, force: bool = False) -> dict:
+    info = system_memory_info(root=root, force=force)
+    if not info["memory_ok"] and not allow_low_mem(force):
+        raise LowMemoryError(
+            f"{info['warning']} Refusing launch to prevent OOM. "
+            "Pass --force or set OS_QWEN_ALLOW_LOW_MEM=1 to override."
+        )
+    return info
 
 
 def size(p: Path) -> int:
@@ -403,10 +742,24 @@ def parse_startup_progress(
     prog = 0.08
     headline = "Starting Local AI server…"
 
-    if "Opened Apple" in journal_text or "llama_server: initializing" in journal_text:
+    if (
+        "Opened Apple" in journal_text
+        or "ggml_vulkan:" in journal_text
+        or "CPU fallback" in journal_text
+        or "llama_server: initializing" in journal_text
+    ):
         step = 1
         prog = 0.16
-        headline = "Attached M4 Max 40-core AGX3 GPU…"
+        opened = _OPENED_APPLE_RE.search(journal_text)
+        vk_dev = _VK_DEVICE_RE.search(journal_text)
+        if opened:
+            headline = f"Attached Apple {opened.group(1).strip()} GPU…"
+        elif vk_dev:
+            headline = f"Attached {vk_dev.group(1).strip()} (Honeykrisp Vulkan)…"
+        elif "CPU fallback" in journal_text:
+            headline = "Running on Apple Silicon CPU fallback…"
+        else:
+            headline = "Attached Apple Silicon AGX GPU…"
 
     if "load_model: loading model" in journal_text:
         step = 2
@@ -526,11 +879,17 @@ def spawn_chat_window() -> tuple[bool, str]:
     return False, f"Open {SERVER_URL} in your browser to chat."
 
 
-def open_webui() -> None:
+def open_webui(force: bool = False) -> None:
     """Headless / fallback launcher that verifies Web UI 200 OK HTML before opening Chrome."""
     if not server_healthy():
+        check_memory_for_launch(installed(), force=force)
+        if force:
+            set_service_low_mem_override(True)
         service("start", SERVER_UNIT)
     elif not webui_ready()[0]:
+        check_memory_for_launch(installed(), force=force)
+        if force:
+            set_service_low_mem_override(True)
         service("restart", SERVER_UNIT)
 
     for _ in range(90):
@@ -558,9 +917,10 @@ def active_download_shard(root: Path) -> str:
 class LocalAiBackend:
     """JSONL controller driving LocalAi.qml with live GPU loading & download telemetry."""
 
-    def __init__(self, welcome: bool = False, manage: bool = False) -> None:
+    def __init__(self, welcome: bool = False, manage: bool = False, force: bool = False) -> None:
         self.welcome = welcome
         self.manage = manage
+        self.force = force
         self.running = True
         self.auto_open = not manage
         self.expecting_start = False
@@ -585,8 +945,19 @@ class LocalAiBackend:
         except BrokenPipeError:
             self.running = False
 
-    def start_server(self, auto_open: bool, restart: bool = False) -> None:
+    def start_server(self, auto_open: bool, restart: bool = False, force: bool = False) -> None:
         self.error_msg = ""
+        use_force = force or self.force
+        try:
+            check_memory_for_launch(installed(), force=use_force)
+        except LowMemoryError as exc:
+            self.expecting_start = False
+            self.auto_open = False
+            self.error_msg = str(exc)
+            return
+        if use_force:
+            self.force = True
+            set_service_low_mem_override(True)
         self.auto_open = auto_open
         self.expecting_start = True
         self.start_ts = time.monotonic()
@@ -600,6 +971,8 @@ class LocalAiBackend:
         self.error_msg = ""
         self.expecting_start = False
         self.auto_open = False
+        if self.force:
+            set_service_low_mem_override(False)
         try:
             service("stop", SERVER_UNIT)
         except sp.CalledProcessError as exc:
@@ -642,8 +1015,10 @@ class LocalAiBackend:
                     self.auto_open = True
                     self.start_ts = time.monotonic()
             elif not self.manage and not self.welcome:
-                # Cold start when user opens Local AI: begin loading onto GPU immediately
-                self.start_server(auto_open=True, restart=False)
+                # Cold start when user opens Local AI: begin loading onto GPU immediately if RAM suffices
+                mem = system_memory_info(root=root, force=self.force)
+                if mem["memory_ok"] or mem["force_low_mem"]:
+                    self.start_server(auto_open=True, restart=False)
         elif CONSENT.is_file():
             try:
                 service("start", DOWNLOAD_UNIT)
@@ -694,12 +1069,23 @@ class LocalAiBackend:
 
     def tick(self) -> None:
         root = installed()
+        mem_info = system_memory_info(root=root, force=self.force)
+        accel = detect_acceleration_backend()
         if root is None:
             dl = self.compute_download_state()
             view = "downloading" if (dl["active"] or dl["done_gb"] > 0.05 and CONSENT.is_file()) else (
                 "downloading" if (not self.welcome and dl["done_gb"] > 0.05 and not CONSENT.is_file()) else "consent"
             )
-            self.emit({"event": "state", "view": view, "download": dl, "error": self.error_msg})
+            self.emit(
+                {
+                    "event": "state",
+                    "view": view,
+                    "accel": accel,
+                    "download": dl,
+                    "memory": mem_info,
+                    "error": self.error_msg,
+                }
+            )
             return
 
         model = describe_model(root)
@@ -726,7 +1112,9 @@ class LocalAiBackend:
                     {
                         "event": "state",
                         "view": "starting",
+                        "accel": accel,
                         "model": model,
+                        "memory": mem_info,
                         "server": {
                             "url": SERVER_URL,
                             "memory_text": mem_text,
@@ -754,7 +1142,9 @@ class LocalAiBackend:
                 {
                     "event": "state",
                     "view": "running",
+                    "accel": accel,
                     "model": model,
+                    "memory": mem_info,
                     "server": {
                         "url": SERVER_URL,
                         "memory_text": mem_text,
@@ -790,6 +1180,7 @@ class LocalAiBackend:
                     "event": "state",
                     "view": "starting",
                     "model": model,
+                    "memory": mem_info,
                     "server": {
                         "url": SERVER_URL,
                         "memory_text": mem_text,
@@ -816,7 +1207,9 @@ class LocalAiBackend:
             {
                 "event": "state",
                 "view": "stopped",
+                "accel": accel,
                 "model": model,
+                "memory": mem_info,
                 "server": {
                     "url": SERVER_URL,
                     "memory_text": "",
@@ -839,11 +1232,15 @@ class LocalAiBackend:
             return
         cmd = msg.get("cmd", "")
         if cmd == "start_server":
-            self.start_server(auto_open=bool(msg.get("auto_open", True)), restart=False)
+            self.start_server(
+                auto_open=bool(msg.get("auto_open", True)),
+                restart=False,
+                force=bool(msg.get("force", False)),
+            )
             self.tick()
         elif cmd == "restart_server":
             self._restarted_stale_ui = True
-            self.start_server(auto_open=False, restart=True)
+            self.start_server(auto_open=False, restart=True, force=bool(msg.get("force", False)))
             self.tick()
         elif cmd == "stop_server":
             self.stop_server()
@@ -907,19 +1304,33 @@ class LocalAiBackend:
         return 0
 
 
-def launch(root: Path, serve: bool = False) -> None:
+def build_launch_args(
+    root: Path,
+    serve: bool = False,
+    force: bool = False,
+    cpu_fallback: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    mem_info = check_memory_for_launch(root, force=force)
+    topo = detect_p_core_topology()
+    accel = detect_acceleration_backend()
+    mode = "cpu" if cpu_fallback else accel["mode"]
+    low_mem_hybrid = not mem_info["memory_ok"]
+
     bin_name = "llama-server" if serve else "llama-cli"
     is_q8 = q8_ready(root) and not ud_ready(root)
     model_file = root / (Q8_SHARDS[0][0] if is_q8 else UD_SHARDS[0][0])
-    kv_type = "q8_0" if is_q8 else "f16"
+    use_agx3_full = (mode == "agx3") and not low_mem_hybrid
+    kv_type = "q8_0" if (is_q8 or not use_agx3_full) else "f16"
     ctx_size = str(DEFAULT_CTX)
+    ngl = "0" if mode == "cpu" else "99"
+
     args = [
         bin_name,
         "--offline",
         "-m",
         str(model_file),
         "-ngl",
-        "99",
+        ngl,
         "-fa",
         "on",
         "-b",
@@ -927,19 +1338,17 @@ def launch(root: Path, serve: bool = False) -> None:
         "-ub",
         "2048",
         "--cpu-mask",
-        "0xffe0",
+        topo["cpu_mask"],
         "--cpu-strict",
         "1",
         "-t",
-        "11",
+        str(topo["threads"]),
         "-c",
         ctx_size,
         "-ctk",
         kv_type,
         "-ctv",
         kv_type,
-        "--cache-ram",
-        "0",
         "--load-mode",
         "auto",
         "--lazy-mode",
@@ -948,19 +1357,84 @@ def launch(root: Path, serve: bool = False) -> None:
         "low",
         "--jinja",
     ]
+    if use_agx3_full:
+        args += ["--cache-ram", "0"]
+    elif mode != "cpu":
+        args += ["--fit", "on"]
+
     mmproj = root / "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
     if mmproj.is_file():
         args += ["--mmproj", str(mmproj)]
-    draft_q4 = root / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
-    draft_q8 = root / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
-    draft = draft_q4 if draft_q4.is_file() else (draft_q8 if draft_q8.is_file() else None)
-    if draft is not None:
-        args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
-    elif not is_q8:
-        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
+
+    if use_agx3_full:
+        draft_q4 = root / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+        draft_q8 = root / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+        draft = draft_q4 if draft_q4.is_file() else (draft_q8 if draft_q8.is_file() else None)
+        if draft is not None:
+            args += ["-md", str(draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
+        elif not is_q8:
+            args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ngld", "99"]
+
     if serve:
         args += ["--alias", "qwen4", "--host", "127.0.0.1", "--port", "8080", "-np", "1"]
+
+    env_overrides: dict[str, str] = {}
+    if mode == "vulkan":
+        env_overrides["GGML_DISABLE_AGX"] = "1"
+    elif mode == "cpu":
+        env_overrides["GGML_DISABLE_AGX"] = "1"
+        env_overrides["GGML_DISABLE_VULKAN"] = "1"
+    return args, env_overrides
+
+
+def launch(root: Path, serve: bool = False, force: bool = False, cpu_fallback: bool = False) -> None:
+    args, env_overrides = build_launch_args(root, serve=serve, force=force, cpu_fallback=cpu_fallback)
+    for k, v in env_overrides.items():
+        os.environ[k] = v
     os.execvp(args[0], args)
+
+
+def serve_with_fallback(root: Path, force: bool = False) -> None:
+    """Run llama-server on GPU (AGX3 on M4, Honeykrisp Vulkan on M1-M3), falling back to CPU if GPU init fails."""
+    accel = detect_acceleration_backend()
+    if accel["mode"] == "cpu" or os.environ.get("OS_QWEN_GPU_FALLBACK", "1").strip() == "0":
+        launch(root, serve=True, force=force, cpu_fallback=(accel["mode"] == "cpu"))
+        return
+
+    args, env_overrides = build_launch_args(root, serve=True, force=force, cpu_fallback=False)
+    child_env = os.environ.copy()
+    child_env.update(env_overrides)
+    stop_requested = False
+    proc = sp.Popen(args, env=child_env)
+
+    def _forward_stop(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        try:
+            proc.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    signal.signal(signal.SIGTERM, _forward_stop)
+    signal.signal(signal.SIGINT, _forward_stop)
+
+    became_healthy = False
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            if not became_healthy and not stop_requested and rc != 0:
+                print(
+                    f"WARNING: Local AI GPU backend ({accel['mode']}) exited with {rc} before becoming healthy; "
+                    "retrying in Apple Silicon CPU fallback mode (-ngl 0)…",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                launch(root, serve=True, force=force, cpu_fallback=True)
+                return
+            raise SystemExit(rc)
+        if not became_healthy and server_healthy(timeout=0.5):
+            became_healthy = True
+        time.sleep(0.5 if not became_healthy else 2.0)
 
 
 def pause_on_tty_error(msg: str) -> None:
@@ -972,7 +1446,7 @@ def pause_on_tty_error(msg: str) -> None:
             pass
 
 
-def chat_terminal(standalone: bool = False) -> None:
+def chat_terminal(standalone: bool = False, force: bool = False) -> None:
     """Attach interactive llama-cli TUI to the shared os-qwen-server (zero extra GPU RAM)."""
     root = installed()
     if not root:
@@ -980,10 +1454,21 @@ def chat_terminal(standalone: bool = False) -> None:
         raise SystemExit(1)
 
     if standalone:
-        launch(root, serve=False)
+        try:
+            launch(root, serve=False, force=force)
+        except LowMemoryError as exc:
+            pause_on_tty_error(str(exc))
+            raise SystemExit(1)
         return
 
     if not server_healthy(timeout=0.8):
+        try:
+            check_memory_for_launch(root, force=force)
+        except LowMemoryError as exc:
+            pause_on_tty_error(str(exc))
+            raise SystemExit(1)
+        if force:
+            set_service_low_mem_override(True)
         model = describe_model(root)
         t0 = time.monotonic()
         try:
@@ -1028,25 +1513,26 @@ def can_use_quickshell() -> bool:
     return qml_path.is_file()
 
 
-def launch_quickshell_ui(welcome: bool = False, manage: bool = False) -> int:
+def launch_quickshell_ui(welcome: bool = False, manage: bool = False, force: bool = False) -> int:
     qml_path = os.environ.get("OS_QWEN_QML") or str(Path(__file__).with_name("LocalAi.qml"))
     env = os.environ.copy()
     env["OS_QWEN_PY"] = sys.executable
     env["OS_QWEN_SCRIPT"] = str(Path(__file__).resolve())
     env["OS_QWEN_WELCOME"] = "1" if welcome else "0"
     env["OS_QWEN_MANAGE"] = "1" if manage else "0"
+    env["OS_QWEN_FORCE"] = "1" if force else "0"
     return sp.run(["quickshell", "--no-duplicate", "-p", qml_path], env=env, check=False).returncode
 
 
-def desktop(welcome: bool, manage: bool = False) -> None:
+def desktop(welcome: bool, manage: bool = False, force: bool = False) -> None:
     root = installed()
     if root:
         if welcome:
             return
         if can_use_quickshell():
-            launch_quickshell_ui(welcome=False, manage=manage)
+            launch_quickshell_ui(welcome=False, manage=manage, force=force)
             return
-        open_webui()
+        open_webui(force=force)
         return
 
     LOCAL.mkdir(parents=True, exist_ok=True)
@@ -1054,7 +1540,7 @@ def desktop(welcome: bool, manage: bool = False) -> None:
         service("start", DOWNLOAD_UNIT)
         if not welcome:
             if can_use_quickshell():
-                launch_quickshell_ui(welcome=False, manage=manage)
+                launch_quickshell_ui(welcome=False, manage=manage, force=force)
                 return
             done = progress(LOCAL)
             if question(
@@ -1071,7 +1557,7 @@ def desktop(welcome: bool, manage: bool = False) -> None:
         return
 
     if can_use_quickshell():
-        launch_quickshell_ui(welcome=welcome, manage=manage)
+        launch_quickshell_ui(welcome=welcome, manage=manage, force=force)
         return
 
     remaining = max(0.0, (TOTAL - progress(LOCAL)) / GB)
@@ -1091,18 +1577,93 @@ def desktop(welcome: bool, manage: bool = False) -> None:
         notify("Downloading Qwen4 in the background. Open Local AI to check progress or pause.")
 
 
-def print_status() -> None:
+def print_status(as_json: bool = False, force: bool = False) -> None:
     root = installed()
-    if not root:
+    mem_info = system_memory_info(root=root, force=force)
+    topo = detect_p_core_topology()
+    accel = detect_acceleration_backend()
+    if root is None:
+        done = progress(LOCAL)
+        if as_json:
+            payload = {
+                "installed": False,
+                "path": None,
+                "profile": PROFILE,
+                "title": "Qwen4-35B-A3B",
+                "quant": "UD-Q4_K_XL",
+                "ctx": DEFAULT_CTX,
+                "acceleration_mode": accel["mode"],
+                "acceleration_label": accel["label"],
+                "ram_total_gb": mem_info["ram_total_gb"],
+                "required_ram_gb": mem_info["required_ram_gb"],
+                "gpu_mem_limit_pct": mem_info["gpu_mem_limit_pct"],
+                "memory_ok": mem_info["memory_ok"],
+                "memory_warning": mem_info["warning"],
+                "force_low_mem": mem_info["force_low_mem"],
+                "cpu_threads": topo["threads"],
+                "cpu_list": topo["cpu_list"],
+                "cpu_mask": topo["cpu_mask"],
+                "server": {
+                    "url": SERVER_URL,
+                    "active_state": "inactive",
+                    "healthy": False,
+                    "webui_ok": False,
+                    "memory_bytes": 0,
+                    "memory_text": "",
+                },
+                "download": {
+                    "done_gb": round(done / GB, 2),
+                    "total_gb": round(TOTAL / GB, 1),
+                    "active": CONSENT.exists(),
+                },
+            }
+            print(json.dumps(payload, indent=2))
+            return
         suffix = " (downloading)" if CONSENT.exists() else ""
-        print(f"{progress(LOCAL) / GB:.1f} / {TOTAL / GB:.1f} GB{suffix}")
+        print(f"{done / GB:.1f} / {TOTAL / GB:.1f} GB{suffix}")
+        if not mem_info["memory_ok"]:
+            print(f"Warning: {mem_info['warning']}")
         return
+
     meta = describe_model(root)
     props = query_unit_props(SERVER_UNIT)
     state = props.get("ActiveState", "inactive")
-    mem = format_gib(parse_memory_current(props.get("MemoryCurrent", "")))
+    mem_bytes = parse_memory_current(props.get("MemoryCurrent", ""))
+    mem = format_gib(mem_bytes)
     healthy = server_healthy(timeout=0.5) if state == "active" else False
     ui_ok = webui_ready(timeout=0.5)[0] if healthy else False
+
+    if as_json:
+        payload = {
+            "installed": True,
+            "path": str(root),
+            "profile": PROFILE,
+            "title": meta["title"],
+            "quant": meta["quant"],
+            "ctx": meta["ctx"],
+            "acceleration_mode": accel["mode"],
+            "acceleration_label": accel["label"],
+            "ram_total_gb": mem_info["ram_total_gb"],
+            "required_ram_gb": mem_info["required_ram_gb"],
+            "gpu_mem_limit_pct": mem_info["gpu_mem_limit_pct"],
+            "memory_ok": mem_info["memory_ok"],
+            "memory_warning": mem_info["warning"],
+            "force_low_mem": mem_info["force_low_mem"],
+            "cpu_threads": topo["threads"],
+            "cpu_list": topo["cpu_list"],
+            "cpu_mask": topo["cpu_mask"],
+            "server": {
+                "url": SERVER_URL,
+                "active_state": state,
+                "healthy": healthy,
+                "webui_ok": ui_ok,
+                "memory_bytes": mem_bytes,
+                "memory_text": mem,
+            },
+        }
+        print(json.dumps(payload, indent=2))
+        return
+
     parts = [str(root), f"{meta['title']} ({meta['quant']})"]
     if healthy and ui_ok:
         parts.append(f"running on {SERVER_URL}" + (f" [{mem}]" if mem else ""))
@@ -1110,7 +1671,11 @@ def print_status() -> None:
         parts.append(f"starting ({state})" + (f" [{mem}]" if mem else ""))
     else:
         parts.append("stopped")
+    if mem_info["ram_total_gb"] > 0:
+        parts.append(f"RAM {mem_info['ram_total_gb']:.1f}/{mem_info['required_ram_gb']:.0f} GiB")
     print(" · ".join(parts))
+    if not mem_info["memory_ok"]:
+        print(f"Warning: {mem_info['warning']}")
 
 
 def main() -> None:
@@ -1138,6 +1703,8 @@ def main() -> None:
     parser.add_argument("--welcome", action="store_true", help="Internal backend welcome mode")
     parser.add_argument("--manage", action="store_true", help="Open control panel without auto-closing")
     parser.add_argument("--standalone", action="store_true", help="Load weights directly in llama-cli instead of attaching to os-qwen-server")
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON (for status)")
+    parser.add_argument("--force", action="store_true", help="Allow launching on Macs below the recommended RAM threshold")
     parser.add_argument("--models-dir", type=Path, help="Target models root directory (e.g. /var/lib/models)")
     parser.add_argument("--from-dir", type=Path, help="Optional verified local directory containing Qwen4 UD-Q4_K_XL GGUFs")
     args = parser.parse_args()
@@ -1156,27 +1723,40 @@ def main() -> None:
     elif args.action == "worker":
         worker()
     elif args.action == "backend":
-        raise SystemExit(LocalAiBackend(welcome=args.welcome, manage=args.manage).run())
+        raise SystemExit(LocalAiBackend(welcome=args.welcome, manage=args.manage, force=args.force).run())
     elif args.action == "stop":
+        set_service_low_mem_override(False)
         service("stop", SERVER_UNIT)
         print("Stopped os-qwen-server.service and freed GPU memory.")
     elif args.action == "restart":
+        try:
+            check_memory_for_launch(installed(), force=args.force)
+        except LowMemoryError as exc:
+            print(f"Local AI error: {exc}", file=sys.stderr)
+            raise SystemExit(1)
+        if args.force:
+            set_service_low_mem_override(True)
         service("restart", SERVER_UNIT)
         print("Restarting os-qwen-server.service…")
     elif args.action == "status":
-        print_status()
+        print_status(as_json=args.json, force=args.force)
     elif args.action == "chat":
-        chat_terminal(standalone=args.standalone)
+        chat_terminal(standalone=args.standalone, force=args.force)
     elif args.action == "serve":
         root = installed()
         if not root:
             raise SystemExit("Qwen4 weights are not installed yet. Run 'os-qwen' to download.")
-        launch(root, serve=True)
+        try:
+            serve_with_fallback(root, force=args.force)
+        except LowMemoryError as exc:
+            print(f"Local AI error: {exc}", file=sys.stderr)
+            raise SystemExit(1)
     else:
         try:
             desktop(
                 welcome=(args.action == "welcome"),
                 manage=(args.action == "manage" or args.manage),
+                force=args.force,
             )
         except (OSError, RuntimeError, sp.CalledProcessError) as exc:
             print(f"Local AI error: {exc}", file=sys.stderr)

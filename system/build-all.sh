@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end timed release build of the M4 Max NixOS image & Stage 2 boot.bin:
+# End-to-end timed release build of the MacBook (M1-M4) NixOS image & Stage 2 boot.bin:
 #   1. Build NixOS system toplevel + Stage 2 boot.bin (with embedded initramfs)
 #   2. Pack os-rootfs.img.zst + os-rootfs.json
 #
 # Usage:
 #   ./system/build-all.sh [options]
 #     --out <dir>            Output bundle directory (default: ./build/release)
-#     --stage1 <path>        Optional Stage 1 m1n1.macho to verify and bundle alongside boot.bin
+#     --stage1 <path>        Optional Stage 1 m1n1.macho override (default: canonical unpadded aura-boot.macho from nixos-aurora)
 #     --sources-cache <dir>  Cache dir for pinned upstream sources staged into ~/os/src/{linux,mesa,aura,llama.cpp}
 #     --with-qwen4           Pre-bake verified 38.3 GB Qwen4-35B-A3B-UD-Q4_K_XL weights into the image
 #     --qwen4-dir <dir>      Local directory containing Qwen4-35B-A3B-UD-Q4_K_XL GGUFs (implies --with-qwen4)
@@ -72,6 +72,17 @@ OEM_BOOT="$(nix build \
   --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
   --no-link --print-out-paths \
   path:.#packages.aarch64-linux.oem-boot-bin)"
+if [ -z "$STAGE1_PATH" ]; then
+  AURA_PKG="$(nix build \
+    --option extra-substituters "https://pkgs.aurorasilicon.org/nixos-aurora/cache https://cache.numtide.com" \
+    --option extra-trusted-public-keys "aurora-nixos-1:ZxmPNEWsrzgXai+W+dlTE8cachb1xaatfXKK8X8go14= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=" \
+    --no-link --print-out-paths \
+    path:.#nixosConfigurations.oem.config.aurora.hardware.packages.aura)"
+  STAGE1_PATH="$AURA_PKG/share/aura/stage1/aura-boot.macho"
+  STAGE1_TMP="$(mktemp "${TMPDIR:-/var/tmp}/m1n1-stage1.XXXXXX")"
+  trap 'rm -f "$STAGE1_TMP"' EXIT
+  cp -f "$STAGE1_PATH" "$STAGE1_TMP"
+fi
 T_BUILD=$(( $(date +%s) - t0 ))
 
 # 2. Flat bundle directory (boot.bin, [m1n1.macho], os-rootfs.img.zst, os-rootfs.json, SHA256SUMS)

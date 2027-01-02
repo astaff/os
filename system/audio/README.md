@@ -1,4 +1,4 @@
-# Audio on J616c
+# Audio on Apple Silicon MacBooks
 
 Run `os-audio status` to see the default devices, the microphone behind
 **Automatic Microphone**, and the links recording applications actually use.
@@ -148,10 +148,11 @@ os-audio --json --meeting /path/to/meeting-directory
 ## Protected speakers
 
 Use the protected playback sink and the processed mic. Keep the raw amplifier
-and sense PCMs out of desktop selection. The jack and microphone array
-are on separate cards. The speaker card still needs its UCM mux even when
-its raw PCMs are hidden. The patch does not change any speaker gains,
-kernel limits, lease requirements or self-checks.
+and sense PCMs out of desktop selection. On M4 split-jack models the jack and
+microphone array are separate cards (hide the speaker-only card while keeping
+its UCM mux); on M1–M3 unified-card models the jack shares the primary card
+so only raw speaker/sense PCMs are hidden. The patch does not change any
+speaker gains, kernel limits, lease requirements or self-checks.
 
 First boot stages firmware under `/var/lib/os/firmware`. Aurora owns
 provisioning, hardware checks, the interface switch and rollback. A manifest

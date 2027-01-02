@@ -9,8 +9,10 @@ use crate::apfs::{find_macintosh_hd_vgid, list_volume_groups};
 use crate::enroll::EnrollCredentials;
 use crate::error::{CoreError, Result};
 use crate::gpt::read_diskutil_info;
+use crate::hardware::detect_mac_hardware;
 use crate::ipsw::{
-    decrypt_aea1_basesystem, select_j616cap_identity, CurlRangeReader, RemoteZip, IPSW_26B131_URL,
+    decrypt_aea1_basesystem, select_target_identity, CurlRangeReader, MacIdentityQuery, RemoteZip,
+    IPSW_26B131_URL,
 };
 
 /// macOS 26/27 APFS stub container size (`5_999_951_872` bytes ≈ 6.0 GB, per spec §2.1).
@@ -69,6 +71,8 @@ pub struct StubCreateOptions {
     pub volume_icon_icns: Option<PathBuf>,
     /// Optional path to `Finish OS Install.app` to stage onto `<System>/Finish OS Install.app`.
     pub recovery_app: Option<PathBuf>,
+    /// Target Mac hardware identity for `BuildManifest.plist` matching (auto-detected if `None`).
+    pub identity: Option<MacIdentityQuery>,
 }
 
 impl Default for StubCreateOptions {
@@ -79,6 +83,7 @@ impl Default for StubCreateOptions {
             ipsw_url: IPSW_26B131_URL.to_string(),
             volume_icon_icns: None,
             recovery_app: None,
+            identity: None,
         }
     }
 }
@@ -227,13 +232,18 @@ where
             ))
         })?;
 
+    let query = match opts.identity {
+        Some(ref q) => q.clone(),
+        None => detect_mac_hardware()?.identity_query(),
+    };
+
     on_step("Opening official macOS 27.2.1 (26B131) IPSW via HTTP Range...");
     let reader = CurlRangeReader::open(&opts.ipsw_url)?;
     let rzip = RemoteZip::open(reader)?;
 
-    on_step("Matching j616cap BuildManifest.plist...");
+    on_step(&format!("Matching {} BuildManifest.plist...", query.device_class));
     let raw_manifest = rzip.extract_bytes("BuildManifest.plist")?;
-    let matched = select_j616cap_identity(&raw_manifest)?;
+    let matched = select_target_identity(&raw_manifest, &query)?;
 
     // 1. System volume files
     on_step("Populating NixOS System volume...");
@@ -296,8 +306,9 @@ where
 
     // 3. Preboot/<VGID>/Restore bundle
     on_step(&format!(
-        "Streaming {} j616cap firmware components (~71 MiB) via HTTP Range...",
-        matched.component_paths.len()
+        "Streaming {} {} firmware components via HTTP Range...",
+        matched.component_paths.len(),
+        query.device_class
     ));
     write_file_creating_dirs(
         &restore_dir.join("BuildManifest.plist"),
@@ -333,7 +344,7 @@ where
         }
     }
 
-    // 25 unique j616cap manifest components
+    // Unique target manifest components
     for path in &matched.component_paths {
         let bytes = rzip.extract_bytes(path)?;
         write_file_creating_dirs(&restore_dir.join(path), &bytes)?;

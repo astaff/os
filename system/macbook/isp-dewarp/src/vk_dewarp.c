@@ -4,6 +4,7 @@
 #include "dewarp_nv12_spv.h"
 #include "temporal_nv12_spv.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -19,9 +20,43 @@ static void read_le(const uint8_t *buf, size_t off, void *dst, size_t n)
 	memcpy(dst, buf + off, n);
 }
 
+bool isp_discover_distortion_path(char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return false;
+	out[0] = '\0';
+
+	DIR *dir = opendir(VK_DEWARP_PLATFORM_DIR);
+	if (!dir)
+		return false;
+
+	char best[256] = { 0 };
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != NULL) {
+		size_t len = strlen(ent->d_name);
+		if (len <= 4 || strcmp(ent->d_name + len - 4, ".isp") != 0)
+			continue;
+		char cand[256];
+		int n = snprintf(cand, sizeof(cand), "%s/%s/distortion_data",
+				 VK_DEWARP_PLATFORM_DIR, ent->d_name);
+		if (n < 0 || (size_t)n >= sizeof(cand))
+			continue;
+		if (access(cand, R_OK) == 0) {
+			if (!best[0] || strcmp(cand, best) < 0)
+				snprintf(best, sizeof(best), "%s", cand);
+		}
+	}
+	closedir(dir);
+
+	if (!best[0])
+		return false;
+	snprintf(out, out_sz, "%s", best);
+	return true;
+}
+
 void isp_lens_calib_load(struct isp_lens_calib *cal, const char *sysfs_path)
 {
-	/* Exact J616c (M4 Max, IMX958) factory defaults from 0x7002 */
+	/* IMX958 Center Stage factory defaults from 0x7002 */
 	*cal = (struct isp_lens_calib){
 		.version = 0xc306u,
 		.fx_mm = 1.36194229126,
@@ -42,9 +77,18 @@ void isp_lens_calib_load(struct isp_lens_calib *cal, const char *sysfs_path)
 		.cx_px = 1522.678f,
 		.cy_px = 1357.872f,
 		.from_sysfs = false,
+		.sysfs_path = { 0 },
 	};
 
-	const char *path = (sysfs_path && sysfs_path[0]) ? sysfs_path : VK_DEWARP_DEFAULT_SYSFS;
+	char discovered[256] = { 0 };
+	const char *path = NULL;
+	if (sysfs_path && sysfs_path[0]) {
+		path = sysfs_path;
+	} else if (isp_discover_distortion_path(discovered, sizeof(discovered))) {
+		path = discovered;
+	} else {
+		return;
+	}
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
@@ -65,7 +109,7 @@ void isp_lens_calib_load(struct isp_lens_calib *cal, const char *sysfs_path)
 	close(fd);
 
 	if (total < 0x0898u) {
-		fprintf(stderr, "pw-isp-dewarp: %s too short (%zu B), using J616c factory defaults\n",
+		fprintf(stderr, "pw-isp-dewarp: %s too short (%zu B), using IMX958 factory defaults\n",
 			path, total);
 		return;
 	}
@@ -115,12 +159,13 @@ void isp_lens_calib_load(struct isp_lens_calib *cal, const char *sysfs_path)
 	}
 
 	if (!ok) {
-		fprintf(stderr, "pw-isp-dewarp: %s failed sanity check, using J616c factory defaults\n",
+		fprintf(stderr, "pw-isp-dewarp: %s failed sanity check, using IMX958 factory defaults\n",
 			path);
 		return;
 	}
 
 	tmp.from_sysfs = true;
+	snprintf(tmp.sysfs_path, sizeof(tmp.sysfs_path), "%s", path);
 	*cal = tmp;
 }
 
@@ -137,7 +182,7 @@ struct sensor_crop isp_sensor_crop_for_mode(const struct isp_lens_calib *cal,
 		};
 	}
 
-	/* J616c preset0 1920x1080 fallback crop inside 3040x2880 active array */
+	/* IMX958 preset0 1920x1080 fallback crop inside 3040x2880 active array */
 	if (src_w == 1920u && src_h == 1080u &&
 	    cal->active_w == 3040u && cal->active_h == 2880u) {
 		return (struct sensor_crop){
@@ -148,7 +193,7 @@ struct sensor_crop isp_sensor_crop_for_mode(const struct isp_lens_calib *cal,
 		};
 	}
 
-	/* J616c 2688x2688 square preset inside 3040x2880 active array */
+	/* IMX958 2688x2688 square preset inside 3040x2880 active array */
 	if (src_w == 2688u && src_h == 2688u &&
 	    cal->active_w == 3040u && cal->active_h == 2880u) {
 		return (struct sensor_crop){

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use os_core::apfs::verify_stub_mount_version;
+use os_core::apfs::verify_host_macos_version;
 use os_core::gpt::{read_diskutil_info, read_gpt, verify_free_space_after_apfs, DEFAULT_SECTOR_SIZE};
 use os_core::manifest::{required_free_bytes_for_bundle, RootfsMeta};
 use os_core::settings::{harvest_macos_settings, HarvestedSettings};
@@ -11,6 +11,7 @@ use os_core::verify::verify_bundle_manifest_quick;
 #[derive(Debug, Clone)]
 pub struct EnvInspection {
     pub host_macos_summary: String,
+    pub host_macos_ok: bool,
     pub disk_summary: String,
     pub disk_has_free_space: bool,
     pub required_free_gib: u64,
@@ -19,7 +20,6 @@ pub struct EnvInspection {
     pub settings: HarvestedSettings,
     pub stub_candidates: Vec<String>,
     pub bundle_dir: Option<PathBuf>,
-    pub weights_dir: Option<PathBuf>,
     pub os_install_bin: Option<PathBuf>,
     pub recovery_app: Option<PathBuf>,
     pub volume_icon: Option<PathBuf>,
@@ -27,8 +27,8 @@ pub struct EnvInspection {
     pub bundle_verified: bool,
 }
 
-/// Locates `Contents/Resources/` when running inside `Install OS.app`, or falls back
-/// to the provided `--bundle-dir`.
+/// Locates `Contents/MacOS/os-install`, `Contents/Resources/`, and sibling `.bundle/`
+/// when running inside `Install OS.app`, or falls back to the provided `--bundle-dir`.
 pub fn discover_app_resources(
     explicit_bundle: Option<&Path>,
 ) -> (
@@ -36,23 +36,21 @@ pub fn discover_app_resources(
     Option<PathBuf>,
     Option<PathBuf>,
     Option<PathBuf>,
-    Option<PathBuf>,
 ) {
     let mut bundle_dir = explicit_bundle.map(|p| p.to_path_buf());
-    let mut weights_dir = None;
     let mut os_install_bin = None;
     let mut recovery_app = None;
     let mut volume_icon = None;
 
     if let Ok(exe) = std::env::current_exe() {
-        // 1. Prefer sibling `os-install` in `Install OS.app/Contents/MacOS/os-install` (or target/release)
+        // 1. Sibling `os-install` in `Install OS.app/Contents/MacOS/os-install` (or target/release)
         if let Some(dir) = exe.parent() {
             let sib = dir.join("os-install");
             if sib.is_file() {
                 os_install_bin = Some(sib);
             }
         }
-        // 2. Prefer hidden sibling `.bundle/` on the DMG root next to `Install OS.app`:
+        // 2. Hidden sibling `.bundle/` on the DMG root next to `Install OS.app`:
         //    <dmg-mount>/Install OS.app/Contents/MacOS/os-gui -> <dmg-mount>/.bundle
         if bundle_dir.is_none() {
             if let Some(dmg_root) = exe
@@ -67,19 +65,10 @@ pub fn discover_app_resources(
                 }
             }
         }
-        // 3. Inspect `Install OS.app/Contents/Resources/` (and legacy `Contents/Resources/bundle` fallback)
+        // 3. Inspect `Install OS.app/Contents/Resources/`
         if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
             let res = contents.join("Resources");
             if res.is_dir() {
-                if bundle_dir.is_none() && res.join("bundle").is_dir() {
-                    bundle_dir = Some(res.join("bundle"));
-                }
-                if res.join("weights").is_dir() {
-                    weights_dir = Some(res.join("weights"));
-                }
-                if os_install_bin.is_none() && res.join("bin/os-install").is_file() {
-                    os_install_bin = Some(res.join("bin/os-install"));
-                }
                 if res.join("Finish OS Install.app").is_dir() {
                     recovery_app = Some(res.join("Finish OS Install.app"));
                 }
@@ -101,18 +90,29 @@ pub fn discover_app_resources(
         }
     }
 
-    (bundle_dir, weights_dir, os_install_bin, recovery_app, volume_icon)
+    (bundle_dir, os_install_bin, recovery_app, volume_icon)
 }
 
 /// Performs read-only environment inspection for `Install OS.app` (never touches `Macintosh HD`
-/// or modifies any disk/volume).
+/// or modifies any disk/volume), requiring host macOS `>= 27.2`.
 pub fn inspect_environment(
     explicit_bundle: Option<&Path>,
     allow_unsigned_dev: bool,
 ) -> EnvInspection {
-    let host_macos_summary = match verify_stub_mount_version(Path::new("/")) {
-        Ok(v) => format!("macOS {} ({}) [OK >= 27.2]", v.product_version, v.build_version),
-        Err(e) => format!("Warning: {e}"),
+    inspect_environment_with_root(explicit_bundle, allow_unsigned_dev, Path::new("/"))
+}
+
+pub fn inspect_environment_with_root(
+    explicit_bundle: Option<&Path>,
+    allow_unsigned_dev: bool,
+    host_root: &Path,
+) -> EnvInspection {
+    let (host_macos_summary, host_macos_ok) = match verify_host_macos_version(host_root) {
+        Ok(v) => (
+            format!("macOS {} ({}) [OK >= 27.2]", v.product_version, v.build_version),
+            true,
+        ),
+        Err(e) => (format!("{e}"), false),
     };
 
     let sector_size = read_diskutil_info("disk0")
@@ -120,7 +120,7 @@ pub fn inspect_environment(
         .and_then(|i| i.block_size)
         .unwrap_or(DEFAULT_SECTOR_SIZE);
 
-    let (bundle_dir, weights_dir, os_install_bin, recovery_app, volume_icon) =
+    let (bundle_dir, os_install_bin, recovery_app, volume_icon) =
         discover_app_resources(explicit_bundle);
 
     let rootfs_meta = bundle_dir.as_deref().and_then(RootfsMeta::load_from_bundle);
@@ -130,11 +130,10 @@ pub fn inspect_environment(
         .as_ref()
         .map(|m| (m.raw_bytes as f64 / (1024.0 * 1024.0)).max(1024.0))
         .unwrap_or(19_200.0);
-    let is_full_edition = weights_dir.is_some()
-        || rootfs_meta
-            .as_ref()
-            .map(RootfsMeta::is_full_edition)
-            .unwrap_or(false);
+    let is_full_edition = rootfs_meta
+        .as_ref()
+        .map(RootfsMeta::is_full_edition)
+        .unwrap_or(false);
 
     let (disk_summary, disk_has_free_space) = match read_gpt("disk0") {
         Ok(entries) => match verify_free_space_after_apfs(&entries, sector_size, required_free_bytes) {
@@ -178,6 +177,7 @@ pub fn inspect_environment(
 
     EnvInspection {
         host_macos_summary,
+        host_macos_ok,
         disk_summary,
         disk_has_free_space,
         required_free_gib,
@@ -186,7 +186,6 @@ pub fn inspect_environment(
         settings,
         stub_candidates: vec!["NixOS (fresh 27.2.1 minimal stub)".to_string()],
         bundle_dir,
-        weights_dir,
         os_install_bin,
         recovery_app,
         volume_icon,
@@ -260,16 +259,59 @@ mod tests {
     #[test]
     fn elevated_gui_command_quotes_spaces_redirects_stderr_and_requests_admin() {
         let argv = vec![
-            "/Volumes/NixOS on MacBook Pro M4/Install OS.app/Contents/Resources/bin/os-install"
-                .to_string(),
+            "/Volumes/NixOS on MacBook/Install OS.app/Contents/MacOS/os-install".to_string(),
             "--create-minimal-stub".to_string(),
             "--create-partitions".to_string(),
         ];
         let sh = build_logged_shell_command(&argv, Path::new(GUI_INSTALL_LOG_PATH));
-        assert!(sh.contains("'/Volumes/NixOS on MacBook Pro M4/Install OS.app/Contents/Resources/bin/os-install'"));
+        assert!(sh.contains("'/Volumes/NixOS on MacBook/Install OS.app/Contents/MacOS/os-install'"));
         assert!(sh.contains("> '/tmp/os-install-gui.log' 2>&1"));
         let script = build_applescript_admin_command(&sh);
         assert!(script.contains("with administrator privileges"));
+    }
+
+    #[test]
+    fn host_macos_27_2_required_and_older_versions_blocked() {
+        let tmp = std::env::temp_dir().join(format!("os-gui-macos27-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cs_dir = tmp.join("System/Library/CoreServices");
+        std::fs::create_dir_all(&cs_dir).unwrap();
+
+        for valid_ver in ["27.2", "27.2.1", "27.3"] {
+            std::fs::write(
+                cs_dir.join("SystemVersion.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>26B131</string>
+  <key>ProductVersion</key><string>{valid_ver}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let env = inspect_environment_with_root(None, false, &tmp);
+            assert!(env.host_macos_ok, "expected host_macos_ok=true for {valid_ver}");
+            assert!(env.host_macos_summary.contains("[OK >= 27.2]"));
+        }
+
+        for old_ver in ["27.1", "26.5", "15.6", "14.0"] {
+            std::fs::write(
+                cs_dir.join("SystemVersion.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>ProductBuildVersion</key><string>OLD</string>
+  <key>ProductVersion</key><string>{old_ver}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let env = inspect_environment_with_root(None, false, &tmp);
+            assert!(!env.host_macos_ok, "expected host_macos_ok=false for {old_ver}");
+            assert!(env.host_macos_summary.contains("macOS >= 27.2"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -330,9 +372,21 @@ mod macos_gui {
 
     use super::{inspect_environment, map_install_progress, EnvInspection};
 
-    const APP_TITLE: &str = "NixOS on MacBook Pro M4";
+    const APP_TITLE: &str = "NixOS on MacBook";
     const SUBTITLE_TEXT: &str = "Installs NixOS in your free disk space without touching macOS.\nNext, shut down and hold the Power button to finish setup.";
     const READY_TO_SHUTDOWN_TEXT: &str = "NixOS is installed and ready for the final step.\nClick Shut Down, then hold the Power button until \"Loading startup options\" appears and choose NixOS.";
+
+    fn dynamic_app_title() -> String {
+        match os_core::hardware::detect_mac_hardware() {
+            Ok(hw) if hw.mac_product_name.contains("MacBook Air") => {
+                "NixOS on MacBook Air".to_string()
+            }
+            Ok(hw) if hw.mac_product_name.contains("MacBook Pro") => {
+                "NixOS on MacBook Pro".to_string()
+            }
+            _ => APP_TITLE.to_string(),
+        }
+    }
 
     #[derive(Debug, Clone)]
     struct InstallProgress {
@@ -451,7 +505,6 @@ mod macos_gui {
 
                 let bin_path = bin.clone();
                 let bdir = bundle_dir.clone();
-                let weights_dir = ivars.env.weights_dir.clone();
                 let recovery_app = ivars.env.recovery_app.clone();
                 let volume_icon = ivars.env.volume_icon.clone();
                 let required_free_gib = ivars.env.required_free_gib;
@@ -473,10 +526,6 @@ mod macos_gui {
                     if let Some(ref icns) = volume_icon {
                         argv.push("--volume-icon".to_string());
                         argv.push(icns.to_string_lossy().into_owned());
-                    }
-                    if let Some(ref w) = weights_dir {
-                        argv.push("--weights-dir".to_string());
-                        argv.push(w.to_string_lossy().into_owned());
                     }
                     if let Some(ref r) = recovery_app {
                         argv.push("--recovery-app".to_string());
@@ -665,7 +714,9 @@ mod macos_gui {
                                 st.percent = 0.0;
                                 st.succeeded = false;
                                 let lower = last_line.to_ascii_lowercase();
-                                st.status = if lower.contains("free space") || lower.contains("gib") {
+                                st.status = if lower.contains("unsupported macos version") || lower.contains("macos >= 27.2") {
+                                    "macOS 27.2 or newer is required on this Mac. Please update macOS and try again.".to_string()
+                                } else if lower.contains("free space") || lower.contains("gib") {
                                     format!(
                                         "Not enough free disk space. Please free at least {required_free_gib} GiB in Disk Utility and try again."
                                     )
@@ -832,7 +883,8 @@ mod macos_gui {
                 false,
             )
         };
-        window.setTitle(&NSString::from_str(APP_TITLE));
+        let app_title = dynamic_app_title();
+        window.setTitle(&NSString::from_str(&app_title));
         window.center();
 
         let content = window
@@ -890,7 +942,7 @@ mod macos_gui {
         let title_label = make_label(
             mtm,
             NSRect::new(NSPoint::new(24.0, 296.0), NSSize::new(432.0, 30.0)),
-            APP_TITLE,
+            &app_title,
             20.0,
             true,
             NSTextAlignment::Center,
@@ -927,8 +979,10 @@ mod macos_gui {
         password_field.setPlaceholderString(Some(&NSString::from_str(&format!(
             "macOS password for {current_user}"
         ))));
-        let can_install =
-            env.bundle_verified && env.disk_has_free_space && env.os_install_bin.is_some();
+        let can_install = env.host_macos_ok
+            && env.bundle_verified
+            && env.disk_has_free_space
+            && env.os_install_bin.is_some();
         let needs_password = !already_root && !dry_run;
         pass_caption.setHidden(!needs_password);
         password_field.setHidden(!needs_password);
@@ -936,7 +990,9 @@ mod macos_gui {
         content.addSubview(&password_field);
 
         // Clean progress / status line (no raw logs, no animated ellipsis)
-        let initial_status = if !env.bundle_verified {
+        let initial_status = if !env.host_macos_ok {
+            "macOS 27.2 or newer is required on this Mac. Please update macOS in System Settings -> General -> Software Update first.".to_string()
+        } else if !env.bundle_verified {
             "Installer package verification failed. Please re-download the disk image.".to_string()
         } else if !env.disk_has_free_space {
             format!(

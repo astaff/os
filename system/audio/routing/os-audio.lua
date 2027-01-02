@@ -33,8 +33,9 @@ end
 -- the sink and codec-specific nodes use underscores and a profile suffix.
 local function headset (name)
   if type (name) ~= "string" then return end
-  -- The J616 has a dedicated AppleJack card. Its UCM headphone sink has
-  -- no speaker route and identifies the port across removal and re-plug.
+  -- Apple Silicon MacBooks (M1-M3 unified cards and M4 split AppleJack) expose
+  -- a UCM headphone sink with no speaker route, identifying the port across
+  -- removal and re-plug.
   if name:match ("^alsa_output%.platform%-sound.*HiFi__Headphones__sink$") then
     return name
   end
@@ -55,7 +56,7 @@ local function input_rank (p, wanted)
   end
   -- Only processed public sources. No raw array, jack, speaker sense PCM,
   -- monitor, arbitrary virtual source, or unselected Bluetooth microphone.
-  if name:match ("^sgv2%.mic%.j%d+$") or name:match ("^effect_output%.j%d+%-mic$") then
+  if name:match ("^sgv2%.mic%.[jk]%d+$") or name:match ("^effect_output%.[jk]%d+%-mic$") then
     return 1
   end
 end
